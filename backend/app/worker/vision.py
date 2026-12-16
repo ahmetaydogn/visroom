@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from PIL import Image
@@ -38,12 +38,16 @@ class Vision:
         if classes != self._detector_classes:
             self._detector.set_classes(list(classes))
             self._detector_classes = classes
-        result = self._detector.predict(image, conf=self.s.detect_conf, verbose=False)[0]
+        result = self._detector.predict(
+            image, conf=self.s.detect_conf, imgsz=self.s.detect_imgsz, retina_masks=True, verbose=False
+        )[0]
+        # retina_masks: maskeler orijinal görüntü boyutunda (H, W) gelir.
+        masks = (result.masks.data.cpu().numpy() > 0.5) if result.masks is not None else [None] * len(result.boxes)
         out = []
-        for xyxy, cls, conf in zip(
-            result.boxes.xyxy.tolist(), result.boxes.cls.int().tolist(), result.boxes.conf.tolist()
+        for xyxy, cls, conf, mask in zip(
+            result.boxes.xyxy.tolist(), result.boxes.cls.int().tolist(), result.boxes.conf.tolist(), masks
         ):
-            out.append(Detection(result.names[cls], Box(*xyxy), float(conf)))
+            out.append(Detection(result.names[cls], Box(*xyxy, mask=mask), float(conf)))
         return out
 
     # --- gömme (DINOv2): "benim termosum" eşleştirmesi ---
@@ -88,14 +92,20 @@ class Vision:
 
 
 def with_depth(box: Box, depth: np.ndarray | None) -> Box:
+    """Kutuya derinlik ekle: maske varsa maskenin pikselleri, yoksa kutu. Ortanca + (10, 90) yüzdelik aralığı."""
     if depth is None:
         return box
-    h, w = depth.shape
-    x1, y1 = max(0, int(box.x1)), max(0, int(box.y1))
-    x2, y2 = min(w, int(box.x2)), min(h, int(box.y2))
-    if x2 <= x1 or y2 <= y1:
-        return box
-    return Box(box.x1, box.y1, box.x2, box.y2, depth=float(np.median(depth[y1:y2, x1:x2])))
+    if box.mask is not None and box.mask.shape == depth.shape and box.mask.any():
+        values = depth[box.mask]
+    else:
+        h, w = depth.shape
+        x1, y1 = max(0, int(box.x1)), max(0, int(box.y1))
+        x2, y2 = min(w, int(box.x2)), min(h, int(box.y2))
+        if x2 <= x1 or y2 <= y1:
+            return box
+        values = depth[y1:y2, x1:x2].ravel()
+    lo, hi = np.percentile(values, [10, 90])
+    return replace(box, depth=float(np.median(values)), depth_range=(float(lo), float(hi)))
 
 
 def crop(image: Image.Image, box: Box) -> Image.Image:

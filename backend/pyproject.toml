@@ -13,11 +13,15 @@ dependencies = [
   "redis>=5",
   "rq>=1.16",
   "httpx>=0.27",
+  "numpy",  # spatial.py maske/derinlik hesapları
+  "tzdata",  # Windows ve ince imajlarda zoneinfo için
 ]
 
 [project.optional-dependencies]
 vision = [
   "ultralytics>=8.4",
+  # YOLOE'nin metin kodlayıcısı bunu ister; yoksa çalışma anında git ile kurmaya çalışır.
+  "clip @ git+https://github.com/ultralytics/CLIP.git",
   "torch",
   "transformers>=4.45",
   "pillow",

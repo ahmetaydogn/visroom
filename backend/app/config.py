@@ -10,7 +10,7 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     media_dir: str = "./data/media"
     ollama_url: str = "http://localhost:11434"
-    llm_model: str = "qwen3:4b"
+    llm_model: str = "qwen3:4b-instruct-2507-q4_K_M"
     detector_weights: str = "yoloe-26s-seg.pt"
     embed_model: str = "facebook/dinov2-small"
     embed_dim: int = 384
@@ -18,7 +18,14 @@ class Settings(BaseSettings):
     # pgvector cosine distance; altı "aynı eşya" sayılır.
     match_threshold: float = 0.35
     detect_conf: float = 0.2
+    # YOLOE girdi boyutu. 640'ta cüzdan/kumanda gibi küçük eşyalar kayboluyor; 1280 bizim fotoğraflarda belirgin daha iyi.
+    detect_imgsz: int = 1280
+    # Eşya olarak kaydedilmez; sadece "destek zinciri" için tespit edilir: masanın arka kenarı bunlarla
+    # örtülüyse (laptop duvar dibinde, önünde klavye) masa → klavye → laptop zinciri kurulur.
+    support_prompts: list[str] = ["keyboard", "book", "paper", "bottle", "box", "computer mouse", "notebook", "tablet"]
     unload_models_after_job: bool = True
+    # Kayıtlar UTC saklanır; kullanıcıya bu saat diliminde gösterilir.
+    timezone: str = "Europe/Istanbul"
 
 
 @lru_cache

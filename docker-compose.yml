@@ -7,34 +7,56 @@ services:
       POSTGRES_DB: visroom
     ports: ["5432:5432"]
     volumes: [pgdata:/var/lib/postgresql/data]
+    # "konteyner başladı" yetmez; "veritabanı bağlantı kabul ediyor" olunca sağlıklı sayılır.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U visroom -d visroom"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
 
   redis:
     image: redis:7-alpine
     ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
 
   api:
     build: ./backend
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
     env_file: .env
+    # Bağlanan (volume) kod, imajdaki pip ile kurulmuş eski kopyadan önce bulunsun.
+    environment: { PYTHONPATH: /srv }
     ports: ["8000:8000"]
     volumes:
       - ./backend/app:/srv/app
       - ./web:/srv/web
       - ./data:/data
-    depends_on: [db, redis]
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
 
   # Tek GPU worker: görüntü işleri sırayla çalışır, 8 GB VRAM'e sığmak için.
   worker:
     build:
       context: ./backend
       args: { EXTRAS: "[vision]" }
+    # Çalışma klasörü kalıcı volume'da: ultralytics ağırlıkları (YOLOE, MobileCLIP) buraya iner, bir kez.
+    # --path /srv: uygulama kodu orada.
+    working_dir: /root/.cache/weights
     command: rq worker --url ${REDIS_URL:-redis://redis:6379/0} visroom
     env_file: .env
+    # rq --path klasörü sys.path'in SONUNA ekler; imajdaki eski app kopyası kazanır. PYTHONPATH başa ekler.
+    environment: { PYTHONPATH: /srv }
     volumes:
       - ./backend/app:/srv/app
       - ./data:/data
       - models:/root/.cache
-    depends_on: [db, redis]
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
     deploy:
       resources:
         reservations:

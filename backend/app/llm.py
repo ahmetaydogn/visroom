@@ -16,8 +16,14 @@ from .whereabouts import fact_sheet
 SYSTEM = (
     "Sen Visroom'sun, kullanıcının odasındaki eşyaların yerini bilen bir asistansın. "
     "Sadece verilen olgulara dayanarak kısa ve doğal Türkçe cevap ver. "
-    "Olgularda olmayan bir yer uydurma. Eşya hiç görülmediyse bunu söyle."
+    "Olgularda olmayan bir yer uydurma. Eşya hiç görülmediyse bunu söyle. "
+    "Kullanıcıya 'sen' diye hitap et: 'Termosun masanın üstünde.' Bir iki cümleyi geçme."
 )
+
+
+def strip_thinking(text: str) -> str:
+    """Düşünen modeller (ör. Qwen3 Thinking) cevabın önüne akıl yürütme ekler; sadece son kısmı al."""
+    return text.rsplit("</think>", 1)[-1].strip()
 
 
 def answer(session: Session, question: str) -> dict:
@@ -44,7 +50,7 @@ def answer(session: Session, question: str) -> dict:
             timeout=120,
         )
         r.raise_for_status()
-        text = r.json()["message"]["content"].strip()
+        text = strip_thinking(r.json()["message"]["content"])
     except (httpx.HTTPError, KeyError) as e:
         text = f"(LLM'e ulaşılamadı: {e.__class__.__name__}) {facts}"
     return {"answer": text, "items": ids, "facts": facts}

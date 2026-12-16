@@ -19,11 +19,25 @@ def tokens(text: str) -> list[str]:
 _SOFTEN = {"k": "ğ", "t": "d", "p": "b", "ç": "c"}
 
 
+_POSSESSIVE = ("sı", "si", "su", "sü")
+_VOWELS = "aeıioöuü"
+
+
 def stems(word: str) -> list[str]:
-    """Türkçe ünsüz yumuşaması: 'kitaplık' -> 'kitaplığın', 'koltuk' -> 'koltuğun'."""
+    """Kayıtlı addan, cümlede geçebilecek gövdeler.
+    Ünsüz yumuşaması: 'kitaplık' -> 'kitaplığın', 'koltuk' -> 'koltuğun'.
+    Tamlama eki: 'çalışma masası' -> 'masamın' ('masa'), 'oyun kumandası' -> 'kumandam'."""
     out = [word]
     if word and word[-1] in _SOFTEN:
         out.append(word[:-1] + _SOFTEN[word[-1]])
+    if len(word) >= 5 and word.endswith(_POSSESSIVE):
+        out.append(word[:-2])  # masası -> masa
+    elif len(word) >= 5 and word[-1] in "ıiuü" and word[-2] not in _VOWELS:
+        base = word[:-1]  # kitabı -> kitab -> kitap
+        out.append(base)
+        hard = {v: k for k, v in _SOFTEN.items()}
+        if base[-1] in hard:
+            out.append(base[:-1] + hard[base[-1]])
     return out
 
 
@@ -44,11 +58,21 @@ def find_items(question: str, items: list[tuple[int, list[str]]], min_score: flo
     for item_id, names in items:
         best = max((name_score(q, n) for n in names), default=0.0)
         if best >= min_score:
-            scored.append((best, item_id))
+            scored.append((best, first_mention(q, names), item_id))
     if not scored:
         return []
-    top = max(s for s, _ in scored)
-    return [i for s, i in sorted(scored, reverse=True) if s == top]
+    top = max(s for s, _, _ in scored)
+    # Eşit puanda cümlede önce geçen önce: "masamın üstünde, sandalyenin yanında" -> masa, sandalye.
+    return [i for s, pos, i in sorted(scored, key=lambda t: (-t[0], t[1])) if s == top]
+
+
+def first_mention(question_tokens: list[str], names: list[str]) -> int:
+    """Adın soruda ilk geçtiği kelimenin sırası (geçmiyorsa çok büyük)."""
+    pos = [
+        k for n in names for t in tokens(n) if len(t) >= 3
+        for k, q in enumerate(question_tokens) if any(q.startswith(st) for st in stems(t))
+    ]
+    return min(pos, default=10**6)
 
 
 # Öncelik sırası önemli: "kitaplığın en alt rafında" -> inside (alt değil).

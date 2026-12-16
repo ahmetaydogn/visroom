@@ -19,6 +19,7 @@ from .schemas import (
     AnchorIn, AnchorOut, AskIn, AskOut, ItemOut, ManualSightingIn, ObservationOut, PlaceOut, RoomIn, RoomOut,
     StackIn, StackOut, WhereaboutsOut,
 )
+from .spatial import describe
 from .textmatch import find_items, parse_relation, parse_shelf_level
 from .whereabouts import last_seen, most_frequent
 
@@ -110,12 +111,16 @@ def list_items(db: Session = Depends(get_session)):
 
 def _manual_sighting(db: Session, item_id: int, body: ManualSightingIn, stack_detail: dict | None = None) -> Sighting:
     anchor_id, relation = body.anchor_id, body.relation
+    found: list[int] = []
     if body.text:
         anchors = db.scalars(select(Anchor).where(Anchor.room_id == body.room_id)).all()
         found = find_items(body.text, [(a.id, [a.name]) for a in anchors])
         anchor_id = anchor_id or (found[0] if found else None)
         relation = relation or parse_relation(body.text)
     detail = dict(stack_detail or {})
+    if body.text and len(found) > 1 and parse_relation(body.text) and "yan" in body.text:
+        names = {a.id: a.name for a in anchors}
+        detail["neighbors"] = [names[i] for i in found if i != anchor_id]
     shelf = body.shelf_level
     if shelf is None and body.text:
         anchor = db.get(Anchor, anchor_id) if anchor_id else None
@@ -198,6 +203,24 @@ def get_observation(obs_id: int, db: Session = Depends(get_session)):
     if not obs:
         raise HTTPException(404, "gözlem yok")
     return obs
+
+
+@app.get("/observations/{obs_id}/sightings")
+def observation_sightings(obs_id: int, db: Session = Depends(get_session)):
+    """Bu fotoğrafta hangi eşya nerede bulundu. Ayar ve hata ayıklama için."""
+    rows = db.scalars(select(Sighting).where(Sighting.observation_id == obs_id)).all()
+    return [
+        {
+            "item": s.item.name,
+            "anchor": s.anchor.name if s.anchor else None,
+            "relation": s.relation,
+            "detail": s.detail,
+            "text": describe(s.relation, s.anchor.name if s.anchor else None, s.detail),
+            "confidence": round(s.confidence, 3),
+            "bbox": [round(v) for v in s.bbox] if s.bbox else None,
+        }
+        for s in rows
+    ]
 
 
 # --- soru cevap ---

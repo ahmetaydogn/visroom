@@ -43,4 +43,9 @@ def test_stack_grouping_top_to_bottom():
 
 def test_describe_stack_bottom():
     text = describe(Relation.inside, "kitaplık", {"shelf_level": 1, "stack_position": 4, "stack_size": 4})
-    assert text == "kitaplık içinde, alttan 1. rafta, 4 kitaplık yığının en altında"
+    assert text == "kitaplık, alttan 1. raf, 4 kitaptan oluşan yığının en altında"
+
+
+def test_describe_stack_middle_has_no_double_dot():
+    text = describe(Relation.inside, "kitaplık", {"shelf_level": 1, "stack_position": 2, "stack_size": 4})
+    assert text.endswith("yığında üstten 2. sırada")

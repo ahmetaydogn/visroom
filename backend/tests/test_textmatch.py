@@ -25,3 +25,11 @@ def test_relation_and_shelf():
     assert parse_shelf_level("en üst rafta", 5) == 5
     assert parse_shelf_level("üstten 2. rafta", 5) == 4
     assert parse_shelf_level("masanın üstünde", 5) is None
+
+
+def test_possessive_compound_names():
+    anchors = [(1, ["çalışma masası"]), (2, ["sandalye"])]
+    # Eşit puanda cümlede önce geçen önce gelir.
+    assert find_items("çalışma masamın üstünde, sandalyenin yanında", anchors) == [1, 2]
+    assert find_items("oyun kumandam nerede", [(5, ["oyun kumandası"])]) == [5]
+    assert find_items("Devlet kitabım nerede", [(3, ["Devlet kitabı"])]) == [3]

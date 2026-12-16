@@ -13,7 +13,17 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
 - `backend/app/main.py`: FastAPI uç noktaları.
 - `backend/app/models.py`: SQLAlchemy şeması (Room, Anchor, Item, ItemReference, Stack, Observation, Sighting).
   Şema henüz `create_all` ile kuruluyor; oturunca Alembic'e geçilecek.
-- `backend/app/spatial.py`: konum ilişkisi kuralları (saf Python, testli). Geometri eşikleri burada.
+- `backend/app/spatial.py`: konum ilişkisi kuralları (numpy, testli). Geometri eşikleri dosyanın başında.
+  "Üstünde" maskeyle bulunur, üç katman:
+  1. `surface_mask`: çapanın yüzeyi = maskenin, üst dilimine (TOP_SLICE) uydurulan düzleme (`d = a·x + b·y + c`,
+     Depth Anything disparity'si) uyan pikselleri. Ayaklar ve YOLOE'nin maskeye kattığı halı/zemin elenir.
+  2. `support_score`: eşyanın taban noktaları yüzeyin dış bükey zarfında mı + taban derinliği düzleme uyuyor mu.
+     Zarf içi oranı düşük ama düzlem uyumu çok iyiyse de kabul (örtülü köşe).
+  3. `support_chain` + `contact_score`: masada duran şeyler (config `support_prompts`: klavye, kitap, şişe...)
+     destek bölgesine eklenir; eşya bu bölgeye kısa boşlukla değiyorsa ve aradaki derinlik yolunda sıçrama
+     yoksa (aynı yüzey) "üstünde". Duvar dibindeki laptop: masa → klavye → laptop.
+  Maske yoksa eski kutu kuralları. Bilinen sınır: masanın ARKASINDA kalan nesne (görünen alt kenarı masanın
+  arka kenarı) 2B'de masanın arka kenarında duran nesneden ayırt edilemez.
 - `backend/app/textmatch.py`: Türkçe ad eşleştirme (ekler, ünsüz yumuşaması) ve "üstünde / en alt rafta" ayrıştırma.
 - `backend/app/whereabouts.py`: son görüldü / en sık görüldü sorguları ve LLM'e giden olgu metni.
 - `backend/app/llm.py`: önce veritabanından olguları getir, sonra küçük yerel LLM'e cümle kurdur. LLM olguda olmayanı uydurmamalı.
@@ -24,12 +34,22 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
 ```bash
 cd backend && pip install -e ".[dev]" && pytest     # GPU'suz testler
 docker compose up -d --build                        # tüm sistem
+python scripts/deneme.py data/ornek/*.webp          # uçtan uca: kayıt + foto yükle + sonuçları yazdır
+python scripts/sor.py "Cüzdanım nerede?"            # soru sor
 ```
+
+## Ortam notları (Windows + Docker Desktop)
+- api/worker `PYTHONPATH=/srv`: bağlanan kod imajdaki pip kopyasından önce bulunmalı (`rq --path` sona ekler).
+- Worker çalışma klasörü `/root/.cache/weights` (kalıcı volume): YOLOE ve MobileCLIP ağırlıkları buraya iner.
+- LLM `qwen3:4b-instruct-2507-q4_K_M`: `qwen3:4b` sadece-düşünen sürüm, `think:false`'u yok sayar.
+- Dockerfile'a `# syntax=` satırı ekleme (frontend imajı çekerken derleme askıda kaldı).
+- Git Bash'te Türkçe içeren `curl -d` bozuluyor; API'yi Python betikleriyle dene.
 
 ## Kurallar
 - Geometri ve metin mantığını saf fonksiyonlarda tut, test yaz. GPU kodunu ince tut.
 - Yığın sırası: `position` 1 = en üst. Raf katı: 1 = en alt.
 - Emin olunmayan tespitleri kaydetme (ör. yığın kitap sayısı tutmuyorsa). Yanlış konum, hiç konum olmamasından kötü.
+- Kural değiştirirken önce gerçek fotoğrafta ölç (bkz. `data/ornek/maske_hata_ayikla.py`), sonra sentetik maskeyle test yaz.
 
 ## Yol haritası
 README.md'deki "Yol haritası" bölümüne bak ve aşama bitince işaretle.

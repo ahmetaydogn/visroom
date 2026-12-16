@@ -1,12 +1,18 @@
-"""Konum ilişkisi kuralları. Saf Python: GPU veya veritabanı gerektirmez, test edilebilir.
+"""Konum ilişkisi kuralları. GPU veya veritabanı gerektirmez, test edilebilir (sadece numpy).
 
 Koordinatlar piksel cinsinden, görüntü ekseni: y aşağı doğru artar.
 Derinlik (depth) verilirse Depth Anything'in göreli derinliği kullanılır: büyük değer = yakın.
+
+İki yol var:
+- Maske varsa (YOLOE-seg): "üstünde" için temas noktası kuralı (support_score). Kamera açısından bağımsız.
+- Maske yoksa: kutu geometrisi kuralları (eski yol; önden çekilmiş fotoğraflarda iyi çalışır).
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+import numpy as np
 
 from .models import Relation
 
@@ -17,7 +23,13 @@ class Box:
     y1: float
     x2: float
     y2: float
-    depth: float | None = None  # kutudaki ortanca göreli derinlik
+    depth: float | None = None  # kutudaki/maskedeki ortanca göreli derinlik
+    # (alt, üst) yüzdelik: büyük çapaların (masa, yatak) tek bir derinliği yoktur, bir aralığı vardır.
+    depth_range: tuple[float, float] | None = None
+    # Görüntü boyutunda bool maske (YOLOE-seg). Karşılaştırmaya ve repr'a girmez.
+    mask: np.ndarray | None = field(default=None, compare=False, repr=False)
+    # Çapanın destek bölgesi: maskesi + üstünde duran şeyler (klavye, kitap...). support_chain doldurur.
+    support: np.ndarray | None = field(default=None, compare=False, repr=False)
 
     @property
     def w(self) -> float:
@@ -45,16 +57,274 @@ def y_overlap(a: Box, b: Box) -> float:
 
 
 def depth_compatible(a: Box, b: Box, tol: float = 0.25) -> bool:
-    """İki kutu derinlikte birbirine yakın mı? Derinlik yoksa evet say."""
+    """a (nesne), b (çapa) ile derinlikte uyumlu mu? Derinlik yoksa evet say.
+    Çapanın derinlik aralığı varsa nesne o aralığa (payıyla) düşmeli; yoksa ortancalar karşılaştırılır."""
     if a.depth is None or b.depth is None:
         return True
+    if b.depth_range is not None:
+        lo, hi = b.depth_range
+        margin = tol * max(abs(lo), abs(hi), 1e-6)
+        return lo - margin <= a.depth <= hi + margin
     scale = max(abs(a.depth), abs(b.depth), 1e-6)
     return abs(a.depth - b.depth) / scale <= tol
 
 
-def relation(obj: Box, anchor: Box) -> tuple[Relation, float] | None:
-    """obj'nin anchor'a göre ilişkisi ve 0-1 arası güven skoru. İlişki yoksa None."""
-    if obj.w == 0 or anchor.w == 0 or not depth_compatible(obj, anchor):
+# --- destek yüzeyi kuralı (maskeli) ---
+#
+# Fikir: masa yüzeyi bir düzlemdir. Depth Anything'in göreli ters derinliği (disparity) bir düzlem üzerinde
+# görüntü koordinatlarının doğrusal fonksiyonudur: d ≈ a·x + b·y + c. Bir eşya masanın üstündeyse
+#   1) taban noktaları masa maskesinin dış bükey zarfının içindedir (eşyaların açtığı delikler ve dağınıklık dahil),
+#   2) tabanının derinliği, masa düzleminin o noktadaki tahminine uyar (zemindeki çanta, duvardaki resim uymaz).
+
+SUPPORT_MIN = 0.6        # taban noktalarının en az bu kadarı zarfın içinde olmalı
+SUPPORT_DEPTH_TOL = 0.08  # |taban derinliği - düzlem tahmini| / görüntünün derinlik aralığı
+# İkinci kademe: zarfın içinde daha az ama düzlemle çok iyi uyuşuyorsa (masanın örtülü köşesindeki laptop).
+SUPPORT_MIN_WEAK = 0.3
+TOP_SLICE = 0.35          # yüzey düzlemi maskenin dikey uzunluğunun üst bu kadarına uydurulur
+CONTACT_MIN = 0.3         # destek zinciri: taban sütunlarının en az bu kadarı bölgeye değmeli
+CONTACT_JUMP = 0.05       # tabandan temasa giden yolda 3 px'lik adımda izin verilen en büyük derinlik sıçraması / aralık
+CONTACT_TOTAL = 0.12      # taban ile temas noktası arasındaki toplam derinlik farkı / aralık
+CONTACT_REACH = 0.07      # taban ile destek arasındaki en büyük boşluk / görüntü yüksekliği (tespit edilmeyen kâğıt vb.)
+
+
+def _object_mask(obj: Box, shape: tuple[int, int]) -> np.ndarray:
+    """Nesnenin maskesi; yoksa kutusundan dikdörtgen maske."""
+    if obj.mask is not None:
+        return obj.mask
+    m = np.zeros(shape, dtype=bool)
+    h, w = shape
+    m[max(0, int(obj.y1)):min(h, int(obj.y2)), max(0, int(obj.x1)):min(w, int(obj.x2))] = True
+    return m
+
+
+def base_points(obj_mask: np.ndarray, margin: float = 0.1, inset: int = 2) -> tuple[np.ndarray, np.ndarray]:
+    """Nesnenin tabanı: her sütundaki en alt pikselin 'inset' kadar içi (kenar pikseli karışık derinlik taşır).
+    Kenarlardaki sütunlar (margin) atlanır: yuvarlak kenarlarda en alt nokta yanıltıcıdır.
+    Dönen: (satırlar, sütunlar)."""
+    h, w = obj_mask.shape
+    cols = np.flatnonzero(obj_mask.any(axis=0))
+    if cols.size == 0:
+        return np.array([], dtype=int), np.array([], dtype=int)
+    cut = int(cols.size * margin)
+    if cols.size - 2 * cut > 0:
+        cols = cols[cut:cols.size - cut]
+    bottom = h - 1 - np.argmax(obj_mask[::-1, cols], axis=0)
+    top = np.argmax(obj_mask[:, cols], axis=0)
+    rows = np.maximum(bottom - inset, top)
+    return rows, cols
+
+
+def convex_hull(points: np.ndarray) -> np.ndarray:
+    """2B dış bükey zarf (Andrew'un monoton zinciri). points: (N, 2) [x, y]. Saat yönünün tersine köşeler."""
+    pts = np.unique(points, axis=0)
+    if len(pts) < 3:
+        return pts
+    pts = pts[np.lexsort((pts[:, 1], pts[:, 0]))]
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower, upper = [], []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    for p in pts[::-1]:
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    return np.array(lower[:-1] + upper[:-1])
+
+
+def inside_hull(hull: np.ndarray, xs: np.ndarray, ys: np.ndarray, pad: float = 0.0) -> np.ndarray:
+    """Noktalar dış bükey çokgenin içinde mi (kenarlardan 'pad' piksel tolerans)?"""
+    if len(hull) < 3:
+        return np.zeros(xs.shape, dtype=bool)
+    inside = np.ones(xs.shape, dtype=bool)
+    for (x0, y0), (x1, y1) in zip(hull, np.roll(hull, -1, axis=0)):
+        ex, ey = x1 - x0, y1 - y0
+        length = max(np.hypot(ex, ey), 1e-9)
+        # saat yönünün tersine köşelerde iç taraf: çapraz çarpım >= 0 (y aşağı bakan eksende de tutarlı)
+        inside &= (ex * (ys - y0) - ey * (xs - x0)) / length >= -pad
+    return inside
+
+
+def _mask_outline(mask: np.ndarray) -> np.ndarray:
+    """Zarf için yeterli: her satırın en sol/en sağ ve her sütunun en üst/en alt pikseli."""
+    rows = np.flatnonzero(mask.any(axis=1))
+    cols = np.flatnonzero(mask.any(axis=0))
+    left = np.argmax(mask[rows], axis=1)
+    right = mask.shape[1] - 1 - np.argmax(mask[rows, ::-1], axis=1)
+    top = np.argmax(mask[:, cols], axis=0)
+    bottom = mask.shape[0] - 1 - np.argmax(mask[::-1, cols], axis=0)
+    xs = np.concatenate([left, right, cols, cols])
+    ys = np.concatenate([rows, rows, top, bottom])
+    return np.stack([xs, ys], axis=1)
+
+
+def fit_plane(depth: np.ndarray, mask: np.ndarray, max_points: int = 20000, keep: float = 0.7) -> np.ndarray | None:
+    """Maskedeki piksellere d = a·x + b·y + c uydur. Aykırıları (ayaklar, üstteki eşyalar) atmak için:
+    uydur, en iyi 'keep' oranını tut, tekrar uydur. Dönen: [a, b, c]."""
+    ys, xs = np.nonzero(mask)
+    if xs.size < 50:
+        return None
+    if xs.size > max_points:
+        idx = np.linspace(0, xs.size - 1, max_points).astype(int)
+        xs, ys = xs[idx], ys[idx]
+    A = np.stack([xs, ys, np.ones_like(xs)], axis=1).astype(np.float64)
+    d = depth[ys, xs].astype(np.float64)
+    coef = np.linalg.lstsq(A, d, rcond=None)[0]
+    for _ in range(2):
+        res = np.abs(A @ coef - d)
+        good = res <= np.quantile(res, keep)
+        coef = np.linalg.lstsq(A[good], d[good], rcond=None)[0]
+    return coef
+
+
+def surface_mask(anchor: Box, depth: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray | None]:
+    """Çapanın YÜZEYİ: maskenin, tabla düzlemine uyan pikselleri.
+    Düzlem maskenin ÜST DİLİMİNE (TOP_SLICE) uydurulur: tabla her zaman maskenin üstündedir. Bütün maskeye uydurulursa
+    YOLOE'nin maskeye kattığı ayaklar ve halı/zemin düzlemi kendine çeker ve onlar da 'yüzey' sayılır
+    (oda1: sandalyenin oturağı halıya değdiği için 'masanın üstünde' çıkıyordu).
+    Zarfa zemin girerse masanın önündeki her şey 'masanın üstü' sayılır. Dönen: (yüzey, düzlem)."""
+    if depth is None:
+        return anchor.mask, None
+    ys, xs = np.nonzero(anchor.mask)
+    if ys.size < 50:
+        return anchor.mask, None
+    # Üst dilim piksel SAYISINA göre değil, maskenin dikey UZUNLUĞUNA göre: oda1'de maskeye karışan halı
+    # (74 bin px) tabladan (21 bin px) büyüktü; "piksellerin üst yarısı" halının ortasına düşüyordu.
+    upper = np.zeros_like(anchor.mask)
+    top = ys <= ys.min() + TOP_SLICE * (ys.max() - ys.min())
+    upper[ys[top], xs[top]] = True
+    plane = fit_plane(depth, upper)
+    if plane is None:
+        return anchor.mask, None
+    fits = np.abs(depth[ys, xs] - (plane[0] * xs + plane[1] * ys + plane[2])) <= SUPPORT_DEPTH_TOL * _depth_span(depth)
+    surface = np.zeros_like(anchor.mask)
+    surface[ys[fits], xs[fits]] = True
+    if surface.sum() < 0.2 * anchor.mask.sum():  # düzlem tutmadıysa (çok eğri yüzey) maskeye geri dön
+        return anchor.mask, plane
+    return surface, plane
+
+
+def support_score(obj: Box, anchor: Box, depth: np.ndarray | None = None) -> float:
+    """obj, anchor'ın yüzeyinde duruyor mu? 0-1 (taban noktalarının zarf içindeki oranı). Değilse 0.
+    Çapa maskesi yoksa 0."""
+    if anchor.mask is None or obj.h == 0 or not anchor.mask.any():
+        return 0.0
+    om = _object_mask(obj, anchor.mask.shape)
+    rows, cols = base_points(om)
+    if rows.size == 0:
+        return 0.0
+    surface, plane = surface_mask(anchor, depth)
+    hull = convex_hull(_mask_outline(surface))
+    pad = 0.01 * max(anchor.w, anchor.h)
+    frac = float(inside_hull(hull, cols.astype(float), rows.astype(float), pad).mean())
+    if frac < SUPPORT_MIN_WEAK:
+        return 0.0
+    if depth is None or plane is None:
+        return frac if frac >= SUPPORT_MIN else 0.0
+    predicted = plane[0] * cols + plane[1] * rows + plane[2]
+    residual = float(np.median(np.abs(depth[rows, cols] - predicted)))
+    tol = SUPPORT_DEPTH_TOL * _depth_span(depth)
+    if frac >= SUPPORT_MIN and residual <= tol:
+        return frac
+    if frac >= SUPPORT_MIN_WEAK and residual <= tol / 2:
+        return frac
+    return 0.0
+
+
+def _depth_span(depth: np.ndarray) -> float:
+    lo, hi = np.percentile(depth, [2, 98])
+    return max(float(hi - lo), 1e-6)
+
+
+def contact_score(obj: Box, region: np.ndarray, depth: np.ndarray | None = None) -> float:
+    """Yerel temas: nesnenin tabanının altında (kısa bir boşlukla) 'region'a ait piksel var mı, ve aradaki
+    yolda derinlik SÜREKLİ mi? Aynı yüzeyde derinlik pürüzsüz değişir; başka bir yüzeye geçişte (örtülme
+    sınırı) Depth Anything'de keskin sıçrama olur. Düzlem varsaymaz: dağınık masa yüzeyi düzlemsel değildir.
+    0-1 (temas eden taban sütunlarının oranı)."""
+    if obj.h == 0 or not region.any():
+        return 0.0
+    h = region.shape[0]
+    om = _object_mask(obj, region.shape)
+    rows, cols = base_points(om)
+    if rows.size == 0:
+        return 0.0
+    other = region & ~om  # nesnenin kendi pikselleri kendisine destek olamaz
+    reach = max(4, int(0.3 * obj.h), int(CONTACT_REACH * h))
+    first = np.full(rows.shape, -1)
+    for k in range(1, reach + 1):
+        rr = np.minimum(rows + k, h - 1)
+        hit = (first < 0) & other[rr, cols]
+        first[hit] = rr[hit]
+    touching = first >= 0
+    frac = float(touching.mean())
+    if frac < CONTACT_MIN:
+        return 0.0
+    if depth is None:
+        return frac
+    rt, ct, ft = rows[touching], cols[touching], first[touching]
+    span = _depth_span(depth)
+    # Toplam fark: taban ile temas noktası.
+    if float(np.median(np.abs(depth[ft, ct] - depth[rt, ct]))) > CONTACT_TOTAL * span:
+        return 0.0
+    # Yol üzerindeki en büyük sıçrama (3 px adımla), sütun başına; sütunların ortancası.
+    step = 3
+    max_jump = np.zeros(rt.shape, dtype=np.float32)
+    for k in range(0, reach, step):
+        y0 = np.minimum(rt + k, ft)
+        y1 = np.minimum(rt + k + step, ft)
+        active = y1 > y0
+        if not active.any():
+            break
+        jump = np.abs(depth[y1, ct] - depth[y0, ct])
+        max_jump = np.where(active, np.maximum(max_jump, jump), max_jump)
+    if float(np.median(max_jump)) > CONTACT_JUMP * span:
+        return 0.0
+    return frac
+
+
+def support_chain(anchor: Box, others: list[Box], depth: np.ndarray | None = None, rounds: int = 3) -> np.ndarray:
+    """Çapanın destek bölgesi: maskesi + üstünde duranlar + onların üstünde/dibinde duranlar...
+    Masanın arka kenarı eşyalarla örtülüyse maske kısa kalır; zincir onu eşyalar üzerinden uzatır.
+    others: çapa olmayan maskeli tespitler (klavye, kitap, şişe, takip edilen eşyalar)."""
+    region = surface_mask(anchor, depth)[0].copy()  # ayaklar hariç: zincir zeminden başlamasın
+    pending = [o for o in others if o.mask is not None and o.mask.shape == region.shape]
+    for _ in range(rounds):
+        added = []
+        for o in pending:
+            if support_score(o, anchor, depth) >= SUPPORT_MIN_WEAK or contact_score(o, region, depth) >= CONTACT_MIN:
+                added.append(o)
+        if not added:
+            break
+        for o in added:
+            region |= o.mask
+        pending = [o for o in pending if all(o is not a for a in added)]
+    return region
+
+
+def relation(
+    obj: Box, anchor: Box, depth: np.ndarray | None = None, shelf: bool = False
+) -> tuple[Relation, float] | None:
+    """obj'nin anchor'a göre ilişkisi ve 0-1 arası güven skoru. İlişki yoksa None.
+    depth: görüntünün derinlik haritası (temas noktası kuralı için). shelf: çapa kitaplıksa
+    "üstünde" denmez (raftaki kitap kitaplığın maskesine basar ama "içinde"dir; bunu inside_shelf ele alır)."""
+    if obj.w == 0 or anchor.w == 0:
+        return None
+
+    # Maskeli yol: temas noktası. Derinliği kendi içinde yerel olarak kontrol eder.
+    if anchor.mask is not None and not shelf:
+        score = support_score(obj, anchor, depth)
+        if score > 0:
+            return Relation.on, score
+        if anchor.support is not None:  # masadaki bir şeye dayanıyor (klavyenin arkasındaki laptop)
+            score = contact_score(obj, anchor.support, depth)
+            if score > 0:
+                return Relation.on, 0.8 * score
+
+    if not depth_compatible(obj, anchor):
         return None
 
     xo = x_overlap(obj, anchor) / obj.w  # nesnenin ne kadarı çapanın hizasında
@@ -62,7 +332,8 @@ def relation(obj: Box, anchor: Box) -> tuple[Relation, float] | None:
     # Üstünde: nesnenin tabanı çapanın üst bandında, gövdesi çapanın üstünde.
     top_band_low = anchor.y1 - 0.05 * anchor.h
     top_band_high = anchor.y1 + 0.6 * anchor.h
-    if xo >= 0.6 and top_band_low <= obj.y2 <= top_band_high and obj.cy < anchor.cy:
+    if anchor.mask is None and not shelf and xo >= 0.6 and top_band_low <= obj.y2 <= top_band_high \
+            and obj.cy < anchor.cy:
         return Relation.on, min(1.0, xo)
 
     # Altında: nesne çapanın alt yarısında, hizasında ve tamamen içinde değil.
@@ -81,11 +352,13 @@ def relation(obj: Box, anchor: Box) -> tuple[Relation, float] | None:
 PRIORITY = {Relation.on: 0, Relation.inside: 0, Relation.under: 1, Relation.next_to: 2, Relation.near: 3}
 
 
-def best_anchor(obj: Box, anchors: dict[int, Box]) -> tuple[int, Relation, float] | None:
+def best_anchor(
+    obj: Box, anchors: dict[int, Box], depth: np.ndarray | None = None, shelves: set[int] = frozenset()
+) -> tuple[int, Relation, float] | None:
     """En anlamlı çapayı seç: önce ilişki türü önceliği, sonra güven."""
     found = []
     for anchor_id, box in anchors.items():
-        r = relation(obj, box)
+        r = relation(obj, box, depth, shelf=anchor_id in shelves)
         if r:
             found.append((PRIORITY[r[0]], -r[1], anchor_id, r[0], r[1]))
     if not found:
@@ -94,13 +367,15 @@ def best_anchor(obj: Box, anchors: dict[int, Box]) -> tuple[int, Relation, float
     return anchor_id, rel, conf
 
 
-def neighbors(obj: Box, anchors: dict[int, Box], exclude: int | None = None) -> list[int]:
+def neighbors(
+    obj: Box, anchors: dict[int, Box], exclude: int | None = None, depth: np.ndarray | None = None
+) -> list[int]:
     """'Sandalyenin yanında' gibi ikincil bilgiler için yanındaki çapalar."""
     out = []
     for anchor_id, box in anchors.items():
         if anchor_id == exclude:
             continue
-        r = relation(obj, box)
+        r = relation(obj, box, depth)
         if r and r[0] == Relation.next_to:
             out.append(anchor_id)
     return out
@@ -158,21 +433,27 @@ RELATION_TR = {
 
 
 def describe(rel: Relation | None, anchor_name: str | None, detail: dict | None = None) -> str:
-    """Veritabanı kaydını LLM'e verilecek kısa Türkçe olguya çevir."""
+    """Veritabanı kaydını LLM'e verilecek kısa, belirsizliği olmayan Türkçe olguya çevir."""
     detail = detail or {}
     parts = []
+    shelf = detail.get("shelf_level")
     if rel and anchor_name:
-        parts.append(RELATION_TR[rel].format(a=anchor_name))
-    if "shelf_level" in detail:
-        parts.append(f"alttan {detail['shelf_level']}. rafta")
+        if shelf and rel == Relation.inside:  # "kitaplık, alttan 1. raf" ("kitaplık içinde" demeye gerek yok)
+            parts.append(f"{anchor_name}, alttan {shelf}. raf")
+            shelf = None
+        else:
+            parts.append(RELATION_TR[rel].format(a=anchor_name))
+    if shelf:
+        parts.append(f"alttan {shelf}. raf")
     if "stack_position" in detail and "stack_size" in detail:
         pos, size = detail["stack_position"], detail["stack_size"]
+        # "4 kitaplık yığın" demiyoruz: "kitaplık" raf dolabı ile karışıyor.
         if pos == size:
-            parts.append(f"{size} kitaplık yığının en altında")
+            parts.append(f"{size} kitaptan oluşan yığının en altında")
         elif pos == 1:
-            parts.append(f"{size} kitaplık yığının en üstünde")
+            parts.append(f"{size} kitaptan oluşan yığının en üstünde")
         else:
-            parts.append(f"{size} kitaplık yığında üstten {pos}.")
+            parts.append(f"{size} kitaptan oluşan yığında üstten {pos}. sırada")
     if detail.get("neighbors"):
         parts.append(", ".join(detail["neighbors"]) + " yanında")
     return ", ".join(parts) if parts else "konumu belirsiz"

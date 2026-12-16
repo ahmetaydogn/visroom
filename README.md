@@ -13,7 +13,8 @@ fotoğraf ─► API (FastAPI) ─► kuyruk (Redis/RQ) ─► GPU worker
                                                    │ 1. YOLOE-26: çapalar (masa, koltuk, kitaplık) + eşyalar
                                                    │ 2. Depth Anything V2: göreli derinlik (önde/arkada)
                                                    │ 3. DINOv2: "benim termosum" eşleştirmesi (pgvector)
-                                                   │ 4. spatial.py: üstünde / altında / yanında / N. rafta / yığında kaçıncı
+                                                   │ 4. spatial.py: üstünde (maske + masa düzlemi + destek zinciri)
+                                                   │    / altında / yanında / N. rafta / yığında kaçıncı
                                                    ▼
                                          PostgreSQL: sightings tablosu
                                                    ▼
@@ -83,6 +84,7 @@ curl -X POST localhost:8000/ask -H 'Content-Type: application/json' -d '{"questi
 
 - [x] **Aşama 1, iskelet:** API, şema, elle konum bildirme, kitap yığını, soru cevap, fotoğraf işleme hattı.
 - [ ] **Aşama 1, gerçek fotoğraflarla ayar:** 30-50 oda fotoğrafıyla `spatial.py` eşiklerini ve `MATCH_THRESHOLD`'u ayarlamak.
+  (İlk 4 fotoğraf: masadaki eşyalar 14/14 doğru. Kitaplık tespiti zayıf, raf/yığın kuralları henüz gerçek fotoğrafta denenmedi.)
 - [ ] **Aşama 2:** Kitap sırtı OCR (PaddleOCR veya yerel VLM) ile kitapları adından tanımak; emin olunmayan ilişkilerde yerel VLM'e danışmak.
 - [ ] **Aşama 3:** Ses: faster-whisper ile "bu benim termosum, masamın üstünde" ve "termosum nerede" sesli komutları.
 - [ ] **Aşama 4:** Video: ffmpeg ile anahtar kareler, ByteTrack ile aynı nesneyi tekrar saymamak.

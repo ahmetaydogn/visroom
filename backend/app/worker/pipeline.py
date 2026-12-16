@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
+from dataclasses import replace
 
 from PIL import Image
 from sqlalchemy import select
@@ -10,10 +12,11 @@ from sqlalchemy import select
 from ..config import get_settings
 from ..db import SessionLocal
 from ..models import Anchor, Item, ItemReference, Observation, Relation, Sighting, Stack
-from ..spatial import best_anchor, group_stacks, inside_shelf, neighbors, shelf_level
+from ..spatial import best_anchor, group_stacks, inside_shelf, neighbors, shelf_level, support_chain
 from .matching import assign_greedy, cosine_distance, item_costs
 from .vision import Vision, crop, with_depth
 
+log = logging.getLogger("visroom.worker")
 _vision: Vision | None = None
 
 
@@ -68,7 +71,12 @@ def _process(session, obs: Observation) -> None:
     prompts = {a.detector_prompt for a in anchors} | {i.detector_prompt for i in items}
     if stacks:
         prompts.add("book")
+    prompts |= set(s.support_prompts)  # destek zinciri için (eşya olarak kaydedilmez)
     dets = v.detect(image, sorted(prompts))
+    log.warning(
+        "gözlem %s: %d tespit: %s", obs.id, len(dets),
+        ", ".join(f"{d.prompt}({d.conf:.2f})@{[round(c) for c in (d.box.x1, d.box.y1, d.box.x2, d.box.y2)]}" for d in dets),
+    )
     depth = v.depth_map(image) if dets else None
     boxes = [with_depth(d.box, depth) for d in dets]
 
@@ -96,6 +104,15 @@ def _process(session, obs: Observation) -> None:
             used.add(det_idx)
     anchor_by_id = {a.id: a for a in anchors}
 
+    # 1b) Destek zinciri: masanın üstündeki her şey (klavye, kitap, eşyalar) masanın destek bölgesine eklenir.
+    #     Kitaplıkta yapılmaz: raftaki kitaplar "içinde"dir, inside_shelf ele alır.
+    #     Çapa sınıfındaki fazladan tespitler (ör. sehpanın "desk" diye ikinci tespiti) zincire girmez.
+    anchor_prompts = {a.detector_prompt for a in anchors}
+    others = [boxes[i] for i, d in enumerate(dets) if d.prompt not in anchor_prompts]
+    for aid, abox in list(anchor_boxes.items()):
+        if abox.mask is not None and not anchor_by_id[aid].shelf_levels:
+            anchor_boxes[aid] = replace(abox, support=support_chain(abox, others, depth))
+
     # 2) Eşyaları bul (yığın üyesi kitaplar hariç, onlar 3. adımda).
     sightings: list[Sighting] = []
     tracked = [i for i in items if i.id not in stack_item_ids]
@@ -118,7 +135,9 @@ def _process(session, obs: Observation) -> None:
             continue
         for item_id, det_idx in matches.items():
             used.add(det_idx)
-            sightings.append(_locate(item_id, obs, boxes[det_idx], anchor_boxes, anchor_by_id, conf[item_id]))
+            sightings.append(
+                _locate(item_id, obs, boxes[det_idx], anchor_boxes, anchor_by_id, conf[item_id], depth)
+            )
 
     # 3) Kitap yığınları: kayıtlı yığının kitap sayısına en yakın tespit edilen yığını eşle.
     #    (2. aşamada bunun yerine sırt yazısı OCR'ı gelecek.)
@@ -133,7 +152,7 @@ def _process(session, obs: Observation) -> None:
         groups.remove(g)
         size = len(st.members)
         for member, det_idx in zip(st.members, g):  # ikisi de üstten alta sıralı
-            sg = _locate(member.item_id, obs, boxes[det_idx], anchor_boxes, anchor_by_id, dets[det_idx].conf)
+            sg = _locate(member.item_id, obs, boxes[det_idx], anchor_boxes, anchor_by_id, dets[det_idx].conf, depth)
             sg.stack_id = st.id
             sg.detail = {**sg.detail, "stack_position": member.position, "stack_size": size}
             sightings.append(sg)
@@ -141,7 +160,7 @@ def _process(session, obs: Observation) -> None:
     session.add_all(sightings)
 
 
-def _locate(item_id, obs, box, anchor_boxes, anchor_by_id, confidence) -> Sighting:
+def _locate(item_id, obs, box, anchor_boxes, anchor_by_id, confidence, depth=None) -> Sighting:
     detail: dict = {}
     relation, anchor_id = None, None
     for aid, abox in anchor_boxes.items():  # önce raf içi
@@ -151,10 +170,11 @@ def _locate(item_id, obs, box, anchor_boxes, anchor_by_id, confidence) -> Sighti
             detail["shelf_level"] = shelf_level(box, abox, a.shelf_levels)
             break
     if relation is None:
-        found = best_anchor(box, anchor_boxes)
+        shelves = {aid for aid, a in anchor_by_id.items() if a.shelf_levels}
+        found = best_anchor(box, anchor_boxes, depth, shelves)
         if found:
             anchor_id, relation, _ = found
-    near = neighbors(box, anchor_boxes, exclude=anchor_id)
+    near = neighbors(box, anchor_boxes, exclude=anchor_id, depth=depth)
     if near:
         detail["neighbors"] = [anchor_by_id[i].name for i in near]
     return Sighting(

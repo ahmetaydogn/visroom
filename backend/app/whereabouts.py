@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from .config import get_settings
 from .models import Anchor, Item, Sighting
 from .spatial import describe
 
@@ -42,12 +44,27 @@ def most_frequent(session: Session, item_id: int, limit: int = 3) -> list[Place]
     return [Place(describe(rel, name), anchor_id, seen_at=last, count=n) for anchor_id, rel, name, n, last in rows]
 
 
+def local_time(dt: datetime, tz: str | None = None, now: datetime | None = None) -> str:
+    """UTC kaydı kullanıcının saatine çevir ve göreli yaz: 'bugün 14:00', 'dün 09:30', '12.12.2026 20:15'."""
+    zone = ZoneInfo(tz or get_settings().timezone)
+    if dt.tzinfo is None:  # saat dilimsiz gelirse UTC kabul et
+        dt = dt.replace(tzinfo=ZoneInfo("UTC"))
+    local = dt.astimezone(zone)
+    today = (now or datetime.now(zone)).astimezone(zone).date()
+    days = (today - local.date()).days
+    if days == 0:
+        return f"bugün {local:%H:%M}"
+    if days == 1:
+        return f"dün {local:%H:%M}"
+    return f"{local:%d.%m.%Y %H:%M}"
+
+
 def fact_sheet(session: Session, item: Item) -> str:
     """LLM'e verilecek olgular. LLM sadece bunlara dayanarak cevap verir."""
     last = last_seen(session, item.id)
     if not last:
         return f"- {item.name}: hiç görülmedi."
-    lines = [f"- {item.name}: en son {last.seen_at:%Y-%m-%d %H:%M} tarihinde {last.text}."]
+    lines = [f"- {item.name}: en son {local_time(last.seen_at)} görüldü: {last.text}."]
     freq = most_frequent(session, item.id)
     if freq:
         lines.append("  En sık görüldüğü yerler: " + "; ".join(f"{p.text} ({p.count} kez)" for p in freq))
