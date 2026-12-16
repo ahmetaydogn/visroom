@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .config import get_settings
@@ -23,8 +23,12 @@ class Place:
 
 
 def last_seen(session: Session, item_id: int) -> Place | None:
+    """Konumu bilinen en son kayıt. relation=None kayıtlar ("konumu belirsiz") önceki doğru konumu ezmesin."""
     s = session.scalars(
-        select(Sighting).where(Sighting.item_id == item_id).order_by(Sighting.seen_at.desc()).limit(1)
+        select(Sighting)
+        .where(Sighting.item_id == item_id, Sighting.relation.is_not(None))
+        .order_by(Sighting.seen_at.desc(), Sighting.id.desc())
+        .limit(1)
     ).first()
     if not s:
         return None
@@ -32,16 +36,41 @@ def last_seen(session: Session, item_id: int) -> Place | None:
     return Place(describe(s.relation, anchor_name, s.detail), s.anchor_id, seen_at=s.seen_at)
 
 
+def _shelf_of(detail: dict | None) -> int | None:
+    value = (detail or {}).get("shelf_level")
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def most_frequent(session: Session, item_id: int, limit: int = 3) -> list[Place]:
+    """En sık görülen yerler: (çapa, ilişki, raf katı) üçlüsüne göre gruplanır; "alttan 1. raf" ile "alttan 3. raf"
+    ayrı yerlerdir. Gruplama Python'da: JSON alanından okuma PostgreSQL (JSON) ve SQLite'ta farklı derlenir,
+    bir eşyanın kayıt sayısı da küçüktür."""
     rows = session.execute(
-        select(Sighting.anchor_id, Sighting.relation, Anchor.name, func.count().label("n"), func.max(Sighting.seen_at))
+        select(Sighting.anchor_id, Sighting.relation, Anchor.name, Sighting.detail, Sighting.seen_at)
         .outerjoin(Anchor, Anchor.id == Sighting.anchor_id)
-        .where(Sighting.item_id == item_id)
-        .group_by(Sighting.anchor_id, Sighting.relation, Anchor.name)
-        .order_by(func.count().desc())
-        .limit(limit)
+        .where(Sighting.item_id == item_id, Sighting.relation.is_not(None))
     ).all()
-    return [Place(describe(rel, name), anchor_id, seen_at=last, count=n) for anchor_id, rel, name, n, last in rows]
+    groups: dict[tuple, dict] = {}
+    for anchor_id, rel, name, detail, seen_at in rows:
+        shelf = _shelf_of(detail)
+        g = groups.setdefault((anchor_id, rel, shelf), {"name": name, "n": 0, "last": None})
+        g["n"] += 1
+        if seen_at is not None and (g["last"] is None or seen_at > g["last"]):
+            g["last"] = seen_at
+    ranked = sorted(
+        groups.items(),
+        key=lambda kv: (-kv[1]["n"], -(kv[1]["last"].timestamp() if kv[1]["last"] else 0.0)),
+    )[:limit]
+    return [
+        Place(
+            describe(rel, g["name"], {"shelf_level": shelf} if shelf else None),
+            anchor_id, seen_at=g["last"], count=g["n"],
+        )
+        for (anchor_id, rel, shelf), g in ranked
+    ]
 
 
 def local_time(dt: datetime, tz: str | None = None, now: datetime | None = None) -> str:

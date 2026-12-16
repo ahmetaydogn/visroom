@@ -2,6 +2,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict
 
+from .models import Relation
+
 
 class RoomIn(BaseModel):
     name: str
@@ -36,7 +38,7 @@ class ManualSightingIn(BaseModel):
     room_id: int
     text: str | None = None          # "çalışma masamın üstünde"
     anchor_id: int | None = None
-    relation: str | None = None      # on / under / next_to / inside / near
+    relation: Relation | None = None  # on / under / next_to / inside / near; başka metin 422 döner
     shelf_level: int | None = None
 
 

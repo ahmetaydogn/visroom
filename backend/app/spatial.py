@@ -213,12 +213,26 @@ def support_score(obj: Box, anchor: Box, depth: np.ndarray | None = None) -> flo
     Çapa maskesi yoksa 0."""
     if anchor.mask is None or obj.h == 0 or not anchor.mask.any():
         return 0.0
+    return _support_on_surface(obj, anchor, depth, _surface_hull(anchor, depth))
+
+
+def _surface_hull(anchor: Box, depth: np.ndarray | None) -> tuple[np.ndarray | None, np.ndarray]:
+    """Çapanın yüzey düzlemi ve yüzeyin dış bükey zarfı. support_chain bunu bir kez hesaplar, her turda kullanır."""
+    surface, plane = surface_mask(anchor, depth)
+    return plane, convex_hull(_mask_outline(surface))
+
+
+def _support_on_surface(
+    obj: Box, anchor: Box, depth: np.ndarray | None, surface_hull: tuple[np.ndarray | None, np.ndarray]
+) -> float:
+    """support_score'un çekirdeği: düzlem ve zarf önceden hesaplanmış. Çapa maskesi dolu olmalı."""
+    if obj.h == 0:
+        return 0.0
     om = _object_mask(obj, anchor.mask.shape)
     rows, cols = base_points(om)
     if rows.size == 0:
         return 0.0
-    surface, plane = surface_mask(anchor, depth)
-    hull = convex_hull(_mask_outline(surface))
+    plane, hull = surface_hull
     pad = 0.01 * max(anchor.w, anchor.h)
     frac = float(inside_hull(hull, cols.astype(float), rows.astype(float), pad).mean())
     if frac < SUPPORT_MIN_WEAK:
@@ -290,12 +304,17 @@ def support_chain(anchor: Box, others: list[Box], depth: np.ndarray | None = Non
     """Çapanın destek bölgesi: maskesi + üstünde duranlar + onların üstünde/dibinde duranlar...
     Masanın arka kenarı eşyalarla örtülüyse maske kısa kalır; zincir onu eşyalar üzerinden uzatır.
     others: çapa olmayan maskeli tespitler (klavye, kitap, şişe, takip edilen eşyalar)."""
-    region = surface_mask(anchor, depth)[0].copy()  # ayaklar hariç: zincir zeminden başlamasın
+    surface, plane = surface_mask(anchor, depth)
+    region = surface.copy()  # ayaklar hariç: zincir zeminden başlamasın
+    # Yüzey, düzlem ve zarf turdan tura değişmez: bir kez hesapla (önceden her eşya için yeniden hesaplanıyordu).
+    has_mask = anchor.mask is not None and anchor.mask.any()
+    surface_hull = (plane, convex_hull(_mask_outline(surface))) if has_mask else None
     pending = [o for o in others if o.mask is not None and o.mask.shape == region.shape]
     for _ in range(rounds):
         added = []
         for o in pending:
-            if support_score(o, anchor, depth) >= SUPPORT_MIN_WEAK or contact_score(o, region, depth) >= CONTACT_MIN:
+            on_surface = has_mask and _support_on_surface(o, anchor, depth, surface_hull) >= SUPPORT_MIN_WEAK
+            if on_surface or contact_score(o, region, depth) >= CONTACT_MIN:
                 added.append(o)
         if not added:
             break
@@ -321,20 +340,30 @@ def merge_parts(main: Box, parts: list[Box], depth: np.ndarray | None = None) ->
     (geniş fotoğraflarda sol/sağ yarı). 'main' ile (dolaylı olarak) örtüşen parçalar birleşir; ayrı duranlar
     (aynı sınıftan ikinci bir masa, 'desk' diye tespit edilen sehpa) birleşmez. Derinlik alanları sıfırlanır;
     çağıran yeniden hesaplamalı (with_depth)."""
+    return merge_parts_indices(main, parts, depth)[0]
+
+
+def merge_parts_indices(main: Box, parts: list[Box], depth: np.ndarray | None = None) -> tuple[Box, list[int]]:
+    """merge_parts + gerçekten birleştirilen 'parts' indeksleri (artan sırada). Hiçbiri birleşmezse (main, []).
+    Düzlem surface_mask ile (maskenin üst dilimi) bulunur: bütün maskeye uydurulursa YOLOE'nin maskeye kattığı
+    halı/ayak pikselleri düzlemi kendine çeker ve _coplanar yanlış karar verir."""
     merged = main
-    rest = list(parts)
-    plane = fit_plane(depth, main.mask) if depth is not None and main.mask is not None else None
+    rest = list(range(len(parts)))
+    plane = surface_mask(main, depth)[1] if depth is not None and main.mask is not None else None
+    taken: list[int] = []
     changed = True
     while changed:
         changed = False
-        for p in list(rest):
+        for j in list(rest):
+            p = parts[j]
             if boxes_overlap(merged, p) and _coplanar(p, merged, plane, depth):
                 mask = merged.mask | p.mask if merged.mask is not None and p.mask is not None else merged.mask
                 merged = Box(min(merged.x1, p.x1), min(merged.y1, p.y1), max(merged.x2, p.x2), max(merged.y2, p.y2),
                              mask=mask)
-                rest.remove(p)
+                rest.remove(j)
+                taken.append(j)
                 changed = True
-    return merged
+    return merged, sorted(taken)
 
 
 def _coplanar(part: Box, merged: Box, plane, depth) -> bool:
@@ -424,14 +453,16 @@ def best_anchor(
 
 
 def neighbors(
-    obj: Box, anchors: dict[int, Box], exclude: int | None = None, depth: np.ndarray | None = None
+    obj: Box, anchors: dict[int, Box], exclude: int | None = None, depth: np.ndarray | None = None,
+    shelves: set[int] = frozenset(),
 ) -> list[int]:
-    """'Sandalyenin yanında' gibi ikincil bilgiler için yanındaki çapalar."""
+    """'Sandalyenin yanında' gibi ikincil bilgiler için yanındaki çapalar.
+    shelves: kitaplık çapaları; best_anchor'daki gibi relation'a shelf=True geçilir."""
     out = []
     for anchor_id, box in anchors.items():
         if anchor_id == exclude:
             continue
-        r = relation(obj, box, depth)
+        r = relation(obj, box, depth, shelf=anchor_id in shelves)
         if r and r[0] == Relation.next_to:
             out.append(anchor_id)
     return out

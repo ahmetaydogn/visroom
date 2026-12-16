@@ -23,7 +23,7 @@ from PIL import Image, ImageDraw, ImageFont
 from .config import get_settings
 from .models import Relation
 from .textmatch import prompt_list
-from .spatial import best_anchor, boxes_overlap, merge_parts, support_chain, surface_mask, vlm_candidate
+from .spatial import best_anchor, merge_parts_indices, support_chain, surface_mask, vlm_candidate
 from .worker.vision import Vision, with_depth
 from .worker.vlm import ask_on
 
@@ -72,10 +72,10 @@ def evaluate(folder: Path, use_vlm: bool = False) -> None:
             # (eşyalar da destek olabilir: kalemlik defterin, defter masanın üstünde)
             desk = boxes[desk_i]
             parts = [boxes[i] for i in anchor_idx if i != desk_i]
-            merged = merge_parts(desk, parts, depth)
-            if merged is not desk:
+            merged, taken = merge_parts_indices(desk, parts, depth)
+            if taken:
                 desk = with_depth(merged, depth)
-                merged_note = f"  ({1 + sum(boxes_overlap(merged, p) for p in parts)} parçadan birleştirildi)"
+                merged_note = f"  ({1 + len(taken)} parçadan birleştirildi)"
             if desk.mask is not None:
                 desk = replace(desk, support=support_chain(desk, others, depth))
 

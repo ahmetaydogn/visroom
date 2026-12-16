@@ -72,3 +72,14 @@ def test_save_upload_exactly_limit_ok(media):
     assert (media / "references").exists()
     assert sum(p.stat().st_size for p in (media / "references").iterdir()) == main.MAX_UPLOAD_BYTES
     assert path.endswith(".png")
+
+
+@pytest.mark.parametrize("url", ["ftp://localhost:11434", "file://localhost/etc/passwd", "ws://ollama:11434"])
+def test_ollama_url_non_http_scheme_rejected(url):
+    """D3: yerel host olsa da şema http/https olmalı."""
+    with pytest.raises(ValidationError, match="http veya https"):
+        Settings(_env_file=None, ollama_url=url)
+
+
+def test_ollama_url_https_local_accepted():
+    assert Settings(_env_file=None, ollama_url="https://localhost:11434").ollama_url == "https://localhost:11434"

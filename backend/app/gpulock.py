@@ -31,8 +31,9 @@ def gpu_lock(timeout: int = 600, blocking_timeout: int = 180, client=None) -> It
     `blocking_timeout`: kilit için en çok bu kadar beklenir; dolarsa uyarıyla kilitsiz devam edilir
     (soruyu/işi tamamen düşürmektense OOM riskini almak daha az kötü; kilit sahibi zaten `timeout` ile sınırlı)."""
     lock = None
+    owned_client = client is None  # kendi açtığımız istemciyi kapatırız (api uzun yaşar, bağlantı sızmasın)
     try:
-        if client is None:
+        if owned_client:
             client = Redis.from_url(get_settings().redis_url, socket_connect_timeout=2, socket_timeout=5)
         lock = client.lock(LOCK_NAME, timeout=timeout, blocking_timeout=blocking_timeout)
         if not lock.acquire():
@@ -49,6 +50,11 @@ def gpu_lock(timeout: int = 600, blocking_timeout: int = 180, client=None) -> It
                 lock.release()
             except RedisError as e:  # LockError da RedisError: kilidin süresi dolmuş olabilir
                 log.warning("GPU kilidi bırakılamadı (%s)", e.__class__.__name__)
+        if owned_client and client is not None:
+            try:
+                client.close()
+            except RedisError as e:
+                log.warning("Redis istemcisi kapatılamadı (%s)", e.__class__.__name__)
 
 
 def unload_ollama_if_loaded(ollama_url: str, http_client=None) -> list[str]:

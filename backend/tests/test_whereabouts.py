@@ -27,3 +27,77 @@ def test_strip_thinking():
 
     assert strip_thinking("hmm, düşünelim...\n</think>\n\nTermosun masanın üstünde.") == "Termosun masanın üstünde."
     assert strip_thinking("Termosun masanın üstünde.") == "Termosun masanın üstünde."
+
+
+# --- Görev 1.3: veritabanı sorguları (bellekte SQLite) ---
+
+from app.models import Anchor, Item, Observation, ObservationSource, Relation, Room, Sighting  # noqa: E402
+from app.whereabouts import last_seen, most_frequent  # noqa: E402
+
+
+def _seed(session):
+    room = Room(name="salon")
+    session.add(room)
+    session.flush()
+    desk = Anchor(room_id=room.id, name="çalışma masası", detector_prompt="desk")
+    shelf = Anchor(room_id=room.id, name="kitaplık", detector_prompt="bookshelf", shelf_levels=4)
+    item = Item(name="defter", detector_prompt="notebook", aliases=[])
+    session.add_all([desk, shelf, item])
+    session.flush()
+    obs = Observation(room_id=room.id, source=ObservationSource.manual, status="done")
+    session.add(obs)
+    session.flush()
+
+    def add(day, anchor, rel, detail=None):
+        session.add(Sighting(item_id=item.id, observation_id=obs.id, anchor_id=anchor.id if anchor else None,
+                             relation=rel, detail=detail or {}, seen_at=datetime(2026, 12, day, 12, tzinfo=timezone.utc)))
+
+    return item, desk, shelf, add
+
+
+def test_last_seen_ignores_uncertain(db_session):
+    """Y2: sonradan gelen 'konumu belirsiz' kayıt önceki geçerli konumu ezmez."""
+    item, desk, _, add = _seed(db_session)
+    add(1, desk, Relation.on)
+    add(5, None, None, {"neighbors": ["koltuk"]})
+    db_session.commit()
+    place = last_seen(db_session, item.id)
+    assert place.text == "çalışma masası üstünde" and place.anchor_id == desk.id
+
+
+def test_last_seen_only_uncertain_is_none(db_session):
+    item, _, _, add = _seed(db_session)
+    add(5, None, None)
+    db_session.commit()
+    assert last_seen(db_session, item.id) is None
+
+
+def test_most_frequent_groups_by_shelf_level_and_skips_uncertain(db_session):
+    """O4: raf katı gruplamaya ve metne girer; relation=None kayıtlar sayılmaz."""
+    item, desk, shelf, add = _seed(db_session)
+    for day in (1, 2, 3):
+        add(day, shelf, Relation.inside, {"shelf_level": 1})
+    for day in (4, 5):
+        add(day, shelf, Relation.inside, {"shelf_level": 3})
+    add(6, desk, Relation.on)
+    for day in (7, 8, 9, 10):
+        add(day, None, None)
+    db_session.commit()
+
+    places = most_frequent(db_session, item.id)
+    assert [(p.text, p.count) for p in places] == [
+        ("kitaplık, alttan 1. raf", 3),
+        ("kitaplık, alttan 3. raf", 2),
+        ("çalışma masası üstünde", 1),
+    ]
+    assert places[0].seen_at.day == 3
+    assert all("belirsiz" not in p.text for p in places)
+
+
+def test_most_frequent_tie_broken_by_recency_and_limit(db_session):
+    item, desk, shelf, add = _seed(db_session)
+    add(1, desk, Relation.on)
+    add(2, shelf, Relation.inside, {"shelf_level": 2})
+    db_session.commit()
+    places = most_frequent(db_session, item.id, limit=1)
+    assert [p.text for p in places] == ["kitaplık, alttan 2. raf"]

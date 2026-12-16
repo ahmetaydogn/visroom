@@ -14,7 +14,7 @@ from ..db import SessionLocal
 from ..gpulock import gpu_lock, unload_ollama_if_loaded
 from ..models import Anchor, Item, ItemReference, Observation, Relation, Sighting, Stack
 from ..spatial import (
-    best_anchor, boxes_overlap, group_stacks, inside_shelf, merge_parts, neighbors, shelf_level, support_chain,
+    best_anchor, group_stacks, inside_shelf, merge_parts_indices, neighbors, shelf_level, support_chain,
     vlm_candidate, x_overlap, y_overlap,
 )
 from ..textmatch import prompt_list
@@ -62,6 +62,9 @@ def process_observation(observation_id: int) -> None:
     s = get_settings()
     with SessionLocal() as session:
         obs = session.get(Observation, observation_id)
+        if obs is None:  # iş kuyruktayken kayıt silinmiş olabilir; kilit almaya ve modelleri yüklemeye gerek yok
+            log.warning("gözlem %s bulunamadı, işlem atlandı", observation_id)
+            return
         # Kilit: api'deki /ask (Ollama LLM) ile aynı anda GPU kullanılmasın.
         with gpu_lock():
             try:
@@ -130,11 +133,13 @@ def _process(session, obs: Observation) -> None:
             continue
         if len(group) == 1:
             # Tek çapa: örtüşen parçalarını birleştir (YOLOE büyük masayı parça parça verebilir).
+            # Yalnızca gerçekten birleşen parçalar "kullanıldı" sayılır: örtüşüp düzlem şartından kalanlar
+            # (masanın arkasıyla sehpayı kapsayan tespit) başka bir eşyaya/çapaya aday kalır.
             parts = [boxes[i] for i in cand[1:]]
-            merged = merge_parts(boxes[cand[0]], parts, depth)
-            if merged is not boxes[cand[0]]:
+            merged, taken = merge_parts_indices(boxes[cand[0]], parts, depth)
+            if taken:
                 boxes[cand[0]] = with_depth(merged, depth)
-                used.update(i for i in cand[1:] if boxes_overlap(merged, boxes[i]))
+                used.update(cand[1:][j] for j in taken)
             pairs = {group[0].id: cand[0]}
         elif any(a.embedding is None for a in group):
             pairs = dict(zip([a.id for a in group], cand))
@@ -202,7 +207,12 @@ def _process(session, obs: Observation) -> None:
             sightings.append(sg)
 
     _ask_vlm(image, uncertain, anchor_boxes, anchor_by_id)
-    session.add_all(sightings)
+    # Konumu bulunamayan tespitler kaydedilmez: "son görüldü" bilgisini "konumu belirsiz" ile ezerlerdi.
+    # (CLAUDE.md: yanlış konum, hiç konum olmamasından kötü; belirsiz kayıt da önceki doğru konumu gölgeler.)
+    located = [sg for sg in sightings if sg.relation is not None]
+    if len(located) < len(sightings):
+        log.warning("gözlem %s: konumu belirsiz %d tespit kaydedilmedi", obs.id, len(sightings) - len(located))
+    session.add_all(located)
 
 
 def _ask_vlm(image, uncertain, anchor_boxes, anchor_by_id) -> None:
@@ -237,6 +247,7 @@ def _overlap(a, b) -> float:
 def _locate(item_id, obs, box, anchor_boxes, anchor_by_id, confidence, depth=None) -> Sighting:
     detail: dict = {}
     relation, anchor_id = None, None
+    shelves = {aid for aid, a in anchor_by_id.items() if a.shelf_levels}
     for aid, abox in anchor_boxes.items():  # önce raf içi
         a = anchor_by_id[aid]
         if a.shelf_levels and inside_shelf(box, abox):
@@ -244,11 +255,10 @@ def _locate(item_id, obs, box, anchor_boxes, anchor_by_id, confidence, depth=Non
             detail["shelf_level"] = shelf_level(box, abox, a.shelf_levels)
             break
     if relation is None:
-        shelves = {aid for aid, a in anchor_by_id.items() if a.shelf_levels}
         found = best_anchor(box, anchor_boxes, depth, shelves)
         if found:
             anchor_id, relation, _ = found
-    near = neighbors(box, anchor_boxes, exclude=anchor_id, depth=depth)
+    near = neighbors(box, anchor_boxes, exclude=anchor_id, depth=depth, shelves=shelves)
     if near:
         detail["neighbors"] = [anchor_by_id[i].name for i in near]
     return Sighting(

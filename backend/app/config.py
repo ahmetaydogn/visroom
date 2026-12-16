@@ -39,11 +39,14 @@ class Settings(BaseSettings):
     @classmethod
     def _ollama_must_be_local(cls, v: str) -> str:
         """Yanlış bir .env ayarı oda fotoğraflarını dış sunucuya göndermesin."""
-        host = urlparse(v).hostname  # küçük harfe çevirir, IPv6 köşeli parantezlerini atar
+        parsed = urlparse(v)
+        host = parsed.hostname  # küçük harfe çevirir, IPv6 köşeli parantezlerini atar
         if host not in LOCAL_OLLAMA_HOSTS:
             raise ValueError(
                 f"OLLAMA_URL yerel olmalı ({', '.join(sorted(LOCAL_OLLAMA_HOSTS))}); verilen host: {host!r}"
             )
+        if parsed.scheme not in ("http", "https"):  # ftp://localhost:11434 gibi adresler httpx'te zaten çalışmaz
+            raise ValueError(f"OLLAMA_URL http veya https olmalı; verilen şema: {parsed.scheme!r}")
         return v
 
 

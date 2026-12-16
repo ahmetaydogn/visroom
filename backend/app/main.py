@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import jobs, llm
@@ -20,19 +23,20 @@ from .schemas import (
     StackIn, StackOut, WhereaboutsOut,
 )
 from .spatial import describe
-from .textmatch import find_items, parse_relation, parse_shelf_level
+from .textmatch import find_items, parse_relation, parse_shelf_level, tokens
 from .whereabouts import last_seen, most_frequent
 
-app = FastAPI(title="Visroom", version="0.1.0")
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    Path(get_settings().media_dir).mkdir(parents=True, exist_ok=True)
+    init_db()
+    yield
+
+
+app = FastAPI(title="Visroom", version="0.1.0", lifespan=lifespan)
 WEB_DIR = Path(__file__).resolve().parent.parent.parent / "web"
 if not WEB_DIR.exists():  # docker içinde
     WEB_DIR = Path("/srv/web")
-
-
-@app.on_event("startup")
-def _startup() -> None:
-    Path(get_settings().media_dir).mkdir(parents=True, exist_ok=True)
-    init_db()
 
 
 @app.get("/", include_in_schema=False)
@@ -72,7 +76,11 @@ def _save_upload(file: UploadFile, kind: str) -> str:
 def create_room(body: RoomIn, db: Session = Depends(get_session)):
     room = Room(name=body.name)
     db.add(room)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:  # oda adı benzersiz
+        db.rollback()
+        raise HTTPException(409, f"bu adla bir oda zaten var: {body.name}") from None
     return room
 
 
@@ -108,19 +116,27 @@ def create_item(
     db: Session = Depends(get_session),
 ):
     """'Bu benim termosum, çalışma masamın üstünde': ad + referans foto + isteğe bağlı konum cümlesi.
-    detector_prompt virgülle birden çok istem alabilir: "thermos, bottle"."""
+    detector_prompt virgülle birden çok istem alabilir: "thermos, bottle".
+    Hepsi tek commit'te yazılır: konum (ör. olmayan oda → 404) ya da fotoğraf (400/413) hatalıysa yarım kayıt
+    kalmaz. Gömme işi ancak commit başarılı olunca kuyruğa atılır."""
     item = Item(name=name, detector_prompt=detector_prompt, aliases=[a.strip() for a in aliases.split(",") if a.strip()])
     db.add(item)
     db.flush()
+    if where and room_id:
+        _manual_sighting(db, item.id, ManualSightingIn(room_id=room_id, text=where))
+    ref = None
     if image is not None:
         ref = ItemReference(item_id=item.id, image_path=_save_upload(image, "references"))
         db.add(ref)
-        db.flush()
+    try:
         db.commit()
+    except BaseException:
+        db.rollback()
+        if ref is not None:  # kayıt yoksa diskteki fotoğraf da kalmasın
+            Path(ref.image_path).unlink(missing_ok=True)
+        raise
+    if ref is not None:
         jobs.enqueue_reference(ref.id)
-    if where and room_id:
-        _manual_sighting(db, item.id, ManualSightingIn(room_id=room_id, text=where))
-    db.commit()
     return item
 
 
@@ -130,6 +146,9 @@ def list_items(db: Session = Depends(get_session)):
 
 
 def _manual_sighting(db: Session, item_id: int, body: ManualSightingIn, stack_detail: dict | None = None) -> Sighting:
+    """Elle bildirilen konum. Commit etmez; çağıran tek transaction'da commit eder. Oda yoksa 404."""
+    if db.get(Room, body.room_id) is None:
+        raise HTTPException(404, "oda yok")
     anchor_id, relation = body.anchor_id, body.relation
     found: list[int] = []
     if body.text:
@@ -138,7 +157,8 @@ def _manual_sighting(db: Session, item_id: int, body: ManualSightingIn, stack_de
         anchor_id = anchor_id or (found[0] if found else None)
         relation = relation or parse_relation(body.text)
     detail = dict(stack_detail or {})
-    if body.text and len(found) > 1 and parse_relation(body.text) and "yan" in body.text:
+    # "Yanında", "YANINDA" da sayılır; "Ayan" gibi içinde "yan" geçen adlar sayılmaz.
+    if body.text and len(found) > 1 and parse_relation(body.text) and any(t.startswith("yan") for t in tokens(body.text)):
         names = {a.id: a.name for a in anchors}
         detail["neighbors"] = [names[i] for i in found if i != anchor_id]
     shelf = body.shelf_level
@@ -183,6 +203,14 @@ def whereabouts(item_id: int, db: Session = Depends(get_session)):
 # --- kitap yığınları ---
 @app.post("/stacks", response_model=StackOut)
 def create_stack(body: StackIn, db: Session = Depends(get_session)):
+    """Kitap yığını. Aynı kitap iki kez geçerse 400 (StackMember birincil anahtarı çakışırdı → 500).
+    'where' verilip oda yoksa _manual_sighting 404 döner; tek commit olduğundan yarım yığın kalmaz."""
+    seen: set[str] = set()
+    for title in body.titles:
+        key = title.strip().casefold()
+        if key in seen:
+            raise HTTPException(400, f"yığında aynı kitap birden çok kez geçiyor: {title.strip()}")
+        seen.add(key)
     stack = Stack(name=body.name)
     db.add(stack)
     db.flush()
