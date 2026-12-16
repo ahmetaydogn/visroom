@@ -1,7 +1,14 @@
 """Uçtan uca deneme: oda + çapalar + eşyalar kaydet, örnek fotoğrafları yükle, sonuçları yazdır.
 
 Kullanım (proje kökünden):  python scripts/deneme.py data/ornek/*.webp
-Veritabanını sıfırlamak için: docker compose down -v  (dikkat: tüm kayıtları siler)
+
+Veritabanını sıfırlamak (tüm kayıtları siler; modeller kalır):
+    docker compose stop api worker db
+    docker compose rm -f db
+    docker volume rm visroom_pgdata        # yalnızca veritabanı volume'u
+    docker compose up -d                   # api açılışta tabloları yeniden kurar
+`docker compose down -v` KULLANMAYIN: veritabanıyla birlikte `models` (YOLOE, DINOv2, Depth Anything) ve
+`ollama` (LLM + VLM) volume'larını, yani ~10 GB model önbelleğini de siler. Sadece durdurmak için: docker compose stop
 """
 
 import sys

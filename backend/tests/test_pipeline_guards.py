@@ -1,4 +1,5 @@
-"""Görev 1.3: worker ve Redis kilidi korumaları (Y2, O8, O9). GPU/Redis/Ollama yok: sahte Vision + bellekte SQLite."""
+"""Worker ve Redis kilidi korumaları (Görev 1.3: Y2, O8, O9) ve kitap yığını eşleştirmesi (Görev 1.4: D1).
+GPU/Redis/Ollama yok: sahte Vision + bellekte SQLite."""
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -9,7 +10,9 @@ from PIL import Image
 
 from app import gpulock
 from app.gpulock import gpu_lock
-from app.models import Anchor, Item, Observation, ObservationSource, Relation, Room, Sighting
+from app.models import (
+    Anchor, Item, Observation, ObservationSource, Relation, Room, Sighting, Stack, StackMember,
+)
 from app.spatial import Box
 from app.whereabouts import last_seen
 from app.worker import pipeline
@@ -100,6 +103,80 @@ def test_vlm_yes_keeps_sighting(scene, monkeypatch):
     cup_rows = session.query(Sighting).filter(Sighting.observation_id == obs.id, Sighting.item_id == cup.id).all()
     assert len(cup_rows) == 1 and cup_rows[0].relation == Relation.on
     assert cup_rows[0].detail["source"] == "vlm"
+
+
+# --- Kitap yığını eşleştirme: kitap sayısı tutarsa kaydet, tutmazsa kaydetme ---
+
+SHELF = Box(0, 0, 200, 400)
+BOOKS = [Box(50, 330, 100, 360), Box(50, 300, 100, 330)]  # alttaki, üstteki (tespit sırası karışık)
+
+
+@pytest.fixture
+def shelf_scene(db_session, tmp_path, monkeypatch):
+    img = tmp_path / "kitaplik.png"
+    Image.new("RGB", (300, 450)).save(img)
+    room = Room(name="oda")
+    db_session.add(room)
+    db_session.flush()
+    shelf = Anchor(room_id=room.id, name="kitaplık", detector_prompt="bookshelf", shelf_levels=4)
+    db_session.add(shelf)
+    obs = Observation(room_id=room.id, source=ObservationSource.photo, image_path=str(img))
+    db_session.add(obs)
+    db_session.commit()
+
+    def detect(image, prompts):
+        out = [Detection("bookshelf", SHELF, 0.9)] if "bookshelf" in prompts else []
+        if "book" in prompts:
+            out += [Detection("book", b, 0.8) for b in BOOKS]
+        return out
+
+    v = mock.Mock()
+    v.detect.side_effect = detect
+    v.depth_map.return_value = None
+    monkeypatch.setattr(pipeline, "_vision", v)
+    monkeypatch.setattr(pipeline, "unload_ollama_if_loaded", mock.Mock(return_value=[]))
+    monkeypatch.setattr(pipeline, "ask_on", mock.Mock(side_effect=AssertionError("VLM'e sorulmamalı")))
+
+    def make_stack(titles):
+        stack = Stack(name="yığın")
+        db_session.add(stack)
+        db_session.flush()
+        items = []
+        for pos, title in enumerate(titles, start=1):
+            item = Item(name=title, detector_prompt="book", aliases=[])
+            db_session.add(item)
+            db_session.flush()
+            db_session.add(StackMember(stack_id=stack.id, item_id=item.id, position=pos))
+            items.append(item)
+        db_session.commit()
+        return stack, items
+
+    return db_session, obs, shelf, make_stack
+
+
+def test_book_stack_matching_count_saves_positions(shelf_scene):
+    session, obs, shelf, make_stack = shelf_scene
+    stack, (top, bottom) = make_stack(["Oblomov", "Devlet"])
+    pipeline._process(session, obs)
+    session.commit()
+
+    rows = {s.item_id: s for s in session.query(Sighting).filter(Sighting.observation_id == obs.id)}
+    assert set(rows) == {top.id, bottom.id}
+    for item, pos in ((top, 1), (bottom, 2)):
+        sg = rows[item.id]
+        assert (sg.anchor_id, sg.relation, sg.stack_id) == (shelf.id, Relation.inside, stack.id)
+        assert sg.detail["stack_position"] == pos and sg.detail["stack_size"] == 2
+        assert sg.detail["shelf_level"] == 1
+    # üstteki kitap üstteki kutuya eşlendi (y küçük = yukarıda)
+    assert rows[top.id].bbox[1] == BOOKS[1].y1 and rows[bottom.id].bbox[1] == BOOKS[0].y1
+
+
+def test_book_stack_count_mismatch_saves_nothing(shelf_scene):
+    session, obs, _, make_stack = shelf_scene
+    make_stack(["Oblomov", "Devlet", "Karamazov Kardeşler"])  # 3 kayıtlı, 2 tespit: emin değiliz
+    pipeline._process(session, obs)
+    session.commit()
+    assert session.query(Sighting).filter(Sighting.observation_id == obs.id).count() == 0
 
 
 # --- O8: gpu_lock kendi açtığı Redis istemcisini kapatır ---

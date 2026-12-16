@@ -5,7 +5,12 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
 ## Kısıtlar (kullanıcının kararları)
 - **Her şey yerel.** Fotoğraflar, ses ve videolar bulut API'lerine gönderilmez. LLM de yerel (Ollama).
 - **GPU: RTX 4060, 8 GB VRAM.** Modeller aynı anda bellekte tutulmaz: tek GPU worker işleri sırayla yapar,
-  iş bitince `Vision.unload()` çağrılır, Ollama `OLLAMA_KEEP_ALIVE=2m` ile modeli boşaltır.
+  aşama aşama boşaltır (tespit → `unload_detector`, derinlik → `unload_depth`, iş sonu `Vision.unload()`),
+  Ollama `OLLAMA_KEEP_ALIVE=2m` ile modeli boşaltır. `backend/app/gpulock.py`: worker işleri ve `/ask` (LLM)
+  Redis kilidi `visroom:gpu_lock` altında çalışır; worker başlamadan Ollama'nın `/api/ps`'ine bakar, yalnızca
+  yüklü model varsa `keep_alive: 0` ile boşaltır. Redis yoksa uyarıyla kilitsiz devam eder.
+- **Ağ:** docker-compose'daki tüm portlar `127.0.0.1`'e bağlı (şifresiz Redis/Postgres yerel ağa açılmasın);
+  `OLLAMA_URL` yalnızca yerel host kabul eder, telemetri kapalı.
   Yeni model eklerken VRAM bütçesini hesapla (YOLOE-26s ~1 GB, DINOv2-small + Depth-Anything-small ~1 GB, LLM 3-4B Q4 ~3 GB).
 - Önce web, sonra mobil. Python ağırlıklı.
 
@@ -45,10 +50,12 @@ cd backend && pip install -e ".[dev]" && pytest     # GPU'suz testler
 docker compose up -d --build                        # tüm sistem
 python scripts/deneme.py data/ornek/*.webp          # uçtan uca: kayıt + foto yükle + sonuçları yazdır
 python scripts/sor.py "Cüzdanım nerede?"            # soru sor
-# Konum doğruluğunu ölç (DB'ye yazmaz; klasörde beklenen.json gerekir):
-docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/ornek     # oda seti
-docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar   # masa yakın çekim seti
+# Konum doğruluğunu ölç (DB'ye yazmaz; klasörde beklenen.json gerekir). Git Bash'te başa MSYS_NO_PATHCONV=1 ekle.
+docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/ornek     # oda seti (ayar)
+docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar   # masa yakın çekim seti (ayar)
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar --vlm   # + VLM yedeği
+docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/test1     # DOKUNULMAMIŞ test seti
+# DB'yi sıfırlama: `docker compose down -v` KULLANMA (~10 GB model önbelleği gider). Güvenli yol: scripts/deneme.py başı.
 ```
 
 ## Ortam notları (Windows + Docker Desktop)
@@ -62,7 +69,11 @@ docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /da
 - Geometri ve metin mantığını saf fonksiyonlarda tut, test yaz. GPU kodunu ince tut.
 - Yığın sırası: `position` 1 = en üst. Raf katı: 1 = en alt.
 - Emin olunmayan tespitleri kaydetme (ör. yığın kitap sayısı tutmuyorsa). Yanlış konum, hiç konum olmamasından kötü.
-- Kural değiştirirken iki seti de `app.degerlendir` ile ölç (biri iyileşip diğeri bozulabiliyor: oda2 örneği).
+- Kural değiştirirken üç seti de `app.degerlendir` ile ölç: `data/ornek`, `data/masalar` (biri iyileşip diğeri
+  bozulabiliyor: oda2 örneği) ve `data/test1`.
+- **`data/test1` dokunulmamış ölçüm setidir.** Yalnızca sonucu raporla; ona bakarak eşik, kural veya istem AYARLAMA,
+  hatalarını tek tek ayıklayıp düzeltme. Ayar yalnızca `data/ornek` ve `data/masalar` üzerinde yapılır; aksi halde
+  test1 sonucu genellemeyi ölçmez. Yeni ayar ihtiyacı görülürse yeni fotoğrafla ayrı bir set kur.
 - Kural değiştirirken önce gerçek fotoğrafta ölç (bkz. `data/ornek/maske_hata_ayikla.py`), sonra sentetik maskeyle test yaz.
 
 ## Yol haritası

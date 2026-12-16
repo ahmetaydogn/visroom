@@ -23,7 +23,7 @@ from .schemas import (
     StackIn, StackOut, WhereaboutsOut,
 )
 from .spatial import describe
-from .textmatch import find_items, parse_relation, parse_shelf_level, tokens
+from .textmatch import find_items, normalize, parse_relation, parse_shelf_level, tokens
 from .whereabouts import last_seen, most_frequent
 
 @asynccontextmanager
@@ -203,11 +203,14 @@ def whereabouts(item_id: int, db: Session = Depends(get_session)):
 # --- kitap yığınları ---
 @app.post("/stacks", response_model=StackOut)
 def create_stack(body: StackIn, db: Session = Depends(get_session)):
-    """Kitap yığını. Aynı kitap iki kez geçerse 400 (StackMember birincil anahtarı çakışırdı → 500).
+    """Kitap yığını. Boş başlık ya da aynı kitap iki kez geçerse 400 (StackMember birincil anahtarı çakışırdı → 500).
+    Tekrar kontrolü textmatch.normalize ile: Türkçe 'İ/ı' (İnce Memed / ince memed) aynı sayılır.
     'where' verilip oda yoksa _manual_sighting 404 döner; tek commit olduğundan yarım yığın kalmaz."""
     seen: set[str] = set()
     for title in body.titles:
-        key = title.strip().casefold()
+        key = " ".join(normalize(title).split())
+        if not key:
+            raise HTTPException(400, "yığında boş kitap başlığı var")
         if key in seen:
             raise HTTPException(400, f"yığında aynı kitap birden çok kez geçiyor: {title.strip()}")
         seen.add(key)
@@ -240,7 +243,13 @@ def upload_photo(room_id: int = Form(...), image: UploadFile = File(...), db: Se
         raise HTTPException(404, "oda yok")
     obs = Observation(room_id=room_id, source=ObservationSource.photo, image_path=_save_upload(image, "observations"))
     db.add(obs)
-    db.commit()
+    image_path = obs.image_path  # rollback sonrası nesnenin alanları süresi dolmuş olur
+    try:
+        db.commit()
+    except BaseException:
+        db.rollback()
+        Path(image_path).unlink(missing_ok=True)  # kayıt yoksa diskteki fotoğraf da kalmasın (create_item gibi)
+        raise
     jobs.enqueue_observation(obs.id)
     return obs
 

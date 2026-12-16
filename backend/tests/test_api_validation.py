@@ -178,6 +178,23 @@ def test_stack_duplicate_titles_400(api, titles):
     assert db.query(Stack).count() == 0
 
 
+@pytest.mark.parametrize("titles", [["Oblomov", ""], ["Oblomov", "   "]])
+def test_stack_empty_title_400(api, titles):
+    client, db, *_ = api
+    r = client.post("/stacks", json={"name": "yığın", "titles": titles})
+    assert r.status_code == 400
+    assert db.query(Stack).count() == 0 and db.query(Item).count() == 0
+
+
+@pytest.mark.parametrize("titles", [["İnce Memed", "ince memed"], ["ISTANBUL", "ıstanbul"]])
+def test_stack_duplicate_titles_turkish_case_400(api, titles):
+    """casefold() 'İ'yi 'i̇' (noktalı) yapar ve 'ince'den ayırırdı; normalize Türkçe kurala göre birleştirir."""
+    client, db, *_ = api
+    r = client.post("/stacks", json={"name": "yığın", "titles": titles})
+    assert r.status_code == 400
+    assert db.query(Stack).count() == 0
+
+
 def test_stack_unknown_room_404_leaves_nothing(api):
     client, db, *_ = api
     r = client.post("/stacks", json={"name": "yığın", "titles": ["A", "B"], "room_id": 999,
@@ -197,6 +214,31 @@ def test_stack_ok_with_shelf(api):
     rows = db.query(Sighting).order_by(Sighting.id).all()
     assert [(s.relation, s.detail["shelf_level"], s.detail["stack_position"]) for s in rows] == [
         (Relation.inside, 1, 1), (Relation.inside, 1, 2)]
+
+
+# --- gözlem (fotoğraf) yükleme: commit hatasında dosya kalmaz ---
+
+def test_upload_photo_commit_failure_no_enqueue_and_photo_removed(api, monkeypatch):
+    client, db, _, tmp_path = api
+    room = _room(client)
+    enqueue = mock.Mock()
+    monkeypatch.setattr(main.jobs, "enqueue_observation", enqueue)
+    monkeypatch.setattr(db, "commit", mock.Mock(side_effect=OperationalError("commit", {}, Exception("db yok"))))
+    with pytest.raises(OperationalError):
+        client.post("/observations", data={"room_id": room}, files=_files())
+    enqueue.assert_not_called()
+    assert list((tmp_path / "observations").glob("*")) == []
+
+
+def test_upload_photo_success_keeps_photo_and_enqueues(api, monkeypatch):
+    client, db, _, tmp_path = api
+    room = _room(client)
+    enqueue = mock.Mock()
+    monkeypatch.setattr(main.jobs, "enqueue_observation", enqueue)
+    r = client.post("/observations", data={"room_id": room}, files=_files())
+    assert r.status_code == 200
+    enqueue.assert_called_once_with(r.json()["id"])
+    assert len(list((tmp_path / "observations").glob("*"))) == 1
 
 
 # --- D2: lifespan ---

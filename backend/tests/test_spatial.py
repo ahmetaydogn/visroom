@@ -1,5 +1,9 @@
+import numpy as np
+
 from app.models import Relation
-from app.spatial import Box, best_anchor, describe, group_stacks, relation, shelf_level
+from app.spatial import (
+    Box, best_anchor, contact_score, describe, group_stacks, inside_shelf, relation, shelf_level, stack_order,
+)
 
 DESK = Box(100, 300, 700, 600)
 CHAIR = Box(720, 250, 950, 700)
@@ -39,6 +43,82 @@ def test_stack_grouping_top_to_bottom():
     books = [Box(10, 60, 110, 80), Box(12, 40, 108, 60), Box(8, 80, 112, 100), Box(300, 80, 400, 100)]
     groups = group_stacks(books)
     assert [1, 0, 2] in groups and [3] in groups
+
+
+def test_stack_order_top_first():
+    books = [Box(10, 60, 110, 80), Box(12, 40, 108, 60), Box(8, 80, 112, 100)]
+    assert stack_order(books) == [1, 0, 2]
+    assert stack_order([]) == []
+
+
+# --- inside_shelf: raf içi ---
+
+SHELF = Box(100, 0, 300, 400, depth=100.0)
+
+
+def test_inside_shelf_book_within_shelf():
+    assert inside_shelf(Box(150, 100, 200, 180, depth=110.0), SHELF)
+    assert inside_shelf(Box(150, 100, 200, 180), SHELF)  # derinlik yoksa yalnız geometri
+
+
+def test_inside_shelf_rejects_outside():
+    assert not inside_shelf(Box(400, 100, 450, 180, depth=100.0), SHELF)  # yanda
+    assert not inside_shelf(Box(260, 100, 360, 180, depth=100.0), SHELF)  # yatayda çoğu dışarıda
+    assert not inside_shelf(Box(150, 420, 200, 480, depth=100.0), SHELF)  # altında (merkez kutunun dışında)
+
+
+def test_inside_shelf_rejects_depth_mismatch():
+    # 2B'de rafın içinde ama kameraya çok yakın: rafın önünde tutulan/duran bir şey.
+    assert not inside_shelf(Box(150, 100, 200, 180, depth=200.0), SHELF)
+
+
+# --- contact_score: destek bölgesine yerel temas ---
+
+H, W = 200, 200
+RAMP = np.repeat(np.linspace(50, 250, H, dtype=np.float32)[:, None], W, axis=1)  # pürüzsüz yüzey: aşağı = yakın
+
+
+def _rect(x1, y1, x2, y2):
+    m = np.zeros((H, W), dtype=bool)
+    m[y1:y2, x1:x2] = True
+    return m
+
+
+def _box(m):
+    ys, xs = np.nonzero(m)
+    return Box(float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1), mask=m)
+
+
+REGION = _rect(0, 100, 200, 200)  # destek bölgesi (masa + üstündekiler)
+
+
+def test_contact_touching_same_surface():
+    obj = _box(_rect(50, 60, 100, 100))  # tabanı bölgenin hemen üstünde
+    assert contact_score(obj, REGION, RAMP) == 1.0
+    assert contact_score(obj, REGION, None) == 1.0
+
+
+def test_contact_small_gap_is_tolerated():
+    obj = _box(_rect(50, 60, 100, 95))  # 5 px boşluk: tespit edilmeyen kâğıt vb.
+    assert contact_score(obj, REGION, RAMP) > 0
+
+
+def test_contact_rejects_depth_jump():
+    depth = RAMP.copy()
+    depth[100:] += 60.0  # bölge başka bir yüzey: örtülme sınırında keskin sıçrama
+    obj = _box(_rect(50, 60, 100, 100))
+    assert contact_score(obj, REGION, depth) == 0.0
+
+
+def test_contact_rejects_large_gap():
+    obj = _box(_rect(50, 20, 100, 60))  # 40 px boşluk > erişim (CONTACT_REACH, 0.3·h)
+    assert contact_score(obj, REGION, RAMP) == 0.0
+    assert contact_score(obj, REGION, None) == 0.0
+
+
+def test_contact_empty_region():
+    obj = _box(_rect(50, 60, 100, 100))
+    assert contact_score(obj, np.zeros((H, W), dtype=bool), RAMP) == 0.0
 
 
 def test_describe_stack_bottom():

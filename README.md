@@ -15,6 +15,10 @@ fotoğraf ─► API (FastAPI) ─► kuyruk (Redis/RQ) ─► GPU worker
                                                    │ 3. DINOv2: "benim termosum" eşleştirmesi (pgvector)
                                                    │ 4. spatial.py: üstünde (maske + masa düzlemi + destek zinciri)
                                                    │    / altında / yanında / N. rafta / yığında kaçıncı
+                                                   │ 5. Qwen3-VL 4B (Ollama, yerel): geometri "üstünde" diyemediyse
+                                                   │    ve eşya çapayla örtüşüyorsa evet/hayır sorusu (VLM yedeği)
+                                                   │ Modeller sırayla yüklenip boşaltılır; Redis GPU kilidi
+                                                   │ worker ile /ask'in aynı anda GPU kullanmasını önler (8 GB VRAM).
                                                    ▼
                                          PostgreSQL: sightings tablosu
                                                    ▼
@@ -38,10 +42,15 @@ Gereksinimler: Docker, NVIDIA sürücüsü ve [NVIDIA Container Toolkit](https:/
 ```bash
 cp .env.example .env
 docker compose up -d --build
-docker compose exec ollama ollama pull qwen3:4b   # yerel LLM (~2.5 GB)
+docker compose exec ollama ollama pull qwen3:4b-instruct-2507-q4_K_M   # cevap cümlesini kuran yerel LLM (~2.5 GB)
+docker compose exec ollama ollama pull qwen3-vl:4b-instruct            # "üstünde mi?" VLM yedeği (~3.3 GB)
 ```
 
 Web arayüzü: http://localhost:8000 · API belgeleri: http://localhost:8000/docs
+
+Tüm portlar yalnızca `127.0.0.1`'e bağlıdır; sistem yerel ağa açılmaz.
+Veritabanını sıfırlarken `docker compose down -v` **kullanmayın**: model önbelleğini (~10 GB) de siler
+(güvenli yol için `scripts/deneme.py` başındaki nota bakın).
 
 İlk fotoğrafta YOLOE-26 ağırlıkları ve metin kodlayıcısı, DINOv2 ve Depth Anything modelleri indirilir (bir kez).
 
