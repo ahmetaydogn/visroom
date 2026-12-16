@@ -1,0 +1,27 @@
+from app.textmatch import find_items, parse_relation, parse_shelf_level
+
+ITEMS = [(1, ["termos"]), (2, ["Karamazov Kardeşler", "karamazov"]), (3, ["Devlet"]), (4, ["İnce Memed"])]
+
+
+def test_suffix_matching():
+    assert find_items("Termosum nerede?", ITEMS) == [1]
+    assert find_items("karamazov kardeşleri gördün mü", ITEMS) == [2]
+    assert find_items("İNCE MEMED'i bulamıyorum", ITEMS) == [4]
+
+
+def test_softening():
+    assert find_items("kitaplığın en alt rafında", [(9, ["kitaplık"]), (8, ["masa"])]) == [9]
+
+
+def test_no_match():
+    assert find_items("bugün hava nasıl", ITEMS) == []
+
+
+def test_relation_and_shelf():
+    assert parse_relation("çalışma masamın üstünde") == "on"
+    assert parse_relation("sandalyenin yanında") == "next_to"
+    assert parse_relation("kitaplığın en alt rafında") == "inside"
+    assert parse_shelf_level("kitaplığın en alt rafında", 5) == 1
+    assert parse_shelf_level("en üst rafta", 5) == 5
+    assert parse_shelf_level("üstten 2. rafta", 5) == 4
+    assert parse_shelf_level("masanın üstünde", 5) is None

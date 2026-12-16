@@ -1,0 +1,102 @@
+"""GPU modelleri. Hepsi ilk kullanımda yüklenir, iş bitince unload() ile VRAM boşaltılır (8 GB için)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from PIL import Image
+
+from ..config import get_settings
+from ..spatial import Box
+
+
+@dataclass
+class Detection:
+    prompt: str
+    box: Box
+    conf: float
+
+
+class Vision:
+    def __init__(self) -> None:
+        self.s = get_settings()
+        self._detector = None
+        self._detector_classes: tuple[str, ...] = ()
+        self._embedder = None
+        self._depth = None
+
+    # --- tespit (YOLOE-26, açık kelimeli) ---
+    def detect(self, image: Image.Image, prompts: list[str]) -> list[Detection]:
+        if not prompts:
+            return []
+        from ultralytics import YOLOE
+
+        if self._detector is None:
+            self._detector = YOLOE(self.s.detector_weights)
+        classes = tuple(sorted(set(prompts)))
+        if classes != self._detector_classes:
+            self._detector.set_classes(list(classes))
+            self._detector_classes = classes
+        result = self._detector.predict(image, conf=self.s.detect_conf, verbose=False)[0]
+        out = []
+        for xyxy, cls, conf in zip(
+            result.boxes.xyxy.tolist(), result.boxes.cls.int().tolist(), result.boxes.conf.tolist()
+        ):
+            out.append(Detection(result.names[cls], Box(*xyxy), float(conf)))
+        return out
+
+    # --- gömme (DINOv2): "benim termosum" eşleştirmesi ---
+    def embed(self, crops: list[Image.Image]) -> list[list[float]]:
+        if not crops:
+            return []
+        import torch
+        from transformers import AutoImageProcessor, AutoModel
+
+        if self._embedder is None:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            proc = AutoImageProcessor.from_pretrained(self.s.embed_model)
+            model = AutoModel.from_pretrained(self.s.embed_model).to(device).eval()
+            self._embedder = (proc, model, device)
+        proc, model, device = self._embedder
+        with torch.inference_mode():
+            inputs = proc(images=crops, return_tensors="pt").to(device)
+            feats = model(**inputs).pooler_output
+            feats = torch.nn.functional.normalize(feats, dim=-1)
+        return feats.cpu().tolist()
+
+    # --- derinlik (Depth Anything V2): önde/arkada ayrımı ---
+    def depth_map(self, image: Image.Image) -> np.ndarray:
+        import torch
+        from transformers import pipeline
+
+        if self._depth is None:
+            device = 0 if torch.cuda.is_available() else -1
+            self._depth = pipeline("depth-estimation", model=self.s.depth_model, device=device)
+        depth = self._depth(image)["depth"]
+        return np.asarray(depth.resize(image.size), dtype=np.float32)
+
+    def unload(self) -> None:
+        self._detector = self._embedder = self._depth = None
+        self._detector_classes = ()
+        try:
+            import torch
+
+            torch.cuda.empty_cache()
+        except ImportError:
+            pass
+
+
+def with_depth(box: Box, depth: np.ndarray | None) -> Box:
+    if depth is None:
+        return box
+    h, w = depth.shape
+    x1, y1 = max(0, int(box.x1)), max(0, int(box.y1))
+    x2, y2 = min(w, int(box.x2)), min(h, int(box.y2))
+    if x2 <= x1 or y2 <= y1:
+        return box
+    return Box(box.x1, box.y1, box.x2, box.y2, depth=float(np.median(depth[y1:y2, x1:x2])))
+
+
+def crop(image: Image.Image, box: Box) -> Image.Image:
+    return image.crop((int(box.x1), int(box.y1), int(box.x2), int(box.y2)))

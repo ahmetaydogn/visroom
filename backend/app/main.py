@@ -1,0 +1,206 @@
+from __future__ import annotations
+
+import uuid
+from dataclasses import asdict
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from . import jobs, llm
+from .config import get_settings
+from .db import get_session, init_db
+from .models import (
+    Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Room, Sighting, Stack, StackMember,
+)
+from .schemas import (
+    AnchorIn, AnchorOut, AskIn, AskOut, ItemOut, ManualSightingIn, ObservationOut, PlaceOut, RoomIn, RoomOut,
+    StackIn, StackOut, WhereaboutsOut,
+)
+from .textmatch import find_items, parse_relation, parse_shelf_level
+from .whereabouts import last_seen, most_frequent
+
+app = FastAPI(title="Visroom", version="0.1.0")
+WEB_DIR = Path(__file__).resolve().parent.parent.parent / "web"
+if not WEB_DIR.exists():  # docker içinde
+    WEB_DIR = Path("/srv/web")
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    Path(get_settings().media_dir).mkdir(parents=True, exist_ok=True)
+    init_db()
+
+
+@app.get("/", include_in_schema=False)
+def index() -> FileResponse:
+    return FileResponse(WEB_DIR / "index.html")
+
+
+def _save_upload(file: UploadFile, kind: str) -> str:
+    suffix = Path(file.filename or "").suffix.lower() or ".jpg"
+    path = Path(get_settings().media_dir) / kind / f"{uuid.uuid4().hex}{suffix}"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(file.file.read())
+    return str(path)
+
+
+# --- odalar ve çapalar ---
+@app.post("/rooms", response_model=RoomOut)
+def create_room(body: RoomIn, db: Session = Depends(get_session)):
+    room = Room(name=body.name)
+    db.add(room)
+    db.commit()
+    return room
+
+
+@app.get("/rooms", response_model=list[RoomOut])
+def list_rooms(db: Session = Depends(get_session)):
+    return db.scalars(select(Room)).all()
+
+
+@app.post("/rooms/{room_id}/anchors", response_model=AnchorOut)
+def create_anchor(room_id: int, body: AnchorIn, db: Session = Depends(get_session)):
+    if not db.get(Room, room_id):
+        raise HTTPException(404, "oda yok")
+    anchor = Anchor(room_id=room_id, **body.model_dump())
+    db.add(anchor)
+    db.commit()
+    return anchor
+
+
+@app.get("/rooms/{room_id}/anchors", response_model=list[AnchorOut])
+def list_anchors(room_id: int, db: Session = Depends(get_session)):
+    return db.scalars(select(Anchor).where(Anchor.room_id == room_id)).all()
+
+
+# --- eşyalar ---
+@app.post("/items", response_model=ItemOut)
+def create_item(
+    name: str = Form(...),
+    detector_prompt: str = Form(...),
+    aliases: str = Form(""),
+    image: UploadFile | None = File(None),
+    room_id: int | None = Form(None),
+    where: str | None = Form(None),
+    db: Session = Depends(get_session),
+):
+    """'Bu benim termosum, çalışma masamın üstünde': ad + referans foto + isteğe bağlı konum cümlesi."""
+    item = Item(name=name, detector_prompt=detector_prompt, aliases=[a.strip() for a in aliases.split(",") if a.strip()])
+    db.add(item)
+    db.flush()
+    if image is not None:
+        ref = ItemReference(item_id=item.id, image_path=_save_upload(image, "references"))
+        db.add(ref)
+        db.flush()
+        db.commit()
+        jobs.enqueue_reference(ref.id)
+    if where and room_id:
+        _manual_sighting(db, item.id, ManualSightingIn(room_id=room_id, text=where))
+    db.commit()
+    return item
+
+
+@app.get("/items", response_model=list[ItemOut])
+def list_items(db: Session = Depends(get_session)):
+    return db.scalars(select(Item)).all()
+
+
+def _manual_sighting(db: Session, item_id: int, body: ManualSightingIn, stack_detail: dict | None = None) -> Sighting:
+    anchor_id, relation = body.anchor_id, body.relation
+    if body.text:
+        anchors = db.scalars(select(Anchor).where(Anchor.room_id == body.room_id)).all()
+        found = find_items(body.text, [(a.id, [a.name]) for a in anchors])
+        anchor_id = anchor_id or (found[0] if found else None)
+        relation = relation or parse_relation(body.text)
+    detail = dict(stack_detail or {})
+    shelf = body.shelf_level
+    if shelf is None and body.text:
+        anchor = db.get(Anchor, anchor_id) if anchor_id else None
+        shelf = parse_shelf_level(body.text, anchor.shelf_levels if anchor else None)
+    if shelf:
+        detail["shelf_level"] = shelf
+    obs = Observation(room_id=body.room_id, source=ObservationSource.manual, status="done")
+    db.add(obs)
+    db.flush()
+    sg = Sighting(
+        item_id=item_id, observation_id=obs.id, anchor_id=anchor_id,
+        relation=Relation(relation) if relation else None, detail=detail, confidence=1.0,
+    )
+    db.add(sg)
+    return sg
+
+
+@app.post("/items/{item_id}/sightings")
+def add_manual_sighting(item_id: int, body: ManualSightingIn, db: Session = Depends(get_session)):
+    if not db.get(Item, item_id):
+        raise HTTPException(404, "eşya yok")
+    sg = _manual_sighting(db, item_id, body)
+    db.commit()
+    return {"id": sg.id, "anchor_id": sg.anchor_id, "relation": sg.relation}
+
+
+@app.get("/items/{item_id}/whereabouts", response_model=WhereaboutsOut)
+def whereabouts(item_id: int, db: Session = Depends(get_session)):
+    item = db.get(Item, item_id)
+    if not item:
+        raise HTTPException(404, "eşya yok")
+    last = last_seen(db, item_id)
+    return WhereaboutsOut(
+        item=ItemOut.model_validate(item),
+        last_seen=PlaceOut(**asdict(last)) if last else None,
+        most_frequent=[PlaceOut(**asdict(p)) for p in most_frequent(db, item_id)],
+    )
+
+
+# --- kitap yığınları ---
+@app.post("/stacks", response_model=StackOut)
+def create_stack(body: StackIn, db: Session = Depends(get_session)):
+    stack = Stack(name=body.name)
+    db.add(stack)
+    db.flush()
+    ids = []
+    for pos, title in enumerate(body.titles, start=1):
+        item = db.scalars(select(Item).where(Item.name == title)).first()
+        if not item:
+            item = Item(name=title, detector_prompt="book", aliases=[])
+            db.add(item)
+            db.flush()
+        db.add(StackMember(stack_id=stack.id, item_id=item.id, position=pos))
+        ids.append(item.id)
+        if body.where and body.room_id:
+            sg = _manual_sighting(
+                db, item.id, ManualSightingIn(room_id=body.room_id, text=body.where),
+                stack_detail={"stack_position": pos, "stack_size": len(body.titles)},
+            )
+            sg.stack_id = stack.id
+    db.commit()
+    return StackOut(id=stack.id, name=stack.name, item_ids=ids)
+
+
+# --- gözlemler (fotoğraf) ---
+@app.post("/observations", response_model=ObservationOut)
+def upload_photo(room_id: int = Form(...), image: UploadFile = File(...), db: Session = Depends(get_session)):
+    if not db.get(Room, room_id):
+        raise HTTPException(404, "oda yok")
+    obs = Observation(room_id=room_id, source=ObservationSource.photo, image_path=_save_upload(image, "observations"))
+    db.add(obs)
+    db.commit()
+    jobs.enqueue_observation(obs.id)
+    return obs
+
+
+@app.get("/observations/{obs_id}", response_model=ObservationOut)
+def get_observation(obs_id: int, db: Session = Depends(get_session)):
+    obs = db.get(Observation, obs_id)
+    if not obs:
+        raise HTTPException(404, "gözlem yok")
+    return obs
+
+
+# --- soru cevap ---
+@app.post("/ask", response_model=AskOut)
+def ask(body: AskIn, db: Session = Depends(get_session)):
+    return llm.answer(db, body.question)

@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Visroom</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; color: #222; }
+  h1 { margin-bottom: .2rem } p.sub { color: #666; margin-top: 0 }
+  section { border: 1px solid #ddd; border-radius: 10px; padding: 1rem; margin: 1rem 0; }
+  h2 { font-size: 1.05rem; margin: 0 0 .6rem }
+  input, select, textarea, button { font: inherit; padding: .4rem .5rem; margin: .2rem 0; }
+  input[type=text], select, textarea { width: 100%; box-sizing: border-box; }
+  button { cursor: pointer; }
+  pre { background: #f6f6f6; padding: .6rem; border-radius: 6px; white-space: pre-wrap; }
+  .answer { font-size: 1.15rem; }
+</style>
+</head>
+<body>
+<h1>Visroom</h1>
+<p class="sub">Eşyaların en son nerede görüldüğünü hatırlayan oda asistanı</p>
+
+<section>
+  <h2>1. Oda ve sabit eşyalar (çapalar)</h2>
+  <select id="room"></select>
+  <input id="roomName" type="text" placeholder="Yeni oda adı (ör. çalışma odası)">
+  <button onclick="createRoom()">Oda ekle</button>
+  <hr>
+  <input id="anchorName" type="text" placeholder="Çapa adı (ör. çalışma masası)">
+  <input id="anchorPrompt" type="text" placeholder="Tespit kelimesi, İngilizce (ör. desk, chair, bookshelf)">
+  <input id="anchorLevels" type="number" placeholder="Raf sayısı (kitaplıksa)">
+  <button onclick="createAnchor()">Çapa ekle</button>
+  <pre id="anchors"></pre>
+</section>
+
+<section>
+  <h2>2. Eşya kaydet ("bu benim termosum")</h2>
+  <input id="itemName" type="text" placeholder="Ad (ör. termos)">
+  <input id="itemPrompt" type="text" placeholder="Tespit kelimesi, İngilizce (ör. thermos)">
+  <input id="itemWhere" type="text" placeholder="Nerede? (ör. çalışma masamın üstünde)">
+  <input id="itemImage" type="file" accept="image/*">
+  <button onclick="createItem()">Kaydet</button>
+</section>
+
+<section>
+  <h2>3. Kitap yığını</h2>
+  <textarea id="stackTitles" rows="4" placeholder="Her satıra bir kitap, en üstteki ilk satırda"></textarea>
+  <input id="stackWhere" type="text" placeholder="Nerede? (ör. kitaplığın en alt rafında)">
+  <button onclick="createStack()">Yığını kaydet</button>
+</section>
+
+<section>
+  <h2>4. Oda fotoğrafı yükle</h2>
+  <input id="photo" type="file" accept="image/*">
+  <button onclick="uploadPhoto()">Yükle ve tara</button>
+</section>
+
+<section>
+  <h2>5. Sor</h2>
+  <input id="question" type="text" placeholder="Termosum nerede?" onkeydown="if(event.key==='Enter')ask()">
+  <button onclick="ask()">Sor</button>
+  <p class="answer" id="answer"></p>
+  <details><summary>Veritabanından gelen olgular</summary><pre id="facts"></pre></details>
+</section>
+
+<pre id="log"></pre>
+
+<script>
+const $ = id => document.getElementById(id);
+const log = x => $("log").textContent = typeof x === "string" ? x : JSON.stringify(x, null, 2);
+async function api(path, opts = {}) {
+  const r = await fetch(path, opts);
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.detail ? JSON.stringify(body.detail) : r.status);
+  return body;
+}
+const json = body => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+const roomId = () => Number($("room").value);
+
+async function loadRooms() {
+  const rooms = await api("/rooms");
+  $("room").innerHTML = rooms.map(r => `<option value="${r.id}">${r.name}</option>`).join("");
+  loadAnchors();
+}
+async function loadAnchors() {
+  if (!roomId()) return;
+  const a = await api(`/rooms/${roomId()}/anchors`);
+  $("anchors").textContent = a.map(x => `${x.name} (${x.detector_prompt}${x.shelf_levels ? `, ${x.shelf_levels} raf` : ""})`).join("\n") || "Henüz çapa yok";
+}
+$("room").onchange = loadAnchors;
+
+async function createRoom() { log(await api("/rooms", json({ name: $("roomName").value }))); loadRooms(); }
+async function createAnchor() {
+  log(await api(`/rooms/${roomId()}/anchors`, json({
+    name: $("anchorName").value, detector_prompt: $("anchorPrompt").value,
+    shelf_levels: $("anchorLevels").value ? Number($("anchorLevels").value) : null })));
+  loadAnchors();
+}
+async function createItem() {
+  const f = new FormData();
+  f.append("name", $("itemName").value); f.append("detector_prompt", $("itemPrompt").value);
+  f.append("room_id", roomId()); if ($("itemWhere").value) f.append("where", $("itemWhere").value);
+  if ($("itemImage").files[0]) f.append("image", $("itemImage").files[0]);
+  log(await api("/items", { method: "POST", body: f }));
+}
+async function createStack() {
+  const titles = $("stackTitles").value.split("\n").map(s => s.replace(/^\s*\d+[.)]\s*/, "").trim()).filter(Boolean);
+  log(await api("/stacks", json({ name: "yığın", titles, room_id: roomId(), where: $("stackWhere").value || null })));
+}
+async function uploadPhoto() {
+  const f = new FormData(); f.append("room_id", roomId()); f.append("image", $("photo").files[0]);
+  const obs = await api("/observations", { method: "POST", body: f });
+  log("İşleniyor...");
+  for (let i = 0; i < 60; i++) {
+    await new Promise(r => setTimeout(r, 2000));
+    const o = await api(`/observations/${obs.id}`);
+    if (o.status !== "queued") { log(o); return; }
+  }
+}
+async function ask() {
+  $("answer").textContent = "...";
+  const r = await api("/ask", json({ question: $("question").value }));
+  $("answer").textContent = r.answer; $("facts").textContent = r.facts;
+}
+window.onerror = (m) => log(String(m));
+window.addEventListener("unhandledrejection", e => log(String(e.reason)));
+loadRooms();
+</script>
+</body>
+</html>
