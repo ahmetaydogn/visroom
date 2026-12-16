@@ -68,6 +68,8 @@ services:
     volumes: [ollama:/root/.ollama]
     environment:
       OLLAMA_KEEP_ALIVE: "2m"   # soru yoksa modeli VRAM'den at
+      # Aynı anda tek model: metin LLM'i (~3.2 GB) ile görsel model (~3.5 GB) birlikte 8 GB'a sığmaz.
+      OLLAMA_MAX_LOADED_MODELS: "1"
     deploy:
       resources:
         reservations:

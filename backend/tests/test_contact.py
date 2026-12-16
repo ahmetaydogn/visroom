@@ -146,3 +146,31 @@ def test_chair_in_front_of_desk_with_floor_in_mask_is_not_on():
     depth[seat.mask] = depth[701, 300]               # halıyla aynı derinlikte (yerde)
     r = relation(seat, desk, depth)
     assert r is None or r[0] != Relation.on
+
+
+def test_merge_overlapping_desk_halves_but_not_separate_table():
+    from app.spatial import merge_parts
+
+    left = box_from(mask_rect(0, 200, 960, 1000))
+    right = box_from(mask_rect(610, 200, 1600, 1000))
+    side_table = box_from(mask_rect(1300, 50, 1500, 150))  # ayrı duran sehpa: örtüşmüyor
+    merged = merge_parts(left, [right, side_table])
+    assert (merged.x1, merged.x2) == (0, 1600)
+    assert merged.mask[500, 1200] and not merged.mask[100, 1400]
+
+
+def test_vlm_candidate_only_when_overlapping_anchor():
+    from app.spatial import vlm_candidate
+
+    desk = Box(100, 300, 700, 600)
+    assert vlm_candidate(Box(300, 400, 400, 500), desk)        # masanın içinde
+    assert not vlm_candidate(Box(900, 100, 1000, 200), desk)   # uzakta: sormaya değmez
+
+
+def test_vlm_answer_parsing():
+    from app.worker.vlm import parse_answer
+
+    assert parse_answer("Yes.") is True
+    assert parse_answer(" no") is False
+    assert parse_answer("Evet") is True
+    assert parse_answer("I think it might be") is None

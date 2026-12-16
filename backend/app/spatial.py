@@ -305,6 +305,51 @@ def support_chain(anchor: Box, others: list[Box], depth: np.ndarray | None = Non
     return region
 
 
+def boxes_overlap(a: Box, b: Box, min_frac: float = 0.1) -> bool:
+    """Aynı nesnenin parçaları mı? Kutular küçüğün alanının min_frac'ı kadar örtüşüyorsa, ya da kesişip
+    dikeyde büyük ölçüde hizalıysa (yan yana iki yarı: kenarda az örtüşür; masa4'te %7)."""
+    xo, yo = x_overlap(a, b), y_overlap(a, b)
+    if xo <= 0 or yo <= 0:
+        return False
+    if xo * yo >= min_frac * max(min(a.w * a.h, b.w * b.h), 1e-6):
+        return True
+    return yo >= 0.6 * max(min(a.h, b.h), 1e-6)
+
+
+def merge_parts(main: Box, parts: list[Box], depth: np.ndarray | None = None) -> Box:
+    """Aynı nesnenin parçalarını birleştir: YOLOE büyük bir masayı bazen 2-3 örtüşen tespit olarak verir
+    (geniş fotoğraflarda sol/sağ yarı). 'main' ile (dolaylı olarak) örtüşen parçalar birleşir; ayrı duranlar
+    (aynı sınıftan ikinci bir masa, 'desk' diye tespit edilen sehpa) birleşmez. Derinlik alanları sıfırlanır;
+    çağıran yeniden hesaplamalı (with_depth)."""
+    merged = main
+    rest = list(parts)
+    plane = fit_plane(depth, main.mask) if depth is not None and main.mask is not None else None
+    changed = True
+    while changed:
+        changed = False
+        for p in list(rest):
+            if boxes_overlap(merged, p) and _coplanar(p, merged, plane, depth):
+                mask = merged.mask | p.mask if merged.mask is not None and p.mask is not None else merged.mask
+                merged = Box(min(merged.x1, p.x1), min(merged.y1, p.y1), max(merged.x2, p.x2), max(merged.y2, p.y2),
+                             mask=mask)
+                rest.remove(p)
+                changed = True
+    return merged
+
+
+def _coplanar(part: Box, merged: Box, plane, depth) -> bool:
+    """Parçanın yeni pikselleri ana parçanın düzlemine uyuyor mu? Aynı masanın iki yarısı aynı düzlemdedir;
+    masanın arkasıyla birlikte sehpayı kapsayan bir 'desk' tespiti uymaz (oda2'de birleşip yüzeyi bozuyordu)."""
+    if plane is None or part.mask is None or merged.mask is None:
+        return True
+    new = part.mask & ~merged.mask
+    ys, xs = np.nonzero(new)
+    if ys.size < 50:
+        return True
+    res = np.median(np.abs(depth[ys, xs] - (plane[0] * xs + plane[1] * ys + plane[2])))
+    return float(res) <= SUPPORT_DEPTH_TOL * _depth_span(depth)
+
+
 def relation(
     obj: Box, anchor: Box, depth: np.ndarray | None = None, shelf: bool = False
 ) -> tuple[Relation, float] | None:
@@ -347,6 +392,17 @@ def relation(
         return Relation.next_to, 0.5 + 0.5 * min(1.0, yo)
 
     return None
+
+
+def vlm_candidate(obj: Box, anchor: Box, min_overlap: float = 0.3) -> bool:
+    """Geometri 'üstünde' demediyse VLM'e sormaya değer mi? Eşya 2B'de çapanın kutusuyla belirgin örtüşüyorsa
+    (yakın çekim, yatık açı, kadrajdan kesilmiş taban: geometrinin zayıf olduğu durumlar). Uzaktaki eşya için
+    sormayız: VLM çağrısı birkaç saniye sürer ve yanlış 'evet' riski taşır."""
+    if obj.w == 0 or obj.h == 0:
+        return False
+    inside_center = anchor.x1 <= obj.cx <= anchor.x2 and anchor.y1 <= obj.cy <= anchor.y2
+    overlap = x_overlap(obj, anchor) * y_overlap(obj, anchor) / (obj.w * obj.h)
+    return inside_center or overlap >= min_overlap
 
 
 PRIORITY = {Relation.on: 0, Relation.inside: 0, Relation.under: 1, Relation.next_to: 2, Relation.near: 3}

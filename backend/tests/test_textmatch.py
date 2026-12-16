@@ -33,3 +33,11 @@ def test_possessive_compound_names():
     assert find_items("çalışma masamın üstünde, sandalyenin yanında", anchors) == [1, 2]
     assert find_items("oyun kumandam nerede", [(5, ["oyun kumandası"])]) == [5]
     assert find_items("Devlet kitabım nerede", [(3, ["Devlet kitabı"])]) == [3]
+
+
+def test_prompt_list_synonyms():
+    from app.textmatch import prompt_list
+
+    assert prompt_list("bottle, plastic bottle") == ["bottle", "plastic bottle"]
+    assert prompt_list("  Desk ,table,  desk ") == ["desk", "table"]
+    assert prompt_list("thermos") == ["thermos"]

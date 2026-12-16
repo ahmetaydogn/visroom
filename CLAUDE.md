@@ -22,8 +22,17 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   3. `support_chain` + `contact_score`: masada duran şeyler (config `support_prompts`: klavye, kitap, şişe...)
      destek bölgesine eklenir; eşya bu bölgeye kısa boşlukla değiyorsa ve aradaki derinlik yolunda sıçrama
      yoksa (aynı yüzey) "üstünde". Duvar dibindeki laptop: masa → klavye → laptop.
+  Çapa tek kayıtlıysa örtüşen ve AYNI DÜZLEMDEKİ tespit parçaları birleştirilir (`merge_parts`): YOLOE geniş
+  fotoğraflarda masayı 2-3 parça verir; düzlem şartı, masanın arkasıyla sehpayı kapsayan tespiti dışarıda tutar.
+  Destek istemleri eşyalarla AYNI geçişte tespit edilmez (YOLOE kutuya tek sınıf verir; "bottle" "water bottle"ı çalar).
   Maske yoksa eski kutu kuralları. Bilinen sınır: masanın ARKASINDA kalan nesne (görünen alt kenarı masanın
   arka kenarı) 2B'de masanın arka kenarında duran nesneden ayırt edilemez.
+- VLM yedeği (`backend/app/worker/vlm.py`): geometri "üstünde" demediyse ve eşya çapanın kutusuyla 2B'de
+  örtüşüyorsa (`spatial.vlm_candidate`), Ollama'daki görsel modele (`VLM_MODEL`) kırmızı kutulu fotoğrafla evet/hayır
+  sorulur. Önce worker'ın GPU modelleri boşaltılır; Ollama `OLLAMA_MAX_LOADED_MODELS=1` ile tek model tutar.
+  Geometri "üstünde" dediyse VLM'e sorulmaz (oda setinde geometri %100).
+- Tespit istemleri virgülle eşanlamlı alabilir (`textmatch.prompt_list`): "bottle, plastic bottle". Kelime seçimi
+  çok önemli: "water bottle" 3/6, "bottle" 6/6; "notebook" laptop ile karışıyor, "open notebook" daha iyi.
 - `backend/app/textmatch.py`: Türkçe ad eşleştirme (ekler, ünsüz yumuşaması) ve "üstünde / en alt rafta" ayrıştırma.
 - `backend/app/whereabouts.py`: son görüldü / en sık görüldü sorguları ve LLM'e giden olgu metni.
 - `backend/app/llm.py`: önce veritabanından olguları getir, sonra küçük yerel LLM'e cümle kurdur. LLM olguda olmayanı uydurmamalı.
@@ -36,6 +45,10 @@ cd backend && pip install -e ".[dev]" && pytest     # GPU'suz testler
 docker compose up -d --build                        # tüm sistem
 python scripts/deneme.py data/ornek/*.webp          # uçtan uca: kayıt + foto yükle + sonuçları yazdır
 python scripts/sor.py "Cüzdanım nerede?"            # soru sor
+# Konum doğruluğunu ölç (DB'ye yazmaz; klasörde beklenen.json gerekir):
+docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/ornek     # oda seti
+docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar   # masa yakın çekim seti
+docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar --vlm   # + VLM yedeği
 ```
 
 ## Ortam notları (Windows + Docker Desktop)
@@ -49,6 +62,7 @@ python scripts/sor.py "Cüzdanım nerede?"            # soru sor
 - Geometri ve metin mantığını saf fonksiyonlarda tut, test yaz. GPU kodunu ince tut.
 - Yığın sırası: `position` 1 = en üst. Raf katı: 1 = en alt.
 - Emin olunmayan tespitleri kaydetme (ör. yığın kitap sayısı tutmuyorsa). Yanlış konum, hiç konum olmamasından kötü.
+- Kural değiştirirken iki seti de `app.degerlendir` ile ölç (biri iyileşip diğeri bozulabiliyor: oda2 örneği).
 - Kural değiştirirken önce gerçek fotoğrafta ölç (bkz. `data/ornek/maske_hata_ayikla.py`), sonra sentetik maskeyle test yaz.
 
 ## Yol haritası

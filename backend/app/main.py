@@ -88,7 +88,8 @@ def create_item(
     where: str | None = Form(None),
     db: Session = Depends(get_session),
 ):
-    """'Bu benim termosum, çalışma masamın üstünde': ad + referans foto + isteğe bağlı konum cümlesi."""
+    """'Bu benim termosum, çalışma masamın üstünde': ad + referans foto + isteğe bağlı konum cümlesi.
+    detector_prompt virgülle birden çok istem alabilir: "thermos, bottle"."""
     item = Item(name=name, detector_prompt=detector_prompt, aliases=[a.strip() for a in aliases.split(",") if a.strip()])
     db.add(item)
     db.flush()

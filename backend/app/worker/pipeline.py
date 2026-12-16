@@ -12,9 +12,14 @@ from sqlalchemy import select
 from ..config import get_settings
 from ..db import SessionLocal
 from ..models import Anchor, Item, ItemReference, Observation, Relation, Sighting, Stack
-from ..spatial import best_anchor, group_stacks, inside_shelf, neighbors, shelf_level, support_chain
+from ..spatial import (
+    best_anchor, boxes_overlap, group_stacks, inside_shelf, merge_parts, neighbors, shelf_level, support_chain,
+    vlm_candidate, x_overlap, y_overlap,
+)
+from ..textmatch import prompt_list
 from .matching import assign_greedy, cosine_distance, item_costs
 from .vision import Vision, crop, with_depth
+from .vlm import ask_on
 
 log = logging.getLogger("visroom.worker")
 _vision: Vision | None = None
@@ -68,11 +73,16 @@ def _process(session, obs: Observation) -> None:
     stacks = session.scalars(select(Stack)).all()
     stack_item_ids = {m.item_id for st in stacks for m in st.members}
 
-    prompts = {a.detector_prompt for a in anchors} | {i.detector_prompt for i in items}
+    # Her çapa/eşya virgülle birden çok istem taşıyabilir ("bottle, plastic bottle").
+    prompts = {p for x in [*anchors, *items] for p in prompt_list(x.detector_prompt)}
     if stacks:
         prompts.add("book")
-    prompts |= set(s.support_prompts)  # destek zinciri için (eşya olarak kaydedilmez)
     dets = v.detect(image, sorted(prompts))
+    # Destek zinciri istemleri AYRI geçişte: aynı sözlükte olurlarsa eşyaların tespitini çalarlar
+    # (YOLOE her kutuya tek sınıf verir: şişe "bottle" olunca "water bottle" eşyası bulunamaz).
+    support_only = sorted(set(s.support_prompts) - prompts)
+    if support_only:
+        dets += v.detect(image, support_only)
     log.warning(
         "gözlem %s: %d tespit: %s", obs.id, len(dets),
         ", ".join(f"{d.prompt}({d.conf:.2f})@{[round(c) for c in (d.box.x1, d.box.y1, d.box.x2, d.box.y2)]}" for d in dets),
@@ -84,16 +94,29 @@ def _process(session, obs: Observation) -> None:
     by_prompt: dict[str, list[int]] = defaultdict(list)
     for idx, d in enumerate(dets):
         by_prompt[d.prompt].append(idx)
+
+    def candidates(prompt_text: str) -> list[int]:
+        """Bir istem metninin (eşanlamlılarıyla) tespitleri, güvene göre azalan."""
+        idx = {i for p in prompt_list(prompt_text) for i in by_prompt.get(p, [])}
+        return sorted(idx, key=lambda i: -dets[i].conf)
     anchor_boxes: dict[int, object] = {}
     used: set[int] = set()
     anchors_by_prompt: dict[str, list[Anchor]] = defaultdict(list)
     for a in anchors:
         anchors_by_prompt[a.detector_prompt].append(a)
     for prompt, group in anchors_by_prompt.items():
-        cand = sorted(by_prompt.get(prompt, []), key=lambda i: -dets[i].conf)
+        cand = candidates(prompt)
         if not cand:
             continue
-        if len(group) == 1 or any(a.embedding is None for a in group):
+        if len(group) == 1:
+            # Tek çapa: örtüşen parçalarını birleştir (YOLOE büyük masayı parça parça verebilir).
+            parts = [boxes[i] for i in cand[1:]]
+            merged = merge_parts(boxes[cand[0]], parts, depth)
+            if merged is not boxes[cand[0]]:
+                boxes[cand[0]] = with_depth(merged, depth)
+                used.update(i for i in cand[1:] if boxes_overlap(merged, boxes[i]))
+            pairs = {group[0].id: cand[0]}
+        elif any(a.embedding is None for a in group):
             pairs = dict(zip([a.id for a in group], cand))
         else:
             embs = dict(zip(cand, v.embed([crop(image, boxes[i]) for i in cand])))
@@ -107,7 +130,7 @@ def _process(session, obs: Observation) -> None:
     # 1b) Destek zinciri: masanın üstündeki her şey (klavye, kitap, eşyalar) masanın destek bölgesine eklenir.
     #     Kitaplıkta yapılmaz: raftaki kitaplar "içinde"dir, inside_shelf ele alır.
     #     Çapa sınıfındaki fazladan tespitler (ör. sehpanın "desk" diye ikinci tespiti) zincire girmez.
-    anchor_prompts = {a.detector_prompt for a in anchors}
+    anchor_prompts = {p for a in anchors for p in prompt_list(a.detector_prompt)}
     others = [boxes[i] for i, d in enumerate(dets) if d.prompt not in anchor_prompts]
     for aid, abox in list(anchor_boxes.items()):
         if abox.mask is not None and not anchor_by_id[aid].shelf_levels:
@@ -115,9 +138,10 @@ def _process(session, obs: Observation) -> None:
 
     # 2) Eşyaları bul (yığın üyesi kitaplar hariç, onlar 3. adımda).
     sightings: list[Sighting] = []
+    uncertain: list[tuple[Sighting, object, str]] = []  # (kayıt, kutu, eşya istemi): VLM'e sorulacaklar
     tracked = [i for i in items if i.id not in stack_item_ids]
     for prompt in {i.detector_prompt for i in tracked}:
-        cand = [i for i in by_prompt.get(prompt, []) if i not in used]
+        cand = [i for i in candidates(prompt) if i not in used]
         if not cand:
             continue
         group = [i for i in tracked if i.detector_prompt == prompt]
@@ -135,9 +159,9 @@ def _process(session, obs: Observation) -> None:
             continue
         for item_id, det_idx in matches.items():
             used.add(det_idx)
-            sightings.append(
-                _locate(item_id, obs, boxes[det_idx], anchor_boxes, anchor_by_id, conf[item_id], depth)
-            )
+            sg = _locate(item_id, obs, boxes[det_idx], anchor_boxes, anchor_by_id, conf[item_id], depth)
+            sightings.append(sg)
+            uncertain.append((sg, boxes[det_idx], prompt_list(prompt)[0]))
 
     # 3) Kitap yığınları: kayıtlı yığının kitap sayısına en yakın tespit edilen yığını eşle.
     #    (2. aşamada bunun yerine sırt yazısı OCR'ı gelecek.)
@@ -157,7 +181,37 @@ def _process(session, obs: Observation) -> None:
             sg.detail = {**sg.detail, "stack_position": member.position, "stack_size": size}
             sightings.append(sg)
 
+    _ask_vlm(image, uncertain, anchor_boxes, anchor_by_id)
     session.add_all(sightings)
+
+
+def _ask_vlm(image, uncertain, anchor_boxes, anchor_by_id) -> None:
+    """Geometri 'üstünde' demediyse ve eşya bir çapayla 2B'de örtüşüyorsa yerel VLM'e sor.
+    Önce bu worker'ın GPU modelleri boşaltılır: VLM (Ollama) ile aynı anda 8 GB'a sığmasınlar."""
+    s = get_settings()
+    todo = []
+    for sg, box, item_prompt in uncertain:
+        if sg.relation in (Relation.on, Relation.inside):
+            continue
+        for aid, abox in sorted(anchor_boxes.items(), key=lambda kv: -_overlap(box, kv[1])):
+            a = anchor_by_id[aid]
+            if not a.shelf_levels and vlm_candidate(box, abox):
+                todo.append((sg, box, item_prompt, aid, prompt_list(a.detector_prompt)[0]))
+                break
+    if not todo or not s.vlm_enabled:
+        return
+    vision().unload()
+    for sg, box, item_prompt, aid, anchor_prompt in todo:
+        answer = ask_on(image, box, item_prompt, anchor_prompt)
+        log.warning("VLM: %s / %s -> %s", item_prompt, anchor_prompt, answer)
+        if answer:
+            sg.anchor_id, sg.relation = aid, Relation.on
+            sg.detail = {**sg.detail, "source": "vlm"}
+            sg.confidence = float(sg.confidence) * 0.8
+
+
+def _overlap(a, b) -> float:
+    return x_overlap(a, b) * y_overlap(a, b) / max(a.w * a.h, 1e-6)
 
 
 def _locate(item_id, obs, box, anchor_boxes, anchor_by_id, confidence, depth=None) -> Sighting:

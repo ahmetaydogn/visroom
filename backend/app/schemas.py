@@ -14,7 +14,7 @@ class RoomOut(RoomIn):
 
 class AnchorIn(BaseModel):
     name: str              # "çalışma masası"
-    detector_prompt: str   # "desk"
+    detector_prompt: str   # "desk" ya da eşanlamlılar: "desk, table"
     shelf_levels: int | None = None
 
 

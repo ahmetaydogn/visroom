@@ -113,3 +113,14 @@ def parse_shelf_level(text: str, levels: int | None) -> int | None:
             return max(1, levels - n + 1)
         return n
     return None
+
+
+def prompt_list(text: str) -> list[str]:
+    """'bottle, plastic bottle' -> ['bottle', 'plastic bottle']. Bir eşyanın/çapanın tespit istemleri.
+    Eşanlamlılar önemli: YOLOE'de 'water bottle' 3/6 fotoğrafta, 'bottle' 6/6'da buluyor."""
+    out: list[str] = []
+    for part in text.split(","):
+        p = " ".join(part.strip().lower().split())
+        if p and p not in out:
+            out.append(p)
+    return out

@@ -11,6 +11,9 @@ class Settings(BaseSettings):
     media_dir: str = "./data/media"
     ollama_url: str = "http://localhost:11434"
     llm_model: str = "qwen3:4b-instruct-2507-q4_K_M"
+    # Geometri belirsiz kaldığında "masanın üstünde mi?" diye sorulan yerel görsel model (Ollama).
+    vlm_model: str = "qwen3-vl:4b-instruct"
+    vlm_enabled: bool = True
     detector_weights: str = "yoloe-26s-seg.pt"
     embed_model: str = "facebook/dinov2-small"
     embed_dim: int = 384
