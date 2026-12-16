@@ -1,7 +1,9 @@
-"""GPU modelleri. Hepsi ilk kullanımda yüklenir, iş bitince unload() ile VRAM boşaltılır (8 GB için)."""
+"""GPU modelleri. Hepsi ilk kullanımda yüklenir; aşama bitince unload_detector/depth/embedder,
+iş bitince unload() ile VRAM boşaltılır (8 GB için)."""
 
 from __future__ import annotations
 
+import gc
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -84,15 +86,42 @@ class Vision:
         depth = self._depth(image)["depth"]
         return np.asarray(depth.resize(image.size), dtype=np.float32)
 
+    # --- boşaltma: her aşama bitince o modeli at, aynı anda VRAM'de tek model kalsın ---
+    def unload_detector(self) -> None:
+        if self._detector is None:
+            return
+        self._detector = None
+        self._detector_classes = ()
+        _free_cuda()
+
+    def unload_depth(self) -> None:
+        if self._depth is None:
+            return
+        self._depth = None
+        _free_cuda()
+
+    def unload_embedder(self) -> None:
+        if self._embedder is None:
+            return
+        self._embedder = None
+        _free_cuda()
+
     def unload(self) -> None:
         self._detector = self._embedder = self._depth = None
         self._detector_classes = ()
-        try:
-            import torch
+        _free_cuda()
 
-            torch.cuda.empty_cache()
-        except ImportError:
-            pass
+
+def _free_cuda() -> None:
+    """Python referanslarını topla, sonra PyTorch'un önbelleğe aldığı VRAM'i sürücüye geri ver.
+    gc önce gelmeli: döngüsel referanslarda kalan tensörler toplanmadan empty_cache onları bırakamaz."""
+    gc.collect()
+    try:
+        import torch
+    except ImportError:
+        return
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def with_depth(box: Box, depth: np.ndarray | None) -> Box:

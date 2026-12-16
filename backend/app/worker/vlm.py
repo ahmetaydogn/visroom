@@ -13,6 +13,7 @@ import httpx
 from PIL import Image, ImageDraw
 
 from ..config import get_settings
+from ..llm import strip_thinking
 from ..spatial import Box
 
 MAX_SIDE = 1024  # küçük modeller için yeterli; daha büyüğü yavaşlatır
@@ -24,7 +25,11 @@ def mark(image: Image.Image, box: Box) -> Image.Image:
     d = ImageDraw.Draw(img)
     width = max(3, round(max(img.size) / 250))
     pad = width * 2
-    d.rectangle([box.x1 - pad, box.y1 - pad, box.x2 + pad, box.y2 + pad], outline=(255, 0, 0), width=width)
+    # Görüntü sınırına kırp: kenardaki eşyanın kutusu dışarı taşıp kaybolmasın.
+    w, h = img.size
+    x1, x2 = (min(max(v, 0), w - 1) for v in (box.x1 - pad, box.x2 + pad))
+    y1, y2 = (min(max(v, 0), h - 1) for v in (box.y1 - pad, box.y2 + pad))
+    d.rectangle([x1, y1, x2, y2], outline=(255, 0, 0), width=width)
     scale = MAX_SIDE / max(img.size)
     if scale < 1:
         img = img.resize((round(img.width * scale), round(img.height * scale)))
@@ -41,8 +46,9 @@ def question(item: str, anchor: str) -> str:
 
 
 def parse_answer(text: str) -> bool | None:
-    """'Yes.' -> True, 'no' -> False, başka bir şey -> None (emin değiliz: kaydetme)."""
-    words = text.strip().lower().split()
+    """'Yes.' -> True, 'no' -> False, başka bir şey -> None (emin değiliz: kaydetme).
+    Düşünen model gelirse '<think>...</think>' kısmı atılır."""
+    words = strip_thinking(text).lower().split()
     if not words:
         return None
     first = words[0].strip(".,!:;\"'")
@@ -85,5 +91,5 @@ def _ask_once(image: Image.Image, box: Box, item: str, anchor: str) -> bool | No
         )
         r.raise_for_status()
         return parse_answer(r.json()["message"]["content"])
-    except (httpx.HTTPError, KeyError):
+    except (httpx.HTTPError, KeyError, ValueError):  # ValueError: bozuk JSON
         return None

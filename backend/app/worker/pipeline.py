@@ -11,6 +11,7 @@ from sqlalchemy import select
 
 from ..config import get_settings
 from ..db import SessionLocal
+from ..gpulock import gpu_lock, unload_ollama_if_loaded
 from ..models import Anchor, Item, ItemReference, Observation, Relation, Sighting, Stack
 from ..spatial import (
     best_anchor, boxes_overlap, group_stacks, inside_shelf, merge_parts, neighbors, shelf_level, support_chain,
@@ -35,35 +36,50 @@ def vision() -> Vision:
 def embed_reference(reference_id: int) -> None:
     """Referans fotoğraftaki eşyayı kırp ve gömmesini kaydet."""
     s = get_settings()
-    with SessionLocal() as session:
-        ref = session.get(ItemReference, reference_id)
-        image = Image.open(ref.image_path).convert("RGB")
-        dets = vision().detect(image, prompt_list(ref.item.detector_prompt))  # eşanlamlılar ayrı istem
-        target = crop(image, max(dets, key=lambda d: d.conf).box) if dets else image
-        ref.embedding = vision().embed([target])[0]
-        session.commit()
-    if s.unload_models_after_job:
-        vision().unload()
+    with gpu_lock():
+        try:
+            with SessionLocal() as session:
+                ref = session.get(ItemReference, reference_id)
+                if ref is None:  # iş kuyruktayken kayıt silinmiş olabilir
+                    log.warning("referans %s bulunamadı, gömme atlandı", reference_id)
+                    return
+                image = Image.open(ref.image_path).convert("RGB")
+                unload_ollama_if_loaded(s.ollama_url)
+                dets = vision().detect(image, prompt_list(ref.item.detector_prompt))  # eşanlamlılar ayrı istem
+                vision().unload_detector()
+                target = crop(image, max(dets, key=lambda d: d.conf).box) if dets else image
+                ref.embedding = vision().embed([target])[0]
+                session.commit()
+        except Exception:
+            log.exception("referans %s gömmesi başarısız", reference_id)
+            raise
+        finally:
+            if s.unload_models_after_job:
+                vision().unload()
 
 
 def process_observation(observation_id: int) -> None:
     s = get_settings()
     with SessionLocal() as session:
         obs = session.get(Observation, observation_id)
-        try:
-            _process(session, obs)
-            obs.status = "done"
-        except Exception as e:  # iş düşse bile kaydı işaretle
-            session.rollback()
-            obs.status, obs.error = "failed", repr(e)[:1000]
-            raise
-        finally:
-            session.commit()
-            if s.unload_models_after_job:
-                vision().unload()
+        # Kilit: api'deki /ask (Ollama LLM) ile aynı anda GPU kullanılmasın.
+        with gpu_lock():
+            try:
+                _process(session, obs)
+                obs.status = "done"
+            except Exception as e:  # iş düşse bile kaydı işaretle
+                session.rollback()
+                obs.status, obs.error = "failed", repr(e)[:1000]
+                raise
+            finally:
+                session.commit()
+                if s.unload_models_after_job:
+                    vision().unload()
 
 
 def _process(session, obs: Observation) -> None:
+    """GPU kilidi altında çağrılır (process_observation). Modeller aşama aşama boşaltılır:
+    tespit → derinlik → gömme; aynı anda VRAM'de tek model kalır."""
     s = get_settings()
     v = vision()
     image = Image.open(obs.image_path).convert("RGB")
@@ -77,17 +93,21 @@ def _process(session, obs: Observation) -> None:
     prompts = {p for x in [*anchors, *items] for p in prompt_list(x.detector_prompt)}
     if stacks:
         prompts.add("book")
+    # Ollama'da model duruyorsa (ör. az önceki soru, KEEP_ALIVE=2m) boşalt; yoksa ek istek yok.
+    unload_ollama_if_loaded(s.ollama_url)
     dets = v.detect(image, sorted(prompts))
     # Destek zinciri istemleri AYRI geçişte: aynı sözlükte olurlarsa eşyaların tespitini çalarlar
     # (YOLOE her kutuya tek sınıf verir: şişe "bottle" olunca "water bottle" eşyası bulunamaz).
     support_only = sorted(set(s.support_prompts) - prompts)
     if support_only:
         dets += v.detect(image, support_only)
+    v.unload_detector()  # iki geçiş de bitti; bu fotoğrafta YOLOE'ye tekrar gerek yok
     log.warning(
         "gözlem %s: %d tespit: %s", obs.id, len(dets),
         ", ".join(f"{d.prompt}({d.conf:.2f})@{[round(c) for c in (d.box.x1, d.box.y1, d.box.x2, d.box.y2)]}" for d in dets),
     )
     depth = v.depth_map(image) if dets else None
+    v.unload_depth()
     boxes = [with_depth(d.box, depth) for d in dets]
 
     # 1) Çapaları bul. Aynı sınıftan birden çok çapa varsa gömme ile ayırt et.

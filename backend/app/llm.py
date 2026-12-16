@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .config import get_settings
+from .gpulock import gpu_lock
 from .models import Item
 from .textmatch import find_items
 from .whereabouts import fact_sheet
@@ -36,21 +37,24 @@ def answer(session: Session, question: str) -> dict:
     facts = "\n".join(fact_sheet(session, by_id[i]) for i in ids)
     s = get_settings()
     try:
-        r = httpx.post(
-            f"{s.ollama_url}/api/chat",
-            json={
-                "model": s.llm_model,
-                "stream": False,
-                "think": False,
-                "messages": [
-                    {"role": "system", "content": SYSTEM},
-                    {"role": "user", "content": f"Olgular:\n{facts}\n\nSoru: {question}"},
-                ],
-            },
-            timeout=120,
-        )
+        # GPU kilidi: worker fotoğraf işlerken LLM yüklenip 8 GB'ı aşmasın. keep_alive gönderilmez:
+        # OLLAMA_KEEP_ALIVE=2m geçerli kalır, art arda sorular hızlı olur (worker gerekirse kendisi boşaltır).
+        with gpu_lock():
+            r = httpx.post(
+                f"{s.ollama_url}/api/chat",
+                json={
+                    "model": s.llm_model,
+                    "stream": False,
+                    "think": False,
+                    "messages": [
+                        {"role": "system", "content": SYSTEM},
+                        {"role": "user", "content": f"Olgular:\n{facts}\n\nSoru: {question}"},
+                    ],
+                },
+                timeout=120,
+            )
         r.raise_for_status()
         text = strip_thinking(r.json()["message"]["content"])
-    except (httpx.HTTPError, KeyError) as e:
+    except (httpx.HTTPError, KeyError, ValueError) as e:  # ValueError: bozuk JSON
         text = f"(LLM'e ulaşılamadı: {e.__class__.__name__}) {facts}"
     return {"answer": text, "items": ids, "facts": facts}
