@@ -5,7 +5,8 @@ services:
       POSTGRES_USER: visroom
       POSTGRES_PASSWORD: visroom
       POSTGRES_DB: visroom
-    ports: ["5432:5432"]
+    # Yalnızca bu bilgisayardan erişilir; yerel ağa açılmaz.
+    ports: ["127.0.0.1:5432:5432"]
     volumes: [pgdata:/var/lib/postgresql/data]
     # "konteyner başladı" yetmez; "veritabanı bağlantı kabul ediyor" olunca sağlıklı sayılır.
     healthcheck:
@@ -16,7 +17,8 @@ services:
 
   redis:
     image: redis:7-alpine
-    ports: ["6379:6379"]
+    # Şifresiz Redis + RQ pickle: ağa açılırsa uzaktan kod çalıştırılabilir. Sadece 127.0.0.1.
+    ports: ["127.0.0.1:6379:6379"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 2s
@@ -29,7 +31,7 @@ services:
     env_file: .env
     # Bağlanan (volume) kod, imajdaki pip ile kurulmuş eski kopyadan önce bulunsun.
     environment: { PYTHONPATH: /srv }
-    ports: ["8000:8000"]
+    ports: ["127.0.0.1:8000:8000"]
     volumes:
       - ./backend/app:/srv/app
       - ./web:/srv/web
@@ -49,7 +51,11 @@ services:
     command: rq worker --url ${REDIS_URL:-redis://redis:6379/0} visroom
     env_file: .env
     # rq --path klasörü sys.path'in SONUNA ekler; imajdaki eski app kopyası kazanır. PYTHONPATH başa ekler.
-    environment: { PYTHONPATH: /srv }
+    # Telemetri kapalı: fotoğraflar ve kullanım bilgisi dışarı gitmez.
+    environment:
+      PYTHONPATH: /srv
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      YOLO_VERBOSE: "false"
     volumes:
       - ./backend/app:/srv/app
       - ./data:/data
@@ -64,7 +70,7 @@ services:
 
   ollama:
     image: ollama/ollama
-    ports: ["11434:11434"]
+    ports: ["127.0.0.1:11434:11434"]
     volumes: [ollama:/root/.ollama]
     environment:
       OLLAMA_KEEP_ALIVE: "2m"   # soru yoksa modeli VRAM'den at

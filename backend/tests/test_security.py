@@ -1,0 +1,74 @@
+"""Görev 1.1: yerel Ollama doğrulaması ve yükleme koruması (GPU ve veritabanı gerekmez)."""
+
+import io
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException, UploadFile
+from pydantic import ValidationError
+
+from app import main
+from app.config import Settings
+
+
+# --- ollama_url doğrulayıcısı ---
+@pytest.mark.parametrize(
+    "url",
+    ["http://localhost:11434", "http://127.0.0.1:11434", "http://[::1]:11434", "http://ollama:11434",
+     "http://LOCALHOST:11434"],
+)
+def test_ollama_url_local_accepted(url):
+    assert Settings(_env_file=None, ollama_url=url).ollama_url == url
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://api.example.com", "http://192.168.1.20:11434", "http://ollama.example.com:11434",
+     "http://localhost.evil.com", "not a url"],
+)
+def test_ollama_url_remote_rejected(url):
+    with pytest.raises(ValidationError, match="OLLAMA_URL yerel olmalı"):
+        Settings(_env_file=None, ollama_url=url)
+
+
+# --- _save_upload ---
+@pytest.fixture
+def media(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "get_settings", lambda: SimpleNamespace(media_dir=str(tmp_path)))
+    return tmp_path
+
+
+def _upload(name: str, data: bytes) -> UploadFile:
+    return UploadFile(file=io.BytesIO(data), filename=name)
+
+
+@pytest.mark.parametrize("name", ["oda.jpg", "oda.JPEG", "oda.png", "oda.webp"])
+def test_save_upload_allowed(media, name):
+    path = Path(main._save_upload(_upload(name, b"veri"), "observations"))
+    assert path.parent == media / "observations"
+    assert path.suffix == Path(name).suffix.lower()
+    assert path.read_bytes() == b"veri"
+
+
+@pytest.mark.parametrize("name", ["virus.exe", "oda.jpg.exe", "uzantisiz", "sayfa.html"])
+def test_save_upload_bad_suffix_400(media, name):
+    with pytest.raises(HTTPException) as e:
+        main._save_upload(_upload(name, b"MZ"), "observations")
+    assert e.value.status_code == 400
+    assert not (media / "observations").exists() or not any((media / "observations").iterdir())
+
+
+def test_save_upload_too_large_413_and_partial_removed(media):
+    data = b"\0" * (main.MAX_UPLOAD_BYTES + 1)
+    with pytest.raises(HTTPException) as e:
+        main._save_upload(_upload("buyuk.jpg", data), "observations")
+    assert e.value.status_code == 413
+    assert not any((media / "observations").iterdir())
+
+
+def test_save_upload_exactly_limit_ok(media):
+    path = main._save_upload(_upload("tam.png", b"\0" * main.MAX_UPLOAD_BYTES), "references")
+    assert (media / "references").exists()
+    assert sum(p.stat().st_size for p in (media / "references").iterdir()) == main.MAX_UPLOAD_BYTES
+    assert path.endswith(".png")

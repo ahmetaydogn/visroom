@@ -40,11 +40,30 @@ def index() -> FileResponse:
     return FileResponse(WEB_DIR / "index.html")
 
 
+ALLOWED_UPLOAD_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+_UPLOAD_CHUNK = 1024 * 1024
+
+
 def _save_upload(file: UploadFile, kind: str) -> str:
-    suffix = Path(file.filename or "").suffix.lower() or ".jpg"
+    """Fotoğrafı diske yaz. Uzantı beyaz listede değilse 400, 20 MB'ı aşarsa 413.
+    Dosya parça parça okunur; dev bir dosya RAM'i doldurmaz, sınır aşılınca kısmi dosya silinir."""
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in ALLOWED_UPLOAD_SUFFIXES:
+        raise HTTPException(400, f"desteklenmeyen dosya türü: {suffix or '(uzantısız)'}; izinli: jpg, jpeg, png, webp")
     path = Path(get_settings().media_dir) / kind / f"{uuid.uuid4().hex}{suffix}"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(file.file.read())
+    size = 0
+    try:
+        with path.open("wb") as out:
+            while chunk := file.file.read(_UPLOAD_CHUNK):
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    raise HTTPException(413, "dosya 20 MB sınırını aşıyor")
+                out.write(chunk)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
     return str(path)
 
 

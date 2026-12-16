@@ -79,7 +79,14 @@ const roomId = () => Number($("room").value);
 
 async function loadRooms() {
   const rooms = await api("/rooms");
-  $("room").innerHTML = rooms.map(r => `<option value="${r.id}">${r.name}</option>`).join("");
+  // innerHTML yok: oda adı HTML olarak yorumlanmasın (XSS).
+  const select = $("room");
+  select.replaceChildren(...rooms.map(r => {
+    const opt = document.createElement("option");
+    opt.value = String(r.id);
+    opt.textContent = r.name;
+    return opt;
+  }));
   loadAnchors();
 }
 async function loadAnchors() {

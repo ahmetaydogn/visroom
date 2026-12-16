@@ -33,6 +33,10 @@ class Vision:
         from ultralytics import YOLOE
 
         if self._detector is None:
+            # Ultralytics'in anonim kullanım telemetrisini kapat (her şey yerel kalmalı).
+            from ultralytics import settings as yolo_settings
+
+            yolo_settings.update({"sync": False})
             self._detector = YOLOE(self.s.detector_weights)
         classes = tuple(sorted(set(prompts)))
         if classes != self._detector_classes:

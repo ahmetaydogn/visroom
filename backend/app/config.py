@@ -1,6 +1,11 @@
 from functools import lru_cache
+from urllib.parse import urlparse
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Fotoğraflar ve sorular yalnızca bu hostlardaki Ollama'ya gider (her şey yerel).
+LOCAL_OLLAMA_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "ollama"})
 
 
 class Settings(BaseSettings):
@@ -29,6 +34,17 @@ class Settings(BaseSettings):
     unload_models_after_job: bool = True
     # Kayıtlar UTC saklanır; kullanıcıya bu saat diliminde gösterilir.
     timezone: str = "Europe/Istanbul"
+
+    @field_validator("ollama_url")
+    @classmethod
+    def _ollama_must_be_local(cls, v: str) -> str:
+        """Yanlış bir .env ayarı oda fotoğraflarını dış sunucuya göndermesin."""
+        host = urlparse(v).hostname  # küçük harfe çevirir, IPv6 köşeli parantezlerini atar
+        if host not in LOCAL_OLLAMA_HOSTS:
+            raise ValueError(
+                f"OLLAMA_URL yerel olmalı ({', '.join(sorted(LOCAL_OLLAMA_HOSTS))}); verilen host: {host!r}"
+            )
+        return v
 
 
 @lru_cache
