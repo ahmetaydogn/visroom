@@ -38,7 +38,7 @@ def embed_reference(reference_id: int) -> None:
     with SessionLocal() as session:
         ref = session.get(ItemReference, reference_id)
         image = Image.open(ref.image_path).convert("RGB")
-        dets = [d for d in vision().detect(image, [ref.item.detector_prompt])]
+        dets = vision().detect(image, prompt_list(ref.item.detector_prompt))  # eşanlamlılar ayrı istem
         target = crop(image, max(dets, key=lambda d: d.conf).box) if dets else image
         ref.embedding = vision().embed([target])[0]
         session.commit()

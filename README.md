@@ -86,6 +86,8 @@ curl -X POST localhost:8000/ask -H 'Content-Type: application/json' -d '{"questi
 - [ ] **Aşama 1, gerçek fotoğraflarla ayar:** 30-50 oda fotoğrafıyla `spatial.py` eşiklerini ve `MATCH_THRESHOLD`'u ayarlamak.
   Ölçüm aracı: `python -m app.degerlendir <klasör> [--vlm]` (etiketli fotoğraflar, DB'ye yazmaz).
   Şu an: oda seti 13/13; 9 farklı masanın yakın çekimleri geometriyle %56, geometri + VLM ile %84 (27/32).
+  Dokunulmamış test seti (`data/test1`, başka bir oda, 8 foto, ayar yapılmadan): konum 15/17 (%88); 2 hata da masanın
+  hiç tespit edilmediği fotoğrafta (hutch'lı masa önden "shelf" görünüyor). Tespit: mikrofon 0/6 (hiçbir istemle).
   Kitaplık tespiti zayıf, raf/yığın kuralları henüz gerçek fotoğrafta denenmedi.
 - [ ] **Aşama 2:** Kitap sırtı OCR (PaddleOCR veya yerel VLM) ile kitapları adından tanımak.
   - [x] Emin olunmayan "üstünde" ilişkilerinde yerel VLM'e (Qwen3-VL 4B, Ollama) danışmak.
