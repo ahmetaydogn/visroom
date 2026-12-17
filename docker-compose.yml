@@ -17,8 +17,10 @@ services:
 
   redis:
     image: redis:7-alpine
-    # Şifresiz Redis + RQ pickle: ağa açılırsa uzaktan kod çalıştırılabilir. Sadece 127.0.0.1.
-    ports: ["127.0.0.1:6379:6379"]
+    # Host'a port YAYIMLANMAZ: api ve worker Docker iç ağından redis:6379 kullanır.
+    # - Şifresiz Redis + RQ pickle: dışarı açılırsa uzaktan kod çalıştırılabilir; host'a hiç açmıyoruz.
+    # - Windows'ta 127.0.0.1:6379 WSL'in wslrelay süreciyle çakışıp konteynerin başlamasını engelliyordu.
+    # Hata ayıklama: docker compose exec redis redis-cli
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 2s

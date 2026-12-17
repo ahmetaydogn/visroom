@@ -9,8 +9,9 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   Ollama `OLLAMA_KEEP_ALIVE=2m` ile modeli boşaltır. `backend/app/gpulock.py`: worker işleri ve `/ask` (LLM)
   Redis kilidi `visroom:gpu_lock` altında çalışır; worker başlamadan Ollama'nın `/api/ps`'ine bakar, yalnızca
   yüklü model varsa `keep_alive: 0` ile boşaltır. Redis yoksa uyarıyla kilitsiz devam eder.
-- **Ağ:** docker-compose'daki tüm portlar `127.0.0.1`'e bağlı (şifresiz Redis/Postgres yerel ağa açılmasın);
-  `OLLAMA_URL` yalnızca yerel host kabul eder, telemetri kapalı.
+- **Ağ:** docker-compose'daki yayımlanan portlar `127.0.0.1`'e bağlı (şifresiz Postgres yerel ağa açılmasın).
+  Redis'in host portu HİÇ yok: api/worker iç ağdan `redis:6379` kullanır (WSL `wslrelay` 6379 çakışması da biter);
+  hata ayıklama `docker compose exec redis redis-cli`. `OLLAMA_URL` yalnızca yerel host kabul eder, telemetri kapalı.
   Yeni model eklerken VRAM bütçesini hesapla (YOLOE-26s ~1 GB, DINOv2-small + Depth-Anything-small ~1 GB, LLM 3-4B Q4 ~3 GB).
 - Önce web, sonra mobil. Python ağırlıklı.
 
@@ -55,6 +56,9 @@ docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /da
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar   # masa yakın çekim seti (ayar)
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar --vlm   # + VLM yedeği
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/test1     # DOKUNULMAMIŞ test seti
+# test2 (2. dokunulmamış set, 20 foto) için beklenen.json henüz yok; etiketlenince aynı komutla /data/test2
+# Keşif: beklenen.json'u olmayan klasörü DB'ye yazmadan tara -> kesif_ozet.json, beklenen_taslak.json, kesif_gorsel/
+docker compose exec -w /root/.cache/weights worker python -m app.kesfet /data/daginik_masalar [--limit 10] [--vlm] [--ciz-hepsi]
 # DB'yi sıfırlama: `docker compose down -v` KULLANMA (~10 GB model önbelleği gider). Güvenli yol: scripts/deneme.py başı.
 ```
 
@@ -74,6 +78,9 @@ docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /da
 - **`data/test1` dokunulmamış ölçüm setidir.** Yalnızca sonucu raporla; ona bakarak eşik, kural veya istem AYARLAMA,
   hatalarını tek tek ayıklayıp düzeltme. Ayar yalnızca `data/ornek` ve `data/masalar` üzerinde yapılır; aksi halde
   test1 sonucu genellemeyi ölçmez. Yeni ayar ihtiyacı görülürse yeni fotoğrafla ayrı bir set kur.
+- **`data/test2` de dokunulmamıştır** (aynı kural). `data/daginik_masalar` ve `data/pc_setup`'tan görsellere
+  bakılmadan `seed=42` ile 10'ar foto TAŞINDI (ayrıntı: `data/test2/_DOKUNMA.txt`). Kalan 40+40 foto ayar/keşif
+  setidir (`app.kesfet`); `beklenen_taslak.json` kullanıcı onaylamadan `beklenen.json` yapılmaz.
 - Kural değiştirirken önce gerçek fotoğrafta ölç (bkz. `data/ornek/maske_hata_ayikla.py`), sonra sentetik maskeyle test yaz.
 
 ## Yol haritası
