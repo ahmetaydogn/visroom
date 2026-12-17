@@ -11,7 +11,10 @@ Kullanım (worker konteynerinde, GPU ile; Git Bash'te başa MSYS_NO_PATHCONV=1):
     beklenen_taslak.json   en öğretici `limit` fotoğraf için TASLAK etiketler (gözden geçirilmeden beklenen.json yapılmaz)
     kesif_gorsel/<ad>_kesif.jpg  seçilen fotoğrafların çizimleri (--ciz-hepsi: hepsi)
 
-Saf fonksiyonlar (summarize_scan, pick_informative, build_draft_labels, list_photos) GPU'suz test edilir.
+Fotoğraflar çıkarımdan önce `max_image_side`'a küçültülür (resize_for_inference); kayıttaki "boyut" orijinal,
+"islenen_boyut" küçültülmüş boyuttur, "kutu" orijinal fotoğraf koordinatındadır. Çizimler işlenen boyuttadır.
+
+Saf fonksiyonlar (summarize_scan, pick_informative, build_draft_labels, list_photos, verdict_kind) GPU'suz test edilir.
 """
 
 from __future__ import annotations
@@ -175,6 +178,20 @@ def summarize_scan(records: list[dict], items: list[str] | None = None) -> dict:
     return out
 
 
+def verdict_kind(item_record: dict) -> str:
+    """Çizim rengi için eşyanın son kararı: "on" | "not_on" | "vlm" | "masasiz".
+    VLM adayıysa VLM cevabı geometriyi geçer (True -> on, False -> not_on); cevap yoksa (sorulmadı ya da
+    belirsiz) "vlm" kalır. Aday değilse geometri ("iliski"), masa yoksa "masasiz"."""
+    if item_record.get("vlm_aday"):
+        ans = item_record.get("vlm")
+        if ans is True:
+            return "on"
+        if ans is False:
+            return "not_on"
+        return "vlm"
+    return item_record.get("iliski") or "masasiz"
+
+
 def informative_score(record: dict, rare_items: set[str]) -> tuple[int, list[str]]:
     """Bir fotoğrafın ayar/etiketleme için ne kadar öğretici olduğu (yüksek = daha öğretici) ve nedenleri."""
     score, why = 0, []
@@ -263,9 +280,17 @@ def scan_folder(folder: Path, limit: int = 10, use_vlm: bool = False, draw_all: 
     from .gpulock import unload_ollama_if_loaded
     from .models import Relation
     from .spatial import best_anchor, merge_parts_indices, support_chain, vlm_candidate
-    from .worker.vision import Vision, with_depth
+    from .worker.vision import Vision, resize_for_inference, with_depth
 
     s = get_settings()
+
+    def load(path: Path):
+        """(işlenen görüntü, orijinal boyut, ölçek). Aynı dosya için deterministik: VLM ve çizim de aynı
+        küçültülmüş görüntüyü kullanır, kutular (işlenen koordinatta) ona uyar."""
+        orig = Image.open(path).convert("RGB")
+        work, scale = resize_for_inference(orig, s.max_image_side)
+        return work, orig.size, scale
+
     items = list(DEFAULT_ITEMS)
     syn = synonyms_for(items, DEFAULT_SYNONYMS)
     owner = prompt_to_item(syn)
@@ -275,7 +300,8 @@ def scan_folder(folder: Path, limit: int = 10, use_vlm: bool = False, draw_all: 
     photos = list_photos(folder)
     print(f"{folder}: {len(photos)} fotoğraf, {len(prompts)} istem + {len(support_only)} destek istemi")
     records: list[dict] = []
-    geometry: dict[str, tuple] = {}  # foto -> (maskesiz çapa kutusu, çizilecek eşyalar)
+    # foto -> (maskesiz çapa kutusu, {eşya: (istem, güven, maskesiz kutu)}); renk çizimde güncel kayıttan gelir.
+    geometry: dict[str, tuple] = {}
     vlm_queue: list[tuple[str, str, object]] = []  # (foto, eşya, kutu)
 
     unload_ollama_if_loaded(s.ollama_url)  # 8 GB: Ollama'da duran model YOLOE/Depth ile çakışmasın
@@ -283,7 +309,8 @@ def scan_folder(folder: Path, limit: int = 10, use_vlm: bool = False, draw_all: 
     try:
         for path in photos:
             t0 = time.perf_counter()
-            img = Image.open(path).convert("RGB")
+            img, orig_size, scale = load(path)
+            to_orig = 1.0 / scale
             dets = v.detect(img, prompts) + v.detect(img, support_only)
             depth = v.depth_map(img) if dets else None
             boxes = [with_depth(d.box, depth) for d in dets]
@@ -313,7 +340,6 @@ def scan_folder(folder: Path, limit: int = 10, use_vlm: bool = False, draw_all: 
                     best[item] = i
 
             item_out = {}
-            verdicts = {}
             for item, i in sorted(best.items()):
                 found = best_anchor(boxes[i], {0: desk}, depth) if desk is not None else None
                 raw = found[1].value if found else None
@@ -323,19 +349,20 @@ def scan_folder(folder: Path, limit: int = 10, use_vlm: bool = False, draw_all: 
                 item_out[item] = {
                     "istem": dets[i].prompt,
                     "guven": round(dets[i].conf, 3),
-                    "kutu": [round(b.x1), round(b.y1), round(b.x2), round(b.y2)],
+                    # orijinal fotoğraf koordinatı ("boyut" ile tutarlı)
+                    "kutu": [round(c * to_orig) for c in (b.x1, b.y1, b.x2, b.y2)],
                     "iliski": rel,
                     "iliski_ham": raw,
                     "vlm_aday": bool(cand),
                     "istem_sayilari": dict(counts[item]),
                 }
-                verdicts[i] = (item, "vlm" if cand else (rel or "masasiz"))
                 if cand:
                     vlm_queue.append((path.name, item, replace(b, mask=None, support=None)))
             others_found = Counter(d.prompt for d in dets if d.prompt in OTHER_ANCHORS)
             rec = {
                 "foto": path.name,
-                "boyut": list(img.size),
+                "boyut": list(orig_size),
+                "islenen_boyut": list(img.size),
                 "capa": ({"istem": dets[desk_i].prompt, "guven": round(dets[desk_i].conf, 3), "parca": n_parts}
                          if desk_i is not None else None),
                 "diger_capalar": dict(others_found),
@@ -344,12 +371,12 @@ def scan_folder(folder: Path, limit: int = 10, use_vlm: bool = False, draw_all: 
                 "sure_sn": round(time.perf_counter() - t0, 2),
             }
             records.append(rec)
-            # Seçim tarama sonunda belli olur. Çizim için maskesiz kutular yeter: tam çözünürlüklü maskeleri
-            # 40 fotoğraf boyunca bellekte tutmayalım.
+            # Seçim tarama sonunda belli olur. Çizim için maskesiz kutular yeter: maskeleri
+            # 40 fotoğraf boyunca bellekte tutmayalım. Kutular işlenen (küçültülmüş) görüntü koordinatında.
             light = lambda b: replace(b, mask=None, support=None)  # noqa: E731
             geometry[path.name] = (
                 light(desk) if desk is not None else None,
-                [(item, kind, dets[i].prompt, dets[i].conf, light(boxes[i])) for i, (item, kind) in verdicts.items()],
+                {item: (dets[i].prompt, dets[i].conf, light(boxes[i])) for item, i in best.items()},
             )
             capa = f"{rec['capa']['istem']} {rec['capa']['guven']:.2f}" if rec["capa"] else "YOK"
             summary = ", ".join(f"{k}:{d['iliski'] or '-'}{'?' if d['vlm_aday'] else ''}" for k, d in item_out.items())
@@ -365,10 +392,12 @@ def scan_folder(folder: Path, limit: int = 10, use_vlm: bool = False, draw_all: 
         by_photo = {r["foto"]: r for r in records}
         for photo, item, box in vlm_queue:
             t0 = time.perf_counter()
-            img = Image.open(folder / photo).convert("RGB")
+            img = load(folder / photo)[0]  # kutu işlenen görüntü koordinatında
             anchor = by_photo[photo]["capa"]["istem"]
-            ans = ask_on(img, box, syn[item][0], anchor)
-            by_photo[photo]["esyalar"][item]["vlm"] = ans
+            rec_item = by_photo[photo]["esyalar"][item]
+            # D5: ilk eşanlamlı değil, bu fotoğrafta gerçekten yakalayan istem ("desk microphone", "ipad").
+            ans = ask_on(img, box, rec_item["istem"], anchor)
+            rec_item["vlm"] = ans
             print(f"  {photo:22} {item:16} VLM {ans!s:5} {time.perf_counter() - t0:4.1f} sn")
 
     summary = summarize_scan(records, items)
@@ -378,10 +407,13 @@ def scan_folder(folder: Path, limit: int = 10, use_vlm: bool = False, draw_all: 
 
     out_dir = folder / "kesif_gorsel"
     out_dir.mkdir(exist_ok=True)
+    by_photo = {r["foto"]: r for r in records}
     for name in (list(geometry) if draw_all else selected):
-        desk, marks = geometry[name]
-        img = Image.open(folder / name).convert("RGB")
-        _draw(out_dir / f"{Path(name).stem}_kesif.jpg", img, desk, marks)
+        desk, found = geometry[name]
+        # O10: renk VLM sonrası güncel kayıttan (verdict_kind), tarama anındaki geometriden değil.
+        dets_rec = by_photo[name]["esyalar"]
+        marks = [(item, verdict_kind(dets_rec[item]), prompt, conf, b) for item, (prompt, conf, b) in found.items()]
+        _draw(out_dir / f"{Path(name).stem}_kesif.jpg", load(folder / name)[0], desk, marks)
 
     report = {
         "klasor": str(folder),

@@ -141,5 +141,27 @@ def with_depth(box: Box, depth: np.ndarray | None) -> Box:
     return replace(box, depth=float(np.median(values)), depth_range=(float(lo), float(hi)))
 
 
+def resize_for_inference(image: Image.Image, max_side: int) -> tuple[Image.Image, float]:
+    """Uzun kenarı `max_side`'ı geçen görüntüyü en-boy oranını koruyarak küçült: (görüntü, ölçek).
+    Sınır kapalıysa (max_side <= 0) ya da görüntü zaten küçükse aynı nesne ve 1.0 döner (yeniden örnekleme yok,
+    piksel düzeyinde birebir aynı). Çıkarım koordinatlarını orijinale çevirmek için: scale_box(kutu, 1 / ölçek)."""
+    longest = max(image.size)
+    if max_side <= 0 or longest <= max_side:
+        return image, 1.0
+    scale = max_side / longest
+    size = (max(1, round(image.size[0] * scale)), max(1, round(image.size[1] * scale)))
+    return image.resize(size, Image.Resampling.LANCZOS), scale
+
+
+def scale_box(box: Box, factor: float) -> Box:
+    """Kutu koordinatlarını `factor` ile çarp. factor 1.0 ise kutu aynen döner (maske/destek dahil).
+    Aksi halde maskesiz/desteksiz kopya döner: maskeler işlenen görüntünün boyutundadır, ölçeklenmiş kutuyla uyuşmaz."""
+    if factor == 1.0:
+        return box
+    return replace(
+        box, x1=box.x1 * factor, y1=box.y1 * factor, x2=box.x2 * factor, y2=box.y2 * factor, mask=None, support=None
+    )
+
+
 def crop(image: Image.Image, box: Box) -> Image.Image:
     return image.crop((int(box.x1), int(box.y1), int(box.x2), int(box.y2)))

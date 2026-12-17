@@ -13,6 +13,7 @@ from app.kesfet import (
     prompt_to_item,
     summarize_scan,
     synonyms_for,
+    verdict_kind,
 )
 
 
@@ -218,3 +219,26 @@ def test_draft_empty_photo_and_unknown_selection():
     assert draft["bos.jpg"] == {}
     assert "hiç eşya" in draft["_notlar"]["bos.jpg"]
     assert "yok.jpg" not in draft
+
+
+# --- O10: --vlm sonrası çizim rengi güncel karardan gelir ---
+
+def test_verdict_kind_geometry_only():
+    assert verdict_kind(det("cup", rel="on")) == "on"
+    assert verdict_kind(det("cup", rel="not_on")) == "not_on"
+    assert verdict_kind(det("cup", rel=None)) == "masasiz"
+
+
+def test_verdict_kind_vlm_candidate_without_answer_stays_orange():
+    assert verdict_kind(det("cup", rel="not_on", vlm_aday=True)) == "vlm"  # --vlm verilmedi: "vlm" anahtarı yok
+    assert verdict_kind(det("cup", rel="not_on", vlm_aday=True, vlm=None)) == "vlm"  # VLM belirsiz
+
+
+def test_verdict_kind_vlm_answer_overrides_geometry():
+    assert verdict_kind(det("cup", rel="not_on", vlm_aday=True, vlm=True)) == "on"
+    assert verdict_kind(det("cup", rel="not_on", vlm_aday=True, vlm=False)) == "not_on"
+
+
+def test_verdict_kind_ignores_vlm_field_when_not_candidate():
+    """Aday olmayan eşyada geometri geçerli (VLM'e hiç sorulmadı)."""
+    assert verdict_kind(det("cup", rel="not_on", vlm_aday=False, vlm=True)) == "not_on"

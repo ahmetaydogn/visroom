@@ -24,7 +24,7 @@ from .config import get_settings
 from .models import Relation
 from .textmatch import prompt_list
 from .spatial import best_anchor, merge_parts_indices, support_chain, surface_mask, vlm_candidate
-from .worker.vision import Vision, with_depth
+from .worker.vision import Vision, resize_for_inference, with_depth
 from .worker.vlm import ask_on
 
 ANCHOR_PROMPTS = ["desk", "table"]  # en güvenlisi çapa olur
@@ -57,7 +57,9 @@ def evaluate(folder: Path, use_vlm: bool = False) -> None:
     for photo, expected in labels.items():
         if photo.startswith("_"):
             continue
-        img = Image.open(folder / photo).convert("RGB")
+        # Uzun kenar max_image_side'ı geçmiyorsa görüntü aynen kalır (ölçek 1.0); dev fotoğraflar küçülür.
+        # Tüm geometri, VLM ve çizim bu görüntünün koordinatlarında.
+        img, _ = resize_for_inference(Image.open(folder / photo).convert("RGB"), s.max_image_side)
         images[photo] = img
         dets = v.detect(img, prompts) + v.detect(img, support_only)
         depth = v.depth_map(img) if dets else None

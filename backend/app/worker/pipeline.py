@@ -19,7 +19,7 @@ from ..spatial import (
 )
 from ..textmatch import prompt_list
 from .matching import assign_greedy, cosine_distance, item_costs
-from .vision import Vision, crop, with_depth
+from .vision import Vision, crop, resize_for_inference, scale_box, with_depth
 from .vlm import ask_on
 
 log = logging.getLogger("visroom.worker")
@@ -45,9 +45,12 @@ def embed_reference(reference_id: int) -> None:
                     return
                 image = Image.open(ref.image_path).convert("RGB")
                 unload_ollama_if_loaded(s.ollama_url)
-                dets = vision().detect(image, prompt_list(ref.item.detector_prompt))  # eşanlamlılar ayrı istem
+                # Tespit küçültülmüş görüntüde; DINOv2 kırpması orijinalden (küçük eşyada detay kaybolmasın).
+                work_img, scale = resize_for_inference(image, s.max_image_side)
+                dets = vision().detect(work_img, prompt_list(ref.item.detector_prompt))  # eşanlamlılar ayrı istem
                 vision().unload_detector()
-                target = crop(image, max(dets, key=lambda d: d.conf).box) if dets else image
+                best = max(dets, key=lambda d: d.conf).box if dets else None
+                target = crop(image, scale_box(best, 1.0 / scale)) if best is not None else image
                 ref.embedding = vision().embed([target])[0]
                 session.commit()
         except Exception:
@@ -86,6 +89,10 @@ def _process(session, obs: Observation) -> None:
     s = get_settings()
     v = vision()
     image = Image.open(obs.image_path).convert("RGB")
+    # Tespit, derinlik, geometri ve VLM küçültülmüş görüntüde (48 MP fotoğrafta 40 sn -> birkaç sn).
+    # DINOv2 kırpmaları ve DB'ye yazılan bbox orijinal görüntü koordinatlarında (to_orig).
+    work_img, scale = resize_for_inference(image, s.max_image_side)
+    to_orig = 1.0 / scale
 
     anchors = session.scalars(select(Anchor).where(Anchor.room_id == obs.room_id)).all()
     items = session.scalars(select(Item)).all()
@@ -98,18 +105,18 @@ def _process(session, obs: Observation) -> None:
         prompts.add("book")
     # Ollama'da model duruyorsa (ör. az önceki soru, KEEP_ALIVE=2m) boşalt; yoksa ek istek yok.
     unload_ollama_if_loaded(s.ollama_url)
-    dets = v.detect(image, sorted(prompts))
+    dets = v.detect(work_img, sorted(prompts))
     # Destek zinciri istemleri AYRI geçişte: aynı sözlükte olurlarsa eşyaların tespitini çalarlar
     # (YOLOE her kutuya tek sınıf verir: şişe "bottle" olunca "water bottle" eşyası bulunamaz).
     support_only = sorted(set(s.support_prompts) - prompts)
     if support_only:
-        dets += v.detect(image, support_only)
+        dets += v.detect(work_img, support_only)
     v.unload_detector()  # iki geçiş de bitti; bu fotoğrafta YOLOE'ye tekrar gerek yok
     log.warning(
         "gözlem %s: %d tespit: %s", obs.id, len(dets),
         ", ".join(f"{d.prompt}({d.conf:.2f})@{[round(c) for c in (d.box.x1, d.box.y1, d.box.x2, d.box.y2)]}" for d in dets),
     )
-    depth = v.depth_map(image) if dets else None
+    depth = v.depth_map(work_img) if dets else None
     v.unload_depth()
     boxes = [with_depth(d.box, depth) for d in dets]
 
@@ -144,8 +151,8 @@ def _process(session, obs: Observation) -> None:
         elif any(a.embedding is None for a in group):
             pairs = dict(zip([a.id for a in group], cand))
         else:
-            embs = dict(zip(cand, v.embed([crop(image, boxes[i]) for i in cand])))
-            costs = {(a.id, i): cosine_distance(list(a.embedding), embs[i]) for a in group for i in cand}
+            embs = dict(zip(cand, v.embed([crop(image, scale_box(boxes[i], to_orig)) for i in cand])))
+            costs ={(a.id, i): cosine_distance(list(a.embedding), embs[i]) for a in group for i in cand}
             pairs = assign_greedy(costs, max_cost=1.0)
         for anchor_id, det_idx in pairs.items():
             anchor_boxes[anchor_id] = boxes[det_idx]
@@ -174,8 +181,8 @@ def _process(session, obs: Observation) -> None:
             it.id: [list(r.embedding) for r in it.references if r.embedding is not None] for it in group
         }
         if any(refs.values()):
-            embs = dict(zip(cand, v.embed([crop(image, boxes[i]) for i in cand])))
-            matches = assign_greedy(item_costs(embs, refs), s.match_threshold)
+            embs = dict(zip(cand, v.embed([crop(image, scale_box(boxes[i], to_orig)) for i in cand])))
+            matches =assign_greedy(item_costs(embs, refs), s.match_threshold)
             conf = {it: 1.0 - item_costs({d: embs[d]}, {it: refs[it]})[(it, d)] for it, d in matches.items()}
         elif len(group) == 1:  # referans yok ama bu sınıftan tek eşya kayıtlı
             best = max(cand, key=lambda i: dets[i].conf)
@@ -184,7 +191,7 @@ def _process(session, obs: Observation) -> None:
             continue
         for item_id, det_idx in matches.items():
             used.add(det_idx)
-            sg = _locate(item_id, obs, boxes[det_idx], anchor_boxes, anchor_by_id, conf[item_id], depth)
+            sg = _locate(item_id, obs, boxes[det_idx], anchor_boxes, anchor_by_id, conf[item_id], depth, to_orig)
             sightings.append(sg)
             uncertain.append((sg, boxes[det_idx], prompt_list(prompt)[0]))
 
@@ -201,12 +208,14 @@ def _process(session, obs: Observation) -> None:
         groups.remove(g)
         size = len(st.members)
         for member, det_idx in zip(st.members, g):  # ikisi de üstten alta sıralı
-            sg = _locate(member.item_id, obs, boxes[det_idx], anchor_boxes, anchor_by_id, dets[det_idx].conf, depth)
+            sg = _locate(
+                member.item_id, obs, boxes[det_idx], anchor_boxes, anchor_by_id, dets[det_idx].conf, depth, to_orig
+            )
             sg.stack_id = st.id
             sg.detail = {**sg.detail, "stack_position": member.position, "stack_size": size}
             sightings.append(sg)
 
-    _ask_vlm(image, uncertain, anchor_boxes, anchor_by_id)
+    _ask_vlm(work_img, uncertain, anchor_boxes, anchor_by_id)  # kutular work_img koordinatında
     # Konumu bulunamayan tespitler kaydedilmez: "son görüldü" bilgisini "konumu belirsiz" ile ezerlerdi.
     # (CLAUDE.md: yanlış konum, hiç konum olmamasından kötü; belirsiz kayıt da önceki doğru konumu gölgeler.)
     located = [sg for sg in sightings if sg.relation is not None]
@@ -244,7 +253,8 @@ def _overlap(a, b) -> float:
     return x_overlap(a, b) * y_overlap(a, b) / max(a.w * a.h, 1e-6)
 
 
-def _locate(item_id, obs, box, anchor_boxes, anchor_by_id, confidence, depth=None) -> Sighting:
+def _locate(item_id, obs, box, anchor_boxes, anchor_by_id, confidence, depth=None, to_orig: float = 1.0) -> Sighting:
+    """Geometri `box` (işlenen görüntü koordinatı) ile; kaydedilen bbox `to_orig` ile orijinal görüntüye çevrilir."""
     detail: dict = {}
     relation, anchor_id = None, None
     shelves = {aid for aid, a in anchor_by_id.items() if a.shelf_levels}
@@ -267,6 +277,6 @@ def _locate(item_id, obs, box, anchor_boxes, anchor_by_id, confidence, depth=Non
         anchor_id=anchor_id,
         relation=relation,
         detail=detail,
-        bbox=[box.x1, box.y1, box.x2, box.y2],
+        bbox=[box.x1 * to_orig, box.y1 * to_orig, box.x2 * to_orig, box.y2 * to_orig],
         confidence=float(confidence),
     )

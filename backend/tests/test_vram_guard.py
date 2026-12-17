@@ -13,10 +13,12 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import LockNotOwnedError
 
 from app import gpulock, llm
+from app.config import get_settings
 from app.gpulock import LOCK_NAME, gpu_lock, unload_ollama_if_loaded
+from app.models import Anchor, Item, Observation, ObservationSource, Relation, Room, Sighting
 from app.spatial import Box
 from app.worker import pipeline, vision as vision_mod, vlm
-from app.worker.vision import Vision
+from app.worker.vision import Detection, Vision, resize_for_inference, scale_box
 
 OLLAMA = "http://localhost:11434"
 
@@ -347,3 +349,132 @@ def test_vlm_ask_once_broken_json_returns_none(monkeypatch):
 
     monkeypatch.setattr(vlm.httpx, "post", broken_post)
     assert vlm._ask_once(Image.new("RGB", (20, 20)), Box(2, 2, 10, 10), "cup", "desk") is None
+
+
+# --- Görev 1.6 (Y6): yüksek çözünürlüklü fotoğrafı çıkarımdan önce küçültme ---
+
+@pytest.mark.parametrize("size", [(1600, 1200), (1200, 1600), (1000, 750), (1600, 1600)])
+def test_resize_for_inference_small_image_is_untouched(size):
+    img = Image.new("RGB", size)
+    out, scale = resize_for_inference(img, 1600)
+    assert out is img and scale == 1.0  # yeniden örnekleme yok: piksel düzeyinde aynı nesne
+
+
+@pytest.mark.parametrize("size,expected", [((8000, 6000), (1600, 1200)), ((6000, 8000), (1200, 1600))])
+def test_resize_for_inference_48mp_keeps_aspect(size, expected):
+    out, scale = resize_for_inference(Image.new("RGB", size), 1600)
+    assert out.size == expected
+    assert scale == pytest.approx(0.2)
+
+
+def test_resize_for_inference_odd_size_rounds():
+    out, scale = resize_for_inference(Image.new("RGB", (6000, 4000)), 1600)
+    assert out.size == (1600, 1067) and scale == pytest.approx(1600 / 6000)
+
+
+@pytest.mark.parametrize("max_side", [0, -1])
+def test_resize_for_inference_disabled(max_side):
+    img = Image.new("RGB", (8000, 6000))
+    out, scale = resize_for_inference(img, max_side)
+    assert out is img and scale == 1.0
+
+
+def test_scale_box_identity_keeps_mask():
+    mask = np.ones((4, 4), bool)
+    box = Box(1, 2, 3, 4, mask=mask, support=mask)
+    assert scale_box(box, 1.0) is box
+
+
+def test_scale_box_back_to_original_drops_mask():
+    box = Box(100, 50, 300, 250, depth=0.4, mask=np.ones((4, 4), bool), support=np.ones((4, 4), bool))
+    out = scale_box(box, 1.0 / 0.2)
+    assert (out.x1, out.y1, out.x2, out.y2) == pytest.approx((500, 250, 1500, 1250))
+    assert out.mask is None and out.support is None
+    assert out.depth == 0.4
+    assert (box.x1, box.mask is not None) == (100, True)  # asıl kutu değişmedi
+
+
+def test_embed_reference_crops_original_resolution(fake_pipeline, tmp_path, monkeypatch):
+    """Tespit küçültülmüş görüntüde, DINOv2 kırpması orijinal çözünürlükten."""
+    v, _, mp = fake_pipeline
+    path = tmp_path / "ref.png"
+    Image.new("RGB", (400, 200)).save(path)
+    ref = mock.Mock(image_path=str(path))
+    ref.item.detector_prompt = "thermos"
+    mp.setattr(get_settings(), "max_image_side", 100)  # 400x200 -> 100x50, ölçek 0.25
+    v.detect.return_value = [Detection("thermos", Box(10, 10, 30, 40), 0.9)]
+    v.embed.return_value = [[0.1]]
+    mp.setattr(pipeline, "SessionLocal", lambda: _fake_session(ref))
+    pipeline.embed_reference(1)
+    assert v.detect.call_args.args[0].size == (100, 50)
+    assert v.embed.call_args.args[0][0].size == (80, 120)  # (30-10)*4 x (40-10)*4
+
+
+def test_process_saves_bbox_in_original_coordinates(db_session, tmp_path, monkeypatch):
+    """Büyük fotoğraf: geometri küçültülmüş görüntüde, Sighting.bbox orijinal koordinatta."""
+    img_path = tmp_path / "buyuk.png"
+    Image.new("RGB", (400, 200)).save(img_path)
+    monkeypatch.setattr(get_settings(), "max_image_side", 100)  # ölçek 0.25
+    room = Room(name="oda")
+    db_session.add(room)
+    db_session.flush()
+    desk = Anchor(room_id=room.id, name="masa", detector_prompt="desk")
+    phone = Item(name="telefon", detector_prompt="phone", aliases=[])
+    db_session.add_all([desk, phone])
+    obs = Observation(room_id=room.id, source=ObservationSource.photo, image_path=str(img_path))
+    db_session.add(obs)
+    db_session.commit()
+
+    seen_sizes = []
+
+    def detect(image, prompts):
+        seen_sizes.append(image.size)
+        table = {"desk": (Box(0, 25, 100, 50), 0.9), "phone": (Box(10, 15, 30, 27), 0.8)}  # 100x50 koordinatı
+        return [Detection(p, *table[p]) for p in prompts if p in table]
+
+    v = mock.Mock()
+    v.detect.side_effect = detect
+    v.depth_map.return_value = None
+    monkeypatch.setattr(pipeline, "_vision", v)
+    monkeypatch.setattr(pipeline, "unload_ollama_if_loaded", mock.Mock(return_value=[]))
+    monkeypatch.setattr(pipeline, "ask_on", mock.Mock(side_effect=AssertionError("VLM'e sorulmamalı")))
+    pipeline._process(db_session, obs)
+    db_session.commit()
+
+    assert set(seen_sizes) == {(100, 50)}
+    assert v.depth_map.call_args.args[0].size == (100, 50)
+    sg = db_session.query(Sighting).filter(Sighting.observation_id == obs.id).one()
+    assert (sg.item_id, sg.anchor_id, sg.relation) == (phone.id, desk.id, Relation.on)
+    assert sg.bbox == pytest.approx([40, 60, 120, 108])
+
+
+def test_process_small_image_bbox_unchanged(db_session, tmp_path, monkeypatch):
+    """Sınırın altındaki fotoğraf: görüntü ve bbox birebir aynı (ölçek 1.0)."""
+    img_path = tmp_path / "kucuk.png"
+    Image.new("RGB", (400, 200)).save(img_path)
+    monkeypatch.setattr(get_settings(), "max_image_side", 1600)
+    room = Room(name="oda")
+    db_session.add(room)
+    db_session.flush()
+    desk = Anchor(room_id=room.id, name="masa", detector_prompt="desk")
+    phone = Item(name="telefon", detector_prompt="phone", aliases=[])
+    db_session.add_all([desk, phone])
+    obs = Observation(room_id=room.id, source=ObservationSource.photo, image_path=str(img_path))
+    db_session.add(obs)
+    db_session.commit()
+
+    def detect(image, prompts):
+        assert image.size == (400, 200)
+        table = {"desk": (Box(0, 100, 400, 200), 0.9), "phone": (Box(40, 60, 120, 108), 0.8)}
+        return [Detection(p, *table[p]) for p in prompts if p in table]
+
+    v = mock.Mock()
+    v.detect.side_effect = detect
+    v.depth_map.return_value = None
+    monkeypatch.setattr(pipeline, "_vision", v)
+    monkeypatch.setattr(pipeline, "unload_ollama_if_loaded", mock.Mock(return_value=[]))
+    monkeypatch.setattr(pipeline, "ask_on", mock.Mock(side_effect=AssertionError("VLM'e sorulmamalı")))
+    pipeline._process(db_session, obs)
+    db_session.commit()
+    sg = db_session.query(Sighting).filter(Sighting.observation_id == obs.id).one()
+    assert sg.bbox == [40, 60, 120, 108]

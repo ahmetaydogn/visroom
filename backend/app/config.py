@@ -28,6 +28,12 @@ class Settings(BaseSettings):
     detect_conf: float = 0.2
     # YOLOE girdi boyutu. 640'ta cüzdan/kumanda gibi küçük eşyalar kayboluyor; 1280 bizim fotoğraflarda belirgin daha iyi.
     detect_imgsz: int = 1280
+    # Çıkarım öncesi uzun kenar sınırı (0 = kapalı). YOLOE 1280, Depth Anything 518 çalışır; 4K/48 MP fotoğraflarda
+    # retina_masks=True maskeleri 8000×6000'e geri büyütüp ~900 MB RAM ve 40 sn CPU harcıyordu. 2048 px sınırı
+    # mevcut ornek/masalar/test1 fotoğraflarına dokunmaz (en büyüğü 2000 px), dev fotoğrafları ~5x hızlandırır.
+    # 1600 denendi: masalar'daki 1920 px fotoğrafları da küçültüp çift yeniden örneklemeyle eşikteki iki tespiti
+    # kaybettirdi (27/32 -> 25/30); hızda 2048'den farkı yok.
+    max_image_side: int = 2048
     # Eşya olarak kaydedilmez; sadece "destek zinciri" için tespit edilir: masanın arka kenarı bunlarla
     # örtülüyse (laptop duvar dibinde, önünde klavye) masa → klavye → laptop zinciri kurulur.
     support_prompts: list[str] = ["keyboard", "book", "paper", "bottle", "box", "computer mouse", "notebook", "tablet"]
