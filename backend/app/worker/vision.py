@@ -25,6 +25,10 @@ class Vision:
         self.s = get_settings()
         self._detector = None
         self._detector_classes: tuple[str, ...] = ()
+        # Sınıf kümesi -> YOLOE metin gömmesi (get_text_pe). get_text_pe her çağrıda MobileCLIP metin modelini
+        # yeniden kurup kodluyor (~2 sn); eşya ve destek istemleri arasında gidip gelince her fotoğrafta tekrar
+        # ediyordu. Gömme dedektörün kafasından geçer (GPU tensörü): dedektör boşaltılınca önbellek de temizlenir.
+        self._text_pe_cache: dict[tuple[str, ...], object] = {}
         self._embedder = None
         self._depth = None
 
@@ -42,7 +46,7 @@ class Vision:
             self._detector = YOLOE(self.s.detector_weights)
         classes = tuple(sorted(set(prompts)))
         if classes != self._detector_classes:
-            self._detector.set_classes(list(classes))
+            self._set_classes(classes)
             self._detector_classes = classes
         result = self._detector.predict(
             image, conf=self.s.detect_conf, imgsz=self.s.detect_imgsz, retina_masks=True, verbose=False
@@ -55,6 +59,18 @@ class Vision:
         ):
             out.append(Detection(result.names[cls], Box(*xyxy, mask=mask), float(conf)))
         return out
+
+    def _set_classes(self, classes: tuple[str, ...]) -> None:
+        """Sınıfları metin gömmesi önbelleğiyle ayarla. get_text_pe yoksa (eski sürüm/sahte nesne) eski yol."""
+        get_text_pe = getattr(self._detector, "get_text_pe", None)
+        if get_text_pe is None:
+            self._detector.set_classes(list(classes))
+            return
+        pe = self._text_pe_cache.get(classes)
+        if pe is None:
+            pe = get_text_pe(list(classes))
+            self._text_pe_cache[classes] = pe
+        self._detector.set_classes(list(classes), pe)
 
     # --- gömme (DINOv2): "benim termosum" eşleştirmesi ---
     def embed(self, crops: list[Image.Image]) -> list[list[float]]:
@@ -92,6 +108,7 @@ class Vision:
             return
         self._detector = None
         self._detector_classes = ()
+        self._text_pe_cache.clear()  # GPU tensörleri: dedektörle birlikte bırakılmalı
         _free_cuda()
 
     def unload_depth(self) -> None:
@@ -109,6 +126,7 @@ class Vision:
     def unload(self) -> None:
         self._detector = self._embedder = self._depth = None
         self._detector_classes = ()
+        self._text_pe_cache.clear()
         _free_cuda()
 
 

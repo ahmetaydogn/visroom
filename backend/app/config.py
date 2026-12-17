@@ -37,6 +37,11 @@ class Settings(BaseSettings):
     # Eşya olarak kaydedilmez; sadece "destek zinciri" için tespit edilir: masanın arka kenarı bunlarla
     # örtülüyse (laptop duvar dibinde, önünde klavye) masa → klavye → laptop zinciri kurulur.
     support_prompts: list[str] = ["keyboard", "book", "paper", "bottle", "box", "computer mouse", "notebook", "tablet"]
+    # Çeldirici istemler: eşyalarla AYNI geçişte tespit edilir ama eşya olarak kaydedilmez ve destek zincirine girmez.
+    # YOLOE her kutuya tek sınıf verir; bu sabit/arka plan nesneleri sözlükte olmazsa monitörleri laptop/tablet/
+    # telefon, masa lambalarını mikrofon sanıyor. Kullanıcı aynı istemi çapa/eşya olarak kaydettiyse o istem
+    # çeldirici sayılmaz (onun tespitini bastırmaz).
+    distractor_prompts: list[str] = ["computer monitor", "monitor", "desk lamp", "lamp"]
     unload_models_after_job: bool = True
     # Kayıtlar UTC saklanır; kullanıcıya bu saat diliminde gösterilir.
     timezone: str = "Europe/Istanbul"

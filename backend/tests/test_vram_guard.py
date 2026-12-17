@@ -79,6 +79,95 @@ def test_unload_drops_all_and_collects_garbage():
     collect.assert_called_once()
 
 
+# --- YOLOE metin gömmesi önbelleği (O11) ---
+
+class _EmptyBoxes:
+    xyxy = conf = types.SimpleNamespace(tolist=lambda: [])
+    cls = types.SimpleNamespace(int=lambda: types.SimpleNamespace(tolist=lambda: []))
+
+    def __len__(self):
+        return 0
+
+
+class _FakeYOLOE:
+    """get_text_pe + set_classes(classes, embeddings) API'li sahte YOLOE; tespit döndürmez."""
+
+    def __init__(self):
+        self.pe_calls: list[tuple[str, ...]] = []
+        self.set_calls: list[tuple[tuple[str, ...], object]] = []
+
+    def get_text_pe(self, classes):
+        self.pe_calls.append(tuple(classes))
+        return ("pe", tuple(classes))
+
+    def set_classes(self, classes, embeddings=None):
+        self.set_calls.append((tuple(classes), embeddings))
+
+    def predict(self, image, **kwargs):
+        return [types.SimpleNamespace(boxes=_EmptyBoxes(), masks=None, names={})]
+
+
+@pytest.fixture
+def fake_ultralytics(monkeypatch):
+    """detect() içindeki `from ultralytics import YOLOE` gerçek kütüphaneyi (GPU, ağırlık) yüklemesin."""
+    mod = types.ModuleType("ultralytics")
+    mod.YOLOE = mock.Mock(side_effect=AssertionError("dedektör önceden kurulu olmalı"))
+    monkeypatch.setitem(sys.modules, "ultralytics", mod)
+
+
+def test_detect_caches_text_embeddings_per_class_list(fake_ultralytics):
+    """Eşya ve destek istemleri arasında gidip gelince her liste yalnızca bir kez kodlanır."""
+    v = Vision()
+    v._detector = det = _FakeYOLOE()
+    img = Image.new("RGB", (32, 32))
+    for _ in range(3):  # 3 fotoğraf: eşya geçişi + destek geçişi
+        v.detect(img, ["phone", "cup", "cup"])
+        v.detect(img, ["book"])
+    assert det.pe_calls == [("cup", "phone"), ("book",)]
+    assert len(det.set_calls) == 6
+    # Önbellekten gelen gömme doğru sınıf listesiyle eşleşiyor.
+    assert all(emb == ("pe", classes) for classes, emb in det.set_calls)
+
+
+def test_detect_same_classes_does_not_reset(fake_ultralytics):
+    v = Vision()
+    v._detector = det = _FakeYOLOE()
+    img = Image.new("RGB", (32, 32))
+    v.detect(img, ["cup"])
+    v.detect(img, ["cup"])
+    assert det.pe_calls == [("cup",)] and len(det.set_calls) == 1
+
+
+@pytest.mark.parametrize("unload", ["unload_detector", "unload"])
+def test_unload_clears_text_embedding_cache(fake_ultralytics, unload):
+    """Önbellekteki gömmeler GPU tensörü: dedektörle birlikte bırakılmalı, yeni dedektörde yeniden hesaplanmalı."""
+    v = Vision()
+    v._detector = _FakeYOLOE()
+    img = Image.new("RGB", (32, 32))
+    v.detect(img, ["cup"])
+    assert v._text_pe_cache
+    with mock.patch.object(vision_mod.gc, "collect"):
+        getattr(v, unload)()
+    assert v._text_pe_cache == {}
+    v._detector = det2 = _FakeYOLOE()
+    v.detect(img, ["cup"])
+    assert det2.pe_calls == [("cup",)]
+
+
+def test_detect_falls_back_without_get_text_pe(fake_ultralytics):
+    """get_text_pe olmayan dedektör (eski sürüm/sahte nesne): set_classes(list) eski yolu."""
+    calls = []
+    det = types.SimpleNamespace(
+        set_classes=lambda *a: calls.append(a),
+        predict=lambda image, **kw: [types.SimpleNamespace(boxes=_EmptyBoxes(), masks=None, names={})],
+    )
+    v = Vision()
+    v._detector = det
+    v.detect(Image.new("RGB", (32, 32)), ["cup", "book"])
+    assert calls == [(["book", "cup"],)]
+    assert v._text_pe_cache == {}
+
+
 def test_free_cuda_empties_cache_after_gc_when_cuda_available():
     calls = []
     fake_torch = types.SimpleNamespace(
@@ -446,6 +535,68 @@ def test_process_saves_bbox_in_original_coordinates(db_session, tmp_path, monkey
     sg = db_session.query(Sighting).filter(Sighting.observation_id == obs.id).one()
     assert (sg.item_id, sg.anchor_id, sg.relation) == (phone.id, desk.id, Relation.on)
     assert sg.bbox == pytest.approx([40, 60, 120, 108])
+
+
+def test_process_distractors(db_session, tmp_path, monkeypatch):
+    """Çeldiriciler (Y7): ana tespit geçişine girer; eşya olarak kaydedilmez, destek zincirine girmez.
+    Kullanıcı "lamp"ı eşya olarak kaydettiyse o istem çeldirici sayılmaz ve eşyanın tespiti bastırılmaz."""
+    img_path = tmp_path / "masa.png"
+    Image.new("RGB", (400, 200)).save(img_path)
+    monkeypatch.setattr(get_settings(), "max_image_side", 1600)
+    monkeypatch.setattr(get_settings(), "distractor_prompts", ["computer monitor", "monitor", "desk lamp", "lamp"])
+    room = Room(name="oda")
+    db_session.add(room)
+    db_session.flush()
+    desk = Anchor(room_id=room.id, name="masa", detector_prompt="desk")
+    phone = Item(name="telefon", detector_prompt="phone", aliases=[])
+    lamp = Item(name="lambam", detector_prompt="lamp", aliases=[])
+    db_session.add_all([desk, phone, lamp])
+    obs = Observation(room_id=room.id, source=ObservationSource.photo, image_path=str(img_path))
+    db_session.add(obs)
+    db_session.commit()
+
+    desk_mask = np.zeros((200, 400), dtype=bool)
+    desk_mask[100:200, :] = True
+    table = {
+        "desk": (Box(0, 100, 400, 200, mask=desk_mask), 0.9),
+        "phone": (Box(40, 60, 120, 108), 0.8),
+        "lamp": (Box(300, 40, 340, 105), 0.7),           # kullanıcının lambası
+        "monitor": (Box(150, 0, 260, 95), 0.9),          # çeldirici
+        "desk lamp": (Box(200, 30, 230, 104), 0.95),     # çeldirici (lambadan daha güvenli)
+    }
+    calls = []
+
+    def detect(image, prompts):
+        calls.append(list(prompts))
+        return [Detection(p, *table[p]) for p in prompts if p in table]
+
+    chain_others = []
+
+    def spy_chain(anchor, others, depth=None):
+        chain_others.extend((b.x1, b.y1, b.x2, b.y2) for b in others)
+        return anchor.mask
+
+    v = mock.Mock()
+    v.detect.side_effect = detect
+    v.depth_map.return_value = None
+    monkeypatch.setattr(pipeline, "_vision", v)
+    monkeypatch.setattr(pipeline, "support_chain", spy_chain)
+    monkeypatch.setattr(pipeline, "unload_ollama_if_loaded", mock.Mock(return_value=[]))
+    monkeypatch.setattr(pipeline, "ask_on", mock.Mock(side_effect=AssertionError("VLM'e sorulmamalı")))
+    pipeline._process(db_session, obs)
+    db_session.commit()
+
+    # Çeldiriciler ana geçişte; "lamp" kullanıcı istemi olarak bir kez; destek geçişinde çeldirici yok.
+    assert calls[0] == sorted({"desk", "phone", "lamp", "computer monitor", "monitor", "desk lamp"})
+    assert all(p not in {"computer monitor", "monitor", "desk lamp"} for c in calls[1:] for p in c)
+    # Destek zinciri: eşyalar var, çeldiriciler yok.
+    assert (40, 60, 120, 108) in chain_others and (300, 40, 340, 105) in chain_others
+    assert (150, 0, 260, 95) not in chain_others and (200, 30, 230, 104) not in chain_others
+    # Kayıtlar: yalnızca kayıtlı eşyalar; lamba kendi tespitiyle (daha güvenli "desk lamp" değil).
+    sgs = {sg.item_id: sg for sg in db_session.query(Sighting).filter(Sighting.observation_id == obs.id)}
+    assert set(sgs) == {phone.id, lamp.id}
+    assert sgs[lamp.id].bbox == [300, 40, 340, 105]
+    assert all(sg.bbox not in ([150, 0, 260, 95], [200, 30, 230, 104]) for sg in sgs.values())
 
 
 def test_process_small_image_bbox_unchanged(db_session, tmp_path, monkeypatch):

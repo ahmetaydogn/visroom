@@ -295,10 +295,14 @@ def scan_folder(folder: Path, limit: int = 10, use_vlm: bool = False, draw_all: 
     syn = synonyms_for(items, DEFAULT_SYNONYMS)
     owner = prompt_to_item(syn)
     prompts = sorted(set(ANCHOR_PROMPTS + OTHER_ANCHORS + list(owner)))
-    support_only = sorted(set(s.support_prompts) - set(prompts))  # ayrı geçiş: eşyaları çalmasın
+    # Çeldiriciler (monitör, lamba) eşyalarla aynı geçişte; çapa/eşya istemiyle çakışan çeldirici sayılmaz.
+    distractors = sorted(set(s.distractor_prompts) - set(prompts))
+    support_only = sorted(set(s.support_prompts) - set(prompts) - set(distractors))  # ayrı geçiş: eşyaları çalmasın
+    no_chain = set(ANCHOR_PROMPTS + OTHER_ANCHORS + distractors)  # tespit edilsin ama destek zincirine girmesin
 
     photos = list_photos(folder)
-    print(f"{folder}: {len(photos)} fotoğraf, {len(prompts)} istem + {len(support_only)} destek istemi")
+    print(f"{folder}: {len(photos)} fotoğraf, {len(prompts)} istem + {len(distractors)} çeldirici "
+          f"+ {len(support_only)} destek istemi")
     records: list[dict] = []
     # foto -> (maskesiz çapa kutusu, {eşya: (istem, güven, maskesiz kutu)}); renk çizimde güncel kayıttan gelir.
     geometry: dict[str, tuple] = {}
@@ -311,7 +315,7 @@ def scan_folder(folder: Path, limit: int = 10, use_vlm: bool = False, draw_all: 
             t0 = time.perf_counter()
             img, orig_size, scale = load(path)
             to_orig = 1.0 / scale
-            dets = v.detect(img, prompts) + v.detect(img, support_only)
+            dets = v.detect(img, prompts + distractors) + v.detect(img, support_only)
             depth = v.depth_map(img) if dets else None
             boxes = [with_depth(d.box, depth) for d in dets]
 
@@ -326,7 +330,7 @@ def scan_folder(folder: Path, limit: int = 10, use_vlm: bool = False, draw_all: 
                 if taken:
                     desk = with_depth(merged, depth)
                 if desk.mask is not None:
-                    others = [boxes[i] for i, d in enumerate(dets) if d.prompt not in ANCHOR_PROMPTS + OTHER_ANCHORS]
+                    others = [boxes[i] for i, d in enumerate(dets) if d.prompt not in no_chain]
                     desk = replace(desk, support=support_chain(desk, others, depth))
 
             counts: dict[str, Counter] = defaultdict(Counter)
@@ -366,6 +370,7 @@ def scan_folder(folder: Path, limit: int = 10, use_vlm: bool = False, draw_all: 
                 "capa": ({"istem": dets[desk_i].prompt, "guven": round(dets[desk_i].conf, 3), "parca": n_parts}
                          if desk_i is not None else None),
                 "diger_capalar": dict(others_found),
+                "celdiriciler": dict(Counter(d.prompt for d in dets if d.prompt in distractors)),
                 "destek_kutulari": sum(1 for d in dets if d.prompt in support_only),
                 "esyalar": item_out,
                 "sure_sn": round(time.perf_counter() - t0, 2),
@@ -390,9 +395,12 @@ def scan_folder(folder: Path, limit: int = 10, use_vlm: bool = False, draw_all: 
 
         print(f"\n--- VLM ({len(vlm_queue)} aday) ---")
         by_photo = {r["foto"]: r for r in records}
+        loaded: tuple[str, object] | None = None  # sıra fotoğraf sırasında: aynı fotoğrafı bir kez yükle
         for photo, item, box in vlm_queue:
             t0 = time.perf_counter()
-            img = load(folder / photo)[0]  # kutu işlenen görüntü koordinatında
+            if loaded is None or loaded[0] != photo:
+                loaded = (photo, load(folder / photo)[0])  # kutu işlenen görüntü koordinatında
+            img = loaded[1]
             anchor = by_photo[photo]["capa"]["istem"]
             rec_item = by_photo[photo]["esyalar"][item]
             # D5: ilk eşanlamlı değil, bu fotoğrafta gerçekten yakalayan istem ("desk microphone", "ipad").
@@ -418,7 +426,8 @@ def scan_folder(folder: Path, limit: int = 10, use_vlm: bool = False, draw_all: 
     report = {
         "klasor": str(folder),
         "tarih": time.strftime("%Y-%m-%d %H:%M"),
-        "ayarlar": {"vlm": use_vlm, "limit": limit, "istemler": prompts, "destek_istemleri": support_only,
+        "ayarlar": {"vlm": use_vlm, "limit": limit, "istemler": prompts, "celdiriciler": distractors,
+                    "destek_istemleri": support_only,
                     "esanlamlilar": DEFAULT_SYNONYMS},
         "ozet": summary,
         "secilenler": picks,

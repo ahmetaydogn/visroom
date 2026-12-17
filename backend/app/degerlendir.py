@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 
@@ -47,11 +48,16 @@ def evaluate(folder: Path, use_vlm: bool = False) -> None:
     syn = {k: prompt_list(labels.get("_istemler", {}).get(k, k)) for k in items}
     item_prompts = sorted({p for ps in syn.values() for p in ps})
     prompts = sorted(set(ANCHOR_PROMPTS + OTHER_ANCHORS + item_prompts))
-    support_only = sorted(set(s.support_prompts) - set(prompts))  # ayrı geçiş: eşyaları çalmasın
+    # Çeldiriciler (monitör, lamba) eşyalarla aynı geçişte; çapa/eşya istemiyle çakışan çeldirici sayılmaz.
+    distractors = sorted(set(s.distractor_prompts) - set(prompts))
+    support_only = sorted(set(s.support_prompts) - set(prompts) - set(distractors))  # ayrı geçiş: eşyaları çalmasın
+    no_chain = ANCHOR_PROMPTS + OTHER_ANCHORS + distractors  # tespit edilsin ama destek zincirine girmesin
     v = Vision()
+    t_start = time.perf_counter()
 
-    total = correct = missed = 0
+    total = correct = missed = unexpected = 0
     rows_out = []
+    all_prompts: list[str] = []  # tüm tespitlerin istemleri (çeldirici sayımı için)
     vlm_queue = []  # (satır indeksi ya da None, foto, kutu, eşya istemi): geometri "üstünde" demedi + masayla örtüşüyor
     images = {}
     for photo, expected in labels.items():
@@ -61,7 +67,8 @@ def evaluate(folder: Path, use_vlm: bool = False) -> None:
         # Tüm geometri, VLM ve çizim bu görüntünün koordinatlarında.
         img, _ = resize_for_inference(Image.open(folder / photo).convert("RGB"), s.max_image_side)
         images[photo] = img
-        dets = v.detect(img, prompts) + v.detect(img, support_only)
+        dets = v.detect(img, prompts + distractors) + v.detect(img, support_only)
+        all_prompts += [d.prompt for d in dets]
         depth = v.depth_map(img) if dets else None
         boxes = [with_depth(d.box, depth) for d in dets]
 
@@ -70,7 +77,7 @@ def evaluate(folder: Path, use_vlm: bool = False) -> None:
         desk = None
         merged_note = ""
         if desk_i is not None:
-            others = [boxes[i] for i, d in enumerate(dets) if d.prompt not in ANCHOR_PROMPTS + OTHER_ANCHORS]
+            others = [boxes[i] for i, d in enumerate(dets) if d.prompt not in no_chain]
             # (eşyalar da destek olabilir: kalemlik defterin, defter masanın üstünde)
             desk = boxes[desk_i]
             parts = [boxes[i] for i in anchor_idx if i != desk_i]
@@ -106,6 +113,8 @@ def evaluate(folder: Path, use_vlm: bool = False) -> None:
                 mark = "✓" if ok else "✗"
                 rows_out.append([photo, prompt, exp, got, ok])
                 row = len(rows_out) - 1
+            else:
+                unexpected += 1  # bu fotoğrafta etiketi olmayan eşya tespit edildi: olası yanlış pozitif
             if got != "on" and desk is not None and vlm_candidate(boxes[i], desk):
                 vlm_queue.append((row, photo, boxes[i], syn.get(prompt, [prompt])[0]))
                 mark += " (VLM'e sorulacak)"
@@ -113,15 +122,18 @@ def evaluate(folder: Path, use_vlm: bool = False) -> None:
         _draw(folder / f"{Path(photo).stem}_sonuc.jpg", img, dets, boxes, desk, depth, verdicts, names)
 
     print(f"\n### Konum doğruluğu (geometri): {correct}/{total} ({100 * correct / max(total, 1):.0f}%)"
-          f"  |  tespit edilemeyen: {missed}  |  VLM adayı: {len(vlm_queue)}")
+          f"  |  tespit edilemeyen: {missed}  |  beklenmeyen / olası YP: {unexpected}  |  VLM adayı: {len(vlm_queue)}")
+    if distractors:
+        found = Counter(d for d in all_prompts if d in distractors)
+        print(f"    çeldirici tespitleri (eşya sayılmadı): {dict(found.most_common()) or 0}")
     if use_vlm and vlm_queue:
         v.unload()  # pipeline'daki gibi: GPU modelleri boşalt, sonra VLM
         print("\n--- VLM (geometri belirsiz) ---")
         t_total = 0.0
         for row, photo, box, item in vlm_queue:
-            t0 = time.time()
+            t0 = time.perf_counter()
             ans = ask_on(images[photo], box, item, "desk")
-            t_total += time.time() - t0
+            t_total += time.perf_counter() - t0
             note = ""
             if row is not None:
                 r = rows_out[row]
@@ -129,7 +141,7 @@ def evaluate(folder: Path, use_vlm: bool = False) -> None:
                     r[3] = "on"
                 r[4] = r[3] == r[2]
                 note = f"beklenen {r[2]} -> {'✓' if r[4] else '✗'}"
-            print(f"  {photo}: {item:16} VLM {ans!s:5} {time.time() - t0:4.1f} sn  {note}")
+            print(f"  {photo}: {item:16} VLM {ans!s:5} {time.perf_counter() - t0:4.1f} sn  {note}")
         c2 = sum(r[4] for r in rows_out)
         print(f"\n### Konum doğruluğu (geometri + VLM): {c2}/{total} ({100 * c2 / max(total, 1):.0f}%)"
               f"  |  {len(vlm_queue)} VLM çağrısı, ortalama {t_total / len(vlm_queue):.1f} sn")
@@ -138,6 +150,7 @@ def evaluate(folder: Path, use_vlm: bool = False) -> None:
         print("Yanlışlar:")
         for photo, prompt, exp, got, _ in wrong:  # noqa: B007
             print(f"  {photo}: {names.get(prompt, prompt)} beklenen {exp}, bulunan {got}")
+    print(f"\n### Toplam süre: {time.perf_counter() - t_start:.1f} sn")
 
 
 def _draw(path, img, dets, boxes, desk, depth, verdicts, names) -> None:

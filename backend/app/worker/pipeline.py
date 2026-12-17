@@ -105,10 +105,13 @@ def _process(session, obs: Observation) -> None:
         prompts.add("book")
     # Ollama'da model duruyorsa (ör. az önceki soru, KEEP_ALIVE=2m) boşalt; yoksa ek istek yok.
     unload_ollama_if_loaded(s.ollama_url)
-    dets = v.detect(work_img, sorted(prompts))
+    # Çeldiriciler (monitör, lamba) eşyalarla AYNI geçişte: monitör "laptop", lamba "microphone" kutusu olmasın.
+    # Kullanıcının çapa/eşya istemiyle çakışanlar çeldirici sayılmaz (o istemin tespiti normal kullanılır).
+    extra_distractors = set(s.distractor_prompts) - prompts
+    dets = v.detect(work_img, sorted(prompts | extra_distractors))
     # Destek zinciri istemleri AYRI geçişte: aynı sözlükte olurlarsa eşyaların tespitini çalarlar
     # (YOLOE her kutuya tek sınıf verir: şişe "bottle" olunca "water bottle" eşyası bulunamaz).
-    support_only = sorted(set(s.support_prompts) - prompts)
+    support_only = sorted(set(s.support_prompts) - prompts - extra_distractors)
     if support_only:
         dets += v.detect(work_img, support_only)
     v.unload_detector()  # iki geçiş de bitti; bu fotoğrafta YOLOE'ye tekrar gerek yok
@@ -152,7 +155,7 @@ def _process(session, obs: Observation) -> None:
             pairs = dict(zip([a.id for a in group], cand))
         else:
             embs = dict(zip(cand, v.embed([crop(image, scale_box(boxes[i], to_orig)) for i in cand])))
-            costs ={(a.id, i): cosine_distance(list(a.embedding), embs[i]) for a in group for i in cand}
+            costs = {(a.id, i): cosine_distance(list(a.embedding), embs[i]) for a in group for i in cand}
             pairs = assign_greedy(costs, max_cost=1.0)
         for anchor_id, det_idx in pairs.items():
             anchor_boxes[anchor_id] = boxes[det_idx]
@@ -161,9 +164,11 @@ def _process(session, obs: Observation) -> None:
 
     # 1b) Destek zinciri: masanın üstündeki her şey (klavye, kitap, eşyalar) masanın destek bölgesine eklenir.
     #     Kitaplıkta yapılmaz: raftaki kitaplar "içinde"dir, inside_shelf ele alır.
-    #     Çapa sınıfındaki fazladan tespitler (ör. sehpanın "desk" diye ikinci tespiti) zincire girmez.
+    #     Çapa sınıfındaki fazladan tespitler (ör. sehpanın "desk" diye ikinci tespiti) ve çeldiriciler
+    #     (duvara asılı monitör, lamba) zincire girmez.
     anchor_prompts = {p for a in anchors for p in prompt_list(a.detector_prompt)}
-    others = [boxes[i] for i, d in enumerate(dets) if d.prompt not in anchor_prompts]
+    no_chain = anchor_prompts | extra_distractors
+    others = [boxes[i] for i, d in enumerate(dets) if d.prompt not in no_chain]
     for aid, abox in list(anchor_boxes.items()):
         if abox.mask is not None and not anchor_by_id[aid].shelf_levels:
             anchor_boxes[aid] = replace(abox, support=support_chain(abox, others, depth))
@@ -182,7 +187,7 @@ def _process(session, obs: Observation) -> None:
         }
         if any(refs.values()):
             embs = dict(zip(cand, v.embed([crop(image, scale_box(boxes[i], to_orig)) for i in cand])))
-            matches =assign_greedy(item_costs(embs, refs), s.match_threshold)
+            matches = assign_greedy(item_costs(embs, refs), s.match_threshold)
             conf = {it: 1.0 - item_costs({d: embs[d]}, {it: refs[it]})[(it, d)] for it, d in matches.items()}
         elif len(group) == 1:  # referans yok ama bu sınıftan tek eşya kayıtlı
             best = max(cand, key=lambda i: dets[i].conf)
