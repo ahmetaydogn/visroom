@@ -34,6 +34,13 @@ class ItemOut(BaseModel):
     aliases: list[str]
 
 
+class ItemReferenceOut(BaseModel):
+    id: int
+    item_id: int
+    image_path: str
+    has_embedding: bool              # False: worker gömmeyi henüz hesaplamadı
+
+
 class ManualSightingIn(BaseModel):
     room_id: int
     text: str | None = None          # "çalışma masamın üstünde"

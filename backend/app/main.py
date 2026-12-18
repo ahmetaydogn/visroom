@@ -19,8 +19,8 @@ from .models import (
     Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Room, Sighting, Stack, StackMember,
 )
 from .schemas import (
-    AnchorIn, AnchorOut, AskIn, AskOut, ItemOut, ManualSightingIn, ObservationOut, PlaceOut, RoomIn, RoomOut,
-    StackIn, StackOut, WhereaboutsOut,
+    AnchorIn, AnchorOut, AskIn, AskOut, ItemOut, ItemReferenceOut, ManualSightingIn, ObservationOut, PlaceOut, RoomIn,
+    RoomOut, StackIn, StackOut, WhereaboutsOut,
 )
 from .spatial import describe
 from .textmatch import find_items, normalize, parse_relation, parse_shelf_level, tokens
@@ -143,6 +143,54 @@ def create_item(
 @app.get("/items", response_model=list[ItemOut])
 def list_items(db: Session = Depends(get_session)):
     return db.scalars(select(Item)).all()
+
+
+# --- eşyanın referans fotoğrafları ---
+def _reference_out(ref: ItemReference) -> ItemReferenceOut:
+    return ItemReferenceOut(
+        id=ref.id, item_id=ref.item_id, image_path=ref.image_path, has_embedding=ref.embedding is not None,
+    )
+
+
+@app.get("/items/{item_id}/references", response_model=list[ItemReferenceOut])
+def list_references(item_id: int, db: Session = Depends(get_session)):
+    if not db.get(Item, item_id):
+        raise HTTPException(404, "eşya yok")
+    refs = db.scalars(select(ItemReference).where(ItemReference.item_id == item_id).order_by(ItemReference.id))
+    return [_reference_out(r) for r in refs]
+
+
+@app.post("/items/{item_id}/references", response_model=ItemReferenceOut)
+def add_reference(item_id: int, image: UploadFile = File(...), db: Session = Depends(get_session)):
+    """Kayıtlı eşyaya başka açıdan referans fotoğraf ekle. Gömme işi ancak commit başarılı olunca kuyruğa atılır."""
+    if not db.get(Item, item_id):
+        raise HTTPException(404, "eşya yok")
+    image_path = _save_upload(image, "references")
+    ref = ItemReference(item_id=item_id, image_path=image_path)
+    db.add(ref)
+    try:
+        db.commit()
+    except BaseException:
+        db.rollback()
+        Path(image_path).unlink(missing_ok=True)  # kayıt yoksa diskteki fotoğraf da kalmasın
+        raise
+    jobs.enqueue_reference(ref.id)
+    return _reference_out(ref)
+
+
+@app.delete("/items/{item_id}/references/{ref_id}")
+def delete_reference(item_id: int, ref_id: int, db: Session = Depends(get_session)):
+    """Önce kayıt, sonra dosya silinir: commit başarısız olursa fotoğraf yerinde kalır."""
+    if not db.get(Item, item_id):
+        raise HTTPException(404, "eşya yok")
+    ref = db.get(ItemReference, ref_id)
+    if ref is None or ref.item_id != item_id:
+        raise HTTPException(404, "referans yok")
+    image_path = ref.image_path
+    db.delete(ref)
+    db.commit()
+    Path(image_path).unlink(missing_ok=True)
+    return {"deleted": ref_id}
 
 
 def _manual_sighting(db: Session, item_id: int, body: ManualSightingIn, stack_detail: dict | None = None) -> Sighting:

@@ -13,6 +13,9 @@
   input[type=text], select, textarea { width: 100%; box-sizing: border-box; }
   button { cursor: pointer; }
   pre { background: #f6f6f6; padding: .6rem; border-radius: 6px; white-space: pre-wrap; }
+  h3 { font-size: .95rem; margin: .6rem 0 .3rem }
+  #itemRefs { list-style: none; padding: 0; margin: .4rem 0 }
+  #itemRefs button { margin-left: .6rem }
   .answer { font-size: 1.15rem; }
 </style>
 </head>
@@ -40,6 +43,12 @@
   <input id="itemWhere" type="text" placeholder="Nerede? (ör. çalışma masamın üstünde)">
   <input id="itemImage" type="file" accept="image/*">
   <button onclick="createItem()">Kaydet</button>
+  <hr>
+  <h3>Kayıtlı eşyanın referans fotoğrafları</h3>
+  <select id="itemSelect" aria-label="Kayıtlı eşya"></select>
+  <ul id="itemRefs"></ul>
+  <input id="refImage" type="file" accept=".jpg,.jpeg,.png,.webp" aria-label="Ek referans fotoğrafı">
+  <button onclick="addReference()">Referans fotoğrafı ekle</button>
 </section>
 
 <section>
@@ -108,11 +117,74 @@ async function createItem() {
   f.append("name", $("itemName").value); f.append("detector_prompt", $("itemPrompt").value);
   f.append("room_id", roomId()); if ($("itemWhere").value) f.append("where", $("itemWhere").value);
   if ($("itemImage").files[0]) f.append("image", $("itemImage").files[0]);
-  log(await api("/items", { method: "POST", body: f }));
+  const item = await api("/items", { method: "POST", body: f });
+  log(item);
+  await loadItems(item.id);
+}
+
+// --- eşyanın referans fotoğrafları (innerHTML yok: XSS) ---
+const itemId = () => Number($("itemSelect").value);
+let refTimer = null;
+
+async function loadItems(selectId = itemId()) {
+  const items = await api("/items");
+  $("itemSelect").replaceChildren(...items.map(it => {
+    const opt = document.createElement("option");
+    opt.value = String(it.id);
+    opt.textContent = it.name;
+    return opt;
+  }));
+  if (items.some(it => it.id === selectId)) $("itemSelect").value = String(selectId);
+  await loadReferences();
+}
+function refMessage(text) {
+  const li = document.createElement("li");
+  li.textContent = text;
+  $("itemRefs").replaceChildren(li);
+}
+// İşlenen fotoğraf varken liste 3 sn'de bir yenilenir; worker kapalıysa sonsuza dek sormasın diye sınırlı.
+async function loadReferences(triesLeft = 40) {
+  clearTimeout(refTimer);
+  const id = itemId();
+  if (!id) { refMessage("Henüz kayıtlı eşya yok"); return; }
+  const refs = await api(`/items/${id}/references`);
+  if (id !== itemId()) return;  // yanıt beklerken başka eşya seçildi
+  if (!refs.length) { refMessage("Bu eşyanın referans fotoğrafı yok"); return; }
+  $("itemRefs").replaceChildren(...refs.map((ref, i) => {
+    const li = document.createElement("li");
+    const label = document.createElement("span");
+    label.textContent = `Fotoğraf ${i + 1}: ${ref.has_embedding ? "hazır" : "işleniyor"}`;
+    const del = document.createElement("button");
+    del.textContent = "Sil";
+    del.setAttribute("aria-label", `Fotoğraf ${i + 1}: sil`);
+    del.onclick = () => deleteReference(id, ref.id);
+    li.append(label, del);
+    return li;
+  }));
+  clearTimeout(refTimer);
+  if (triesLeft > 0 && refs.some(r => !r.has_embedding))
+    refTimer = setTimeout(() => loadReferences(triesLeft - 1), 3000);
+}
+$("itemSelect").onchange = () => loadReferences();
+
+async function addReference() {
+  const id = itemId(), file = $("refImage").files[0];
+  if (!id) { log("Önce bir eşya kaydet"); return; }
+  if (!file) { log("Önce bir fotoğraf seç"); return; }
+  const f = new FormData(); f.append("image", file);
+  log(await api(`/items/${id}/references`, { method: "POST", body: f }));
+  $("refImage").value = "";
+  await loadReferences();
+}
+async function deleteReference(id, refId) {
+  if (!confirm("Bu referans fotoğrafı silinsin mi?")) return;
+  log(await api(`/items/${id}/references/${refId}`, { method: "DELETE" }));
+  await loadReferences();
 }
 async function createStack() {
   const titles = $("stackTitles").value.split("\n").map(s => s.replace(/^\s*\d+[.)]\s*/, "").trim()).filter(Boolean);
   log(await api("/stacks", json({ name: "yığın", titles, room_id: roomId(), where: $("stackWhere").value || null })));
+  await loadItems();  // yığındaki yeni kitaplar da eşya olarak kaydedilir
 }
 async function uploadPhoto() {
   const f = new FormData(); f.append("room_id", roomId()); f.append("image", $("photo").files[0]);
@@ -132,6 +204,7 @@ async function ask() {
 window.onerror = (m) => log(String(m));
 window.addEventListener("unhandledrejection", e => log(String(e.reason)));
 loadRooms();
+loadItems();
 </script>
 </body>
 </html>
