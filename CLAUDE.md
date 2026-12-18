@@ -57,6 +57,10 @@ docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /da
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar --vlm   # + VLM yedeği
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/test1     # DOKUNULMAMIŞ test seti
 # test2 (2. dokunulmamış set, 20 foto) için beklenen.json henüz yok; etiketlenince aynı komutla /data/test2
+# Kişisel eşya (DINOv2) mesafe ve eşik ölçümü; DB'ye yazmaz. Klasörde referans/ ve pozitif/ (isteğe bağlı negatif_zor/) olur.
+# Eşik AYARLAYAN araçtır: dokunulmamış setleri (test1, test2, test_coklu_aci) verme.
+docker compose exec -w /root/.cache/weights worker python -m app.degerlendir_esya /data/benim_esyam/stanley_termos \
+    --prompts "thermos, bottle, water bottle" --neg /data/daginik_masalar --neg /data/pc_setup [--no-draw]
 # Keşif: beklenen.json'u olmayan klasörü DB'ye yazmadan tara -> kesif_ozet.json, beklenen_taslak.json, kesif_gorsel/
 docker compose exec -w /root/.cache/weights worker python -m app.kesfet /data/daginik_masalar [--limit 10] [--vlm] [--ciz-hepsi]
 # DB'yi sıfırlama: `docker compose down -v` KULLANMA (~10 GB model önbelleği gider). Güvenli yol: scripts/deneme.py başı.
@@ -81,6 +85,9 @@ docker compose exec -w /root/.cache/weights worker python -m app.kesfet /data/da
 - **`data/test2` de dokunulmamıştır** (aynı kural). `data/daginik_masalar` ve `data/pc_setup`'tan görsellere
   bakılmadan `seed=42` ile 10'ar foto TAŞINDI (ayrıntı: `data/test2/_DOKUNMA.txt`). Kalan 40+40 foto ayar/keşif
   setidir (`app.kesfet`); `beklenen_taslak.json` kullanıcı onaylamadan `beklenen.json` yapılmaz.
+- **`data/test_coklu_aci` de dokunulmamıştır** (3. set, aynı kural): 3 bütün masa (masa7, masa9, masa10), 9 foto.
+  Masa bazında bölündü (`seed=42`): aynı masanın açıları ayar ile test arasında paylaşılmaz. Kesinlikle ayar için
+  kullanılmaz (ayrıntı: `data/test_coklu_aci/_DOKUNMA.txt`).
 - Kural değiştirirken önce gerçek fotoğrafta ölç (bkz. `data/ornek/maske_hata_ayikla.py`), sonra sentetik maskeyle test yaz.
 
 ## Yol haritası
