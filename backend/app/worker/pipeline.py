@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import replace
 
 from PIL import Image
@@ -18,7 +18,7 @@ from ..spatial import (
     vlm_candidate, x_overlap, y_overlap,
 )
 from ..textmatch import prompt_list
-from .matching import assign_greedy, cosine_distance, item_costs
+from .matching import assign_greedy, compatible_item_costs, cosine_distance
 from .vision import Vision, crop, resize_for_inference, scale_box, with_depth
 from .vlm import ask_on
 
@@ -107,7 +107,7 @@ def _process(session, obs: Observation) -> None:
     unload_ollama_if_loaded(s.ollama_url)
     # Çeldiriciler (monitör, lamba) eşyalarla AYNI geçişte: monitör "laptop", lamba "microphone" kutusu olmasın.
     # Kullanıcının çapa/eşya istemiyle çakışanlar çeldirici sayılmaz (o istemin tespiti normal kullanılır).
-    extra_distractors = set(s.distractor_prompts) - prompts
+    extra_distractors = {p for raw in s.distractor_prompts for p in prompt_list(raw)} - prompts
     dets = v.detect(work_img, sorted(prompts | extra_distractors))
     # Destek zinciri istemleri AYRI geçişte: aynı sözlükte olurlarsa eşyaların tespitini çalarlar
     # (YOLOE her kutuya tek sınıf verir: şişe "bottle" olunca "water bottle" eşyası bulunamaz).
@@ -175,30 +175,45 @@ def _process(session, obs: Observation) -> None:
 
     # 2) Eşyaları bul (yığın üyesi kitaplar hariç, onlar 3. adımda).
     sightings: list[Sighting] = []
-    uncertain: list[tuple[Sighting, object, str]] = []  # (kayıt, kutu, eşya istemi): VLM'e sorulacaklar
-    tracked = [i for i in items if i.id not in stack_item_ids]
-    for prompt in {i.detector_prompt for i in tracked}:
-        cand = [i for i in candidates(prompt) if i not in used]
-        if not cand:
-            continue
-        group = [i for i in tracked if i.detector_prompt == prompt]
-        refs = {
-            it.id: [list(r.embedding) for r in it.references if r.embedding is not None] for it in group
-        }
-        if any(refs.values()):
-            embs = dict(zip(cand, v.embed([crop(image, scale_box(boxes[i], to_orig)) for i in cand])))
-            matches = assign_greedy(item_costs(embs, refs), s.match_threshold)
-            conf = {it: 1.0 - item_costs({d: embs[d]}, {it: refs[it]})[(it, d)] for it, d in matches.items()}
-        elif len(group) == 1:  # referans yok ama bu sınıftan tek eşya kayıtlı
-            best = max(cand, key=lambda i: dets[i].conf)
-            matches, conf = {group[0].id: best}, {group[0].id: dets[best].conf * 0.7}
-        else:
-            continue
-        for item_id, det_idx in matches.items():
-            used.add(det_idx)
-            sg = _locate(item_id, obs, boxes[det_idx], anchor_boxes, anchor_by_id, conf[item_id], depth, to_orig)
-            sightings.append(sg)
-            uncertain.append((sg, boxes[det_idx], prompt_list(prompt)[0]))
+    uncertain: list[tuple[Sighting, object, str]] = []  # (kayıt, kutu, tespit istemi): VLM'e sorulacaklar
+    tracked = sorted((i for i in items if i.id not in stack_item_ids), key=lambda i: i.id)
+    item_prompts = {it.id: set(prompt_list(it.detector_prompt)) for it in tracked}
+    refs = {it.id: [list(r.embedding) for r in it.references if r.embedding is not None] for it in tracked}
+    refs = {item_id: embs for item_id, embs in refs.items() if embs}
+
+    def add_sighting(item_id: int, det_idx: int, confidence: float, **detail) -> None:
+        used.add(det_idx)
+        sg = _locate(item_id, obs, boxes[det_idx], anchor_boxes, anchor_by_id, confidence, depth, to_orig)
+        sg.detail = {**sg.detail, **detail}
+        sightings.append(sg)
+        uncertain.append((sg, boxes[det_idx], dets[det_idx].prompt))
+
+    # 2a) Referans fotoğrafı olanlar tek havuzda yarışır: ortak istemli ("bottle") tespiti, sırası önce gelen
+    #     değil, referansı en yakın olan eşya alır.
+    ref_prompts = {p for item_id in refs for p in item_prompts[item_id]}
+    cand = [i for i, d in enumerate(dets) if i not in used and d.prompt in ref_prompts]
+    if cand:
+        embs = dict(zip(cand, v.embed([crop(image, scale_box(boxes[i], to_orig)) for i in cand])))
+        costs = compatible_item_costs(embs, {i: dets[i].prompt for i in cand}, refs, item_prompts)
+        for item_id, det_idx in assign_greedy(costs, s.match_threshold).items():
+            cost = costs[(item_id, det_idx)]
+            add_sighting(item_id, det_idx, max(0.0, 1.0 - cost), match_distance=round(cost, 4))
+
+    # 2b) Referansı olmayanlar kalan tespitlerden en güvenlisini alır; yalnızca başka bir referanssız eşyayla
+    #     paylaşılmayan istemlerde (paylaşılanda hangisi olduğu bilinemez, rastgele atanmaz).
+    no_ref = [it for it in tracked if it.id not in refs]
+    owners = Counter(p for it in no_ref for p in item_prompts[it.id])
+    for it in no_ref:
+        cand = [i for i, d in enumerate(dets) if i not in used and d.prompt in item_prompts[it.id]]
+        unique = [i for i in cand if owners[dets[i].prompt] == 1]
+        if unique:
+            best = max(unique, key=lambda i: dets[i].conf)
+            add_sighting(it.id, best, dets[best].conf * 0.7)
+        elif cand:
+            log.warning(
+                "gözlem %s: eşya %s atlandı, istemi (%s) referanssız başka bir eşyayla ortak; referans fotoğrafı ekleyin",
+                obs.id, it.id, ", ".join(sorted({dets[i].prompt for i in cand})),
+            )
 
     # 3) Kitap yığınları: kayıtlı yığının kitap sayısına en yakın tespit edilen yığını eşle.
     #    (2. aşamada bunun yerine sırt yazısı OCR'ı gelecek.)

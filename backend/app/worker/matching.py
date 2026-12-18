@@ -7,14 +7,17 @@ def cosine_distance(a: list[float], b: list[float]) -> float:
     dot = sum(x * y for x, y in zip(a, b))
     na = sum(x * x for x in a) ** 0.5
     nb = sum(y * y for y in b) ** 0.5
-    return 1.0 - dot / max(na * nb, 1e-9)
+    if na == 0 or nb == 0:  # yönü olmayan vektör hiçbir şeye benzemez
+        return 1.0
+    return 1.0 - dot / (na * nb)
 
 
 def assign_greedy(costs: dict[tuple[int, int], float], max_cost: float) -> dict[int, int]:
     """costs[(sol, sag)] -> en düşük maliyetliden başlayarak birebir eşleştir.
-    Dönen: {sol: sag}. max_cost üstü eşleşmeler alınmaz."""
+    Dönen: {sol: sag}. max_cost üstü eşleşmeler alınmaz. Eşit maliyette küçük (sol, sag) önce: sonuç giriş
+    sırasına bağlı değildir."""
     used_left, used_right, out = set(), set(), {}
-    for (left, right), cost in sorted(costs.items(), key=lambda kv: kv[1]):
+    for (left, right), cost in sorted(costs.items(), key=lambda kv: (kv[1], kv[0])):
         if cost > max_cost or left in used_left or right in used_right:
             continue
         out[left] = right
@@ -33,4 +36,19 @@ def item_costs(
         for det_id, emb in det_embeddings.items():
             if refs:
                 costs[(item_id, det_id)] = min(cosine_distance(r, emb) for r in refs)
+    return costs
+
+
+def compatible_item_costs(
+    det_embeddings: dict[int, list[float]],
+    det_prompts: dict[int, str],
+    item_refs: dict[int, list[list[float]]],
+    item_prompts: dict[int, set[str]],
+) -> dict[tuple[int, int], float]:
+    """item_costs gibi, ama yalnızca tespitin istemi eşyanın istemlerinden biriyse çift matrise girer.
+    "thermos, bottle" ile "water bottle, bottle" böylece aynı "bottle" tespiti için tek matriste yarışır."""
+    costs = {}
+    for item_id, refs in item_refs.items():
+        compatible = {d: e for d, e in det_embeddings.items() if det_prompts[d] in item_prompts[item_id]}
+        costs.update(item_costs(compatible, {item_id: refs}))
     return costs
