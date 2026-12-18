@@ -25,7 +25,7 @@ from .config import get_settings
 from .models import Relation
 from .textmatch import prompt_list
 from .spatial import best_anchor, merge_parts_indices, support_chain, surface_mask, vlm_candidate
-from .worker.vision import Vision, resize_for_inference, with_depth
+from .worker.vision import Vision, open_image, resize_for_inference, with_depth
 from .worker.vlm import ask_on
 
 ANCHOR_PROMPTS = ["desk", "table"]  # en güvenlisi çapa olur
@@ -65,7 +65,7 @@ def evaluate(folder: Path, use_vlm: bool = False) -> None:
             continue
         # Uzun kenar max_image_side'ı geçmiyorsa görüntü aynen kalır (ölçek 1.0); dev fotoğraflar küçülür.
         # Tüm geometri, VLM ve çizim bu görüntünün koordinatlarında.
-        img, _ = resize_for_inference(Image.open(folder / photo).convert("RGB"), s.max_image_side)
+        img, _ = resize_for_inference(open_image(folder / photo), s.max_image_side)
         images[photo] = img
         dets = v.detect(img, prompts + distractors) + v.detect(img, support_only)
         all_prompts += [d.prompt for d in dets]

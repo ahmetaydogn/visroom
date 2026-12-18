@@ -6,7 +6,6 @@ import logging
 from collections import Counter, defaultdict
 from dataclasses import replace
 
-from PIL import Image
 from sqlalchemy import select
 
 from ..config import get_settings
@@ -19,7 +18,7 @@ from ..spatial import (
 )
 from ..textmatch import prompt_list
 from .matching import assign_greedy, compatible_item_costs, cosine_distance
-from .vision import Vision, crop, resize_for_inference, scale_box, with_depth
+from .vision import Vision, crop, open_image, resize_for_inference, scale_box, with_depth
 from .vlm import ask_on
 
 log = logging.getLogger("visroom.worker")
@@ -43,7 +42,7 @@ def embed_reference(reference_id: int) -> None:
                 if ref is None:  # iş kuyruktayken kayıt silinmiş olabilir
                     log.warning("referans %s bulunamadı, gömme atlandı", reference_id)
                     return
-                image = Image.open(ref.image_path).convert("RGB")
+                image = open_image(ref.image_path)
                 unload_ollama_if_loaded(s.ollama_url)
                 # Tespit küçültülmüş görüntüde; DINOv2 kırpması orijinalden (küçük eşyada detay kaybolmasın).
                 work_img, scale = resize_for_inference(image, s.max_image_side)
@@ -88,7 +87,7 @@ def _process(session, obs: Observation) -> None:
     tespit → derinlik → gömme; aynı anda VRAM'de tek model kalır."""
     s = get_settings()
     v = vision()
-    image = Image.open(obs.image_path).convert("RGB")
+    image = open_image(obs.image_path)
     # Tespit, derinlik, geometri ve VLM küçültülmüş görüntüde (48 MP fotoğrafta 40 sn -> birkaç sn).
     # DINOv2 kırpmaları ve DB'ye yazılan bbox orijinal görüntü koordinatlarında (to_orig).
     work_img, scale = resize_for_inference(image, s.max_image_side)

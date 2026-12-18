@@ -28,7 +28,7 @@ from pathlib import Path
 
 from .textmatch import prompt_list
 
-PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
 # Araçların kendi çıktıları (degerlendir *_sonuc.jpg, kesfet *_kesif.jpg) yeniden taranmasın.
 OUTPUT_SUFFIXES = ("_sonuc", "_kesif")
 
@@ -274,20 +274,18 @@ def build_draft_labels(
 # ----------------------------------------------------------------------------- GPU kısmı (ince)
 
 def scan_folder(folder: Path, limit: int = 10, use_vlm: bool = False, draw_all: bool = False) -> dict:
-    from PIL import Image
-
     from .config import get_settings
     from .gpulock import unload_ollama_if_loaded
     from .models import Relation
     from .spatial import best_anchor, merge_parts_indices, support_chain, vlm_candidate
-    from .worker.vision import Vision, resize_for_inference, with_depth
+    from .worker.vision import Vision, open_image, resize_for_inference, with_depth
 
     s = get_settings()
 
     def load(path: Path):
         """(işlenen görüntü, orijinal boyut, ölçek). Aynı dosya için deterministik: VLM ve çizim de aynı
         küçültülmüş görüntüyü kullanır, kutular (işlenen koordinatta) ona uyar."""
-        orig = Image.open(path).convert("RGB")
+        orig = open_image(path)
         work, scale = resize_for_inference(orig, s.max_image_side)
         return work, orig.size, scale
 

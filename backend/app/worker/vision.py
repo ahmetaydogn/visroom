@@ -5,12 +5,32 @@ from __future__ import annotations
 
 import gc
 from dataclasses import dataclass, replace
+from functools import lru_cache
+from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from ..config import get_settings
 from ..spatial import Box
+
+
+@lru_cache(maxsize=1)
+def _register_heif() -> bool:
+    """Pillow'a .heic/.heif desteğini bir kez ekle. pillow-heif kurulu değilse diğer biçimler yine açılır."""
+    try:
+        import pillow_heif
+    except ImportError:
+        return False
+    pillow_heif.register_heif_opener()
+    return True
+
+
+def open_image(path: str | Path) -> Image.Image:
+    """Fotoğrafı RGB aç, EXIF yönünü piksellere uygula (dikey telefon fotoğrafı yan yatmasın), dosyayı kapat."""
+    _register_heif()
+    with Image.open(path) as img:
+        return ImageOps.exif_transpose(img).convert("RGB")
 
 
 @dataclass

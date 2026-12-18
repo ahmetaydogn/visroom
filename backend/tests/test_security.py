@@ -1,15 +1,23 @@
 """Görev 1.1: yerel Ollama doğrulaması ve yükleme koruması (GPU ve veritabanı gerekmez)."""
 
 import io
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 from fastapi import HTTPException, UploadFile
 from pydantic import ValidationError
 
+with warnings.catch_warnings():
+    warnings.filterwarnings("ignore", message="Using `httpx` with `starlette.testclient`")
+    from fastapi.testclient import TestClient
+
 from app import main
 from app.config import Settings
+from app.db import get_session
+from app.models import Room
 
 
 # --- ollama_url doğrulayıcısı ---
@@ -43,12 +51,28 @@ def _upload(name: str, data: bytes) -> UploadFile:
     return UploadFile(file=io.BytesIO(data), filename=name)
 
 
-@pytest.mark.parametrize("name", ["oda.jpg", "oda.JPEG", "oda.png", "oda.webp"])
+@pytest.mark.parametrize("name", ["oda.jpg", "oda.JPEG", "oda.png", "oda.webp", "oda.heic", "oda.HEIF"])
 def test_save_upload_allowed(media, name):
     path = Path(main._save_upload(_upload(name, b"veri"), "observations"))
     assert path.parent == media / "observations"
     assert path.suffix == Path(name).suffix.lower()
     assert path.read_bytes() == b"veri"
+
+
+@pytest.mark.parametrize("name", ["IMG_0001.heic", "IMG_0001.HEIF"])
+def test_upload_heic_returns_200(media, db_session, monkeypatch, name):
+    """Uçtan uca HTTP: telefon fotoğrafı 200 döner, küçük harf uzantıyla saklanır ve kuyruğa girer."""
+    enqueue = mock.Mock()
+    monkeypatch.setattr(main.jobs, "enqueue_observation", enqueue)
+    room = Room(name="oda")
+    db_session.add(room)
+    db_session.commit()
+    monkeypatch.setitem(main.app.dependency_overrides, get_session, lambda: db_session)
+    # Bağlam yöneticisi olmadan: lifespan (PostgreSQL'e init_db) çalışmaz.
+    r = TestClient(main.app).post("/observations", data={"room_id": room.id}, files={"image": (name, b"veri")})
+    assert r.status_code == 200, r.text
+    enqueue.assert_called_once_with(r.json()["id"])
+    assert [p.suffix for p in (media / "observations").iterdir()] == [Path(name).suffix.lower()]
 
 
 @pytest.mark.parametrize("name", ["virus.exe", "oda.jpg.exe", "uzantisiz", "sayfa.html"])
