@@ -71,6 +71,7 @@ docker compose exec -w /root/.cache/weights worker python -m app.degerlendir_esy
     --prompts "thermos, bottle, water bottle" --neg /data/daginik_masalar --neg /data/pc_setup [--no-draw]
 # Keşif: beklenen.json'u olmayan klasörü DB'ye yazmadan tara -> kesif_ozet.json, beklenen_taslak.json, kesif_gorsel/
 docker compose exec -w /root/.cache/weights worker python -m app.kesfet /data/daginik_masalar [--limit 10] [--vlm] [--ciz-hepsi]
+docker compose exec -w /root/.cache/weights worker python -m app.kesfet /data/odalar --oda [--limit 15] [--vlm] [--ciz-hepsi]
 # DB'yi sıfırlama: `docker compose down -v` KULLANMA (~10 GB model önbelleği gider). Güvenli yol: scripts/deneme.py başı.
 ```
 

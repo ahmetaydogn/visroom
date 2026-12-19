@@ -2,19 +2,33 @@
 
 import json
 
+import numpy as np
+import pytest
+from PIL import Image
+
+from app import config, gpulock, spatial
 from app.kesfet import (
     DEFAULT_ITEMS,
     DEFAULT_SYNONYMS,
     DRAFT_STATUS,
+    ROOM_ANCHOR_GROUPS,
+    ROOM_SHELF_GROUPS,
     SCORE_NO_ANCHOR,
     build_draft_labels,
+    dedupe_room_anchors,
     list_photos,
     pick_informative,
+    pick_room_subsets,
     prompt_to_item,
+    scan_folder,
+    summarize_room_scan,
     summarize_scan,
     synonyms_for,
     verdict_kind,
 )
+from app.spatial import Box
+from app.worker import vision, vlm
+from app.worker.vision import Detection
 
 
 def det(prompt, conf=0.5, rel="on", vlm_aday=False, counts=None, **extra):
@@ -242,3 +256,225 @@ def test_verdict_kind_vlm_answer_overrides_geometry():
 def test_verdict_kind_ignores_vlm_field_when_not_candidate():
     """Aday olmayan eşyada geometri geçerli (VLM'e hiç sorulmadı)."""
     assert verdict_kind(det("cup", rel="not_on", vlm_aday=False, vlm=True)) == "not_on"
+
+
+# --- çok çapalı oda keşfi ---
+
+def test_room_prompts_are_disjoint():
+    prompts = [p for group in ROOM_ANCHOR_GROUPS.values() for p in group]
+    assert len(prompts) == len(set(prompts))
+    assert set(prompts).isdisjoint(prompt_to_item(synonyms_for(DEFAULT_ITEMS, DEFAULT_SYNONYMS)))
+    assert set(prompts).isdisjoint(DEFAULT_ITEMS)
+    assert ROOM_SHELF_GROUPS == {"bookshelf"}
+
+
+def test_dedupe_room_anchors_uses_iou_and_confidence():
+    desk = Box(0, 0, 100, 100)
+    table = Box(0, 0, 100, 50)  # IoU tam 0.5
+    shelf = Box(1, 0, 101, 100)
+    chair = Box(70, 0, 170, 100)
+    anchors = {"desk": desk, "table": table, "chair": chair}
+    confs = {"desk": 0.7, "table": 0.8, "chair": 0.6, "bookshelf": 0.9}
+    assert dedupe_room_anchors(anchors, confs) == {"table": table, "chair": chair}
+    assert dedupe_room_anchors(anchors, confs, 0.51) == anchors
+    assert dedupe_room_anchors({"desk": desk, "bookshelf": shelf}, confs) == {"bookshelf": shelf}
+    assert dedupe_room_anchors({}, {}) == {}
+
+
+def room(photo, keys, links=(), total=0, inside=0, stacks=0):
+    return {
+        "foto": photo,
+        "capalar": {key: {"guven": 0.8} for key in keys},
+        "kitap_istatistik": {"toplam_kitap": total, "raf_ici_kitap": inside, "yigin_sayisi": stacks},
+        "esyalar": {item: det(item, rel=rel, capa=key, iliski_ham=rel) for item, key, rel in links},
+    }
+
+
+def test_summarize_room_scan():
+    records = [
+        room("a", ["desk", "bookshelf"], [("book", "bookshelf", "inside"), ("cup", "desk", "on")], 3, 2),
+        room("b", ["bed", "desk"], [("cup", "bed", "on"), ("shoe", "desk", "under")]),
+        room("c", ["bookshelf"]),
+        room("d", [], [("cup", None, None)]),
+    ]
+    s = summarize_room_scan(records, ["wallet"])
+    assert (s["toplam_foto"], s["capali_foto"], s["capasiz_foto"]) == (4, 3, 1)
+    assert s["capa_sayilari"] == {"desk": 2, "bed": 1, "bookshelf": 2}
+    assert (s["coklu_capa_foto"], s["kitaplikli_foto"], s["raf_ici_kitapli_foto"]) == (2, 2, 1)
+    assert s["iliski_dagilimi"] == {"desk:on": 1, "desk:under": 1, "bed:on": 1, "bookshelf:inside": 1}
+    assert s["esyalar"]["cup"]["foto"] == 3 and s["esyalar"]["cup"]["oran"] == 0.75
+    assert s["esyalar"]["wallet"]["foto"] == 0
+    assert summarize_room_scan([])["capali_foto"] == 0
+    json.dumps(s)
+
+
+def test_room_subsets_filter_score_and_sort():
+    keys = ["desk", "bed", "bookshelf"]
+    desk = [("book", "desk", "on"), ("cup", "desk", "on")]
+    mixed = [("book", "desk", "on"), ("cup", "bed", "on")]
+    records = [
+        room("bos", ["desk", "bed", "chair", "table"]),
+        room("tek_esya", keys, mixed[:1]),
+        room("tek_capa", ["desk"], desk, total=99, stacks=20),
+        room("masa", keys, desk, total=4),
+        room("raf", keys, desk, total=4, inside=3),
+        room("yigin", keys, desk, total=4, inside=3, stacks=1),
+        room("z", keys, mixed),
+        room("a", keys, mixed),
+    ]
+    picks = pick_room_subsets(records, limit=2)
+    assert picks == pick_room_subsets(records[::-1], limit=2)
+    assert [p["foto"] for p in picks["kitapliklar"]] == ["yigin", "raf"]
+    assert [p["foto"] for p in picks["coklu_capa_odalar"]] == ["a", "z"]
+    all_rooms = pick_room_subsets(records)["coklu_capa_odalar"]
+    assert {p["foto"] for p in all_rooms} == {"a", "z", "masa", "raf", "yigin"}
+    assert all(p["nedenler"] for p in all_rooms)
+    assert pick_room_subsets(records, 0) == {"kitapliklar": [], "coklu_capa_odalar": []}
+
+
+@pytest.mark.parametrize(("key", "relation"), [("bed", "on"), ("table", "on"), ("bookshelf", "inside")])
+def test_room_bonus_with_equal_diversity(key, relation):
+    keys = ["desk", key]
+    records = [
+        room("a", keys, [("cup", "desk", "on"), ("book", "desk", "under")]),
+        room("b", keys, [("cup", "desk", "on"), ("book", key, relation)]),
+    ]
+    assert pick_room_subsets(records, limit=1)["coklu_capa_odalar"][0]["foto"] == "b"
+
+
+@pytest.fixture
+def scan_scene(tmp_path, monkeypatch):
+    """Gerçek küçültme, geometri, çizim ve dosya çıktısı. Yalnızca model çağrılarını taklit et."""
+    events = []
+    objects = []
+    Image.new("RGB", (800, 600)).save(tmp_path / "oda.png")
+
+    class FakeVision:
+        def detect(self, image, prompts):
+            assert image.size == (400, 300)
+            events.append("detect")
+            return [obj for obj in objects if obj.prompt in prompts]
+
+        def unload_detector(self):
+            events.append("unload_detector")
+
+        def depth_map(self, image):
+            events.append("depth")
+            return np.ones((image.height, image.width))
+
+        def unload_depth(self):
+            events.append("unload_depth")
+
+        def unload(self):
+            events.append("unload")
+
+    monkeypatch.setattr(config, "get_settings", lambda: config.Settings(max_image_side=400))
+    monkeypatch.setattr(vision, "Vision", FakeVision)
+    monkeypatch.setattr(gpulock, "unload_ollama_if_loaded", lambda url: events.append("ollama"))
+    monkeypatch.setattr(vlm, "ask_on", lambda *args: pytest.fail("VLM çağrısı beklenmiyor"))
+    return objects, events
+
+
+def test_room_scan_outputs_and_all_books(tmp_path, scan_scene):
+    objects, events = scan_scene
+    objects.extend([
+        Detection("desk", Box(0, 100, 180, 290), 0.6),
+        Detection("nightstand", Box(0, 100, 180, 290), 0.9),
+        Detection("shelf", Box(200, 0, 310, 290), 0.8),
+        Detection("bookshelf", Box(300, 0, 390, 290), 0.7),
+        Detection("book", Box(320, 50, 360, 70), 0.9),
+        Detection("book", Box(320, 70, 360, 90), 0.4),
+        Detection("book", Box(20, 70, 60, 110), 0.6),
+        Detection("cup", Box(70, 70, 100, 110), 0.7),
+        Detection("shoe", Box(90, 220, 150, 280), 0.8),
+    ])
+    draft = tmp_path / "beklenen_taslak.json"
+    draft.write_bytes(b"eski")
+    report = scan_folder(tmp_path, room_mode=True)
+    assert events == ["ollama", "detect", "detect", "depth", "unload"]
+    assert report["mod"] == "oda" and report["ayarlar"]["limit"] == 15
+    assert json.loads((tmp_path / "kesif_ozet.json").read_text(encoding="utf-8")) == report
+    assert draft.read_bytes() == b"eski"
+    assert report["kitapliklar"][0]["foto"] == report["coklu_capa_odalar"][0]["foto"] == "oda.png"
+    record, = report["kayitlar"]
+    assert set(record["capalar"]) == {"table", "bookshelf"}
+    assert record["capalar"]["bookshelf"] == {"istem": "shelf", "guven": 0.8, "parca": 2, "kutu": [400, 0, 780, 580]}
+    assert record["kitap_istatistik"] == {"toplam_kitap": 3, "raf_ici_kitap": 2, "yigin_sayisi": 1, "en_buyuk_yigin": 2}
+    assert record["esyalar"]["book"]["kutu"] == [640, 100, 720, 140]
+    assert record["esyalar"]["book"]["iliski"] == "inside"
+    assert report["ozet"]["iliski_dagilimi"] == {"bookshelf:inside": 1, "table:on": 1, "table:under": 1}
+    with Image.open(tmp_path / "kesif_gorsel/oda_kesif.jpg") as img:
+        assert img.size == (400, 300)
+
+
+def test_room_scan_vlm_after_unload(tmp_path, scan_scene, monkeypatch):
+    objects, events = scan_scene
+    objects.extend([
+        Detection("bed", Box(0, 80, 200, 290), 0.8),
+        Detection("shoe", Box(50, 220, 90, 260), 0.7),
+        Detection("book", Box(50, 60, 90, 95), 0.7),
+    ])
+
+    def ask(image, box, item, anchor):
+        assert events[-1] == "unload" and (item, anchor) == ("shoe", "bed")
+        assert box.mask is None and box.support is None
+        return True
+
+    monkeypatch.setattr(vlm, "ask_on", ask)
+    report = scan_folder(tmp_path, room_mode=True, use_vlm=True, draw_all=True)
+    shoe = report["kayitlar"][0]["esyalar"]["shoe"]
+    assert shoe["iliski_ham"] == "under" and shoe["iliski"] == "on"
+    assert report["ozet"]["iliski_dagilimi"] == {"bed:on": 2}
+    assert report["kayitlar"][0]["kitap_istatistik"]["en_buyuk_yigin"] == 0
+    assert not report["coklu_capa_odalar"] and (tmp_path / "kesif_gorsel/oda_kesif.jpg").exists()
+    assert not (tmp_path / "beklenen_taslak.json").exists()
+
+
+def test_room_shelf_precedes_desk_and_skips_vlm(tmp_path, scan_scene):
+    objects, _ = scan_scene
+    objects.extend([
+        Detection("desk", Box(0, 100, 350, 290), 0.9),
+        Detection("bookshelf", Box(0, 0, 100, 200), 0.8),
+        Detection("book", Box(30, 80, 80, 110), 0.7),  # Kutuya göre masanın da üstünde.
+        Detection("shoe", Box(355, 180, 395, 220), 0.8),
+    ])
+    report = scan_folder(tmp_path, room_mode=True, use_vlm=True)
+    assert report["ozet"]["iliski_dagilimi"] == {"bookshelf:inside": 1, "desk:next_to": 1}
+
+
+def test_room_support_excludes_shelf_anchors_and_distractors(tmp_path, scan_scene, monkeypatch):
+    objects, _ = scan_scene
+    mask = np.ones((300, 400), dtype=bool)
+    objects.extend([
+        Detection("desk", Box(0, 80, 150, 290, mask=mask), 0.8),
+        Detection("shelf", Box(250, 0, 400, 290, mask=mask), 0.8),
+        Detection("lamp", Box(50, 10, 90, 100), 0.7),
+        Detection("keyboard", Box(10, 110, 90, 140), 0.7),
+    ])
+    calls = []
+
+    def chain(anchor, others, depth):
+        calls.append((anchor.x1, [b.x1 for b in others]))
+        return anchor.mask
+
+    monkeypatch.setattr(spatial, "support_chain", chain)
+    scan_folder(tmp_path, room_mode=True, limit=0)
+    assert calls == [(0, [10])]
+    assert not list((tmp_path / "kesif_gorsel").iterdir())
+
+
+def test_scan_default_keeps_desk_schema(tmp_path, scan_scene):
+    objects, _ = scan_scene
+    objects.extend([
+        Detection("table", Box(0, 100, 180, 290), 0.8),
+        Detection("bed", Box(200, 0, 390, 290), 0.7),
+        Detection("shoe", Box(90, 220, 150, 280), 0.8),
+    ])
+    report = scan_folder(tmp_path)
+    assert set(report) == {"klasor", "tarih", "ayarlar", "ozet", "secilenler", "kayitlar"}
+    assert report["ayarlar"]["limit"] == 10 and "nightstand" not in report["ayarlar"]["istemler"]
+    record, = report["kayitlar"]
+    assert record["capa"] == {"istem": "table", "guven": 0.8, "parca": 1}
+    assert record["diger_capalar"] == {"bed": 1} and "capalar" not in record
+    assert record["esyalar"]["shoe"] == det("shoe", 0.8, "not_on", True, iliski_ham="under", kutu=[180, 440, 300, 560])
+    assert (tmp_path / "beklenen_taslak.json").exists()
