@@ -13,13 +13,13 @@ from ..db import SessionLocal
 from ..gpulock import gpu_lock, unload_ollama_if_loaded
 from ..models import Anchor, Item, ItemReference, Observation, Relation, Sighting, Stack
 from ..spatial import (
-    best_anchor, group_stacks, inside_shelf, neighbors, select_anchor_parts, shelf_level, support_chain,
-    vlm_candidate, x_overlap, y_overlap,
+    Box, best_anchor, group_stacks, inside_shelf, merge_book_regions, neighbors, select_anchor_parts,
+    shelf_band_boxes, shelf_level, support_chain, vlm_candidate, x_overlap, y_overlap,
 )
-from ..textmatch import prompt_list
+from ..textmatch import match_spine_titles, prompt_list, tokens
 from .matching import assign_greedy, compatible_item_costs, cosine_distance
 from .vision import Vision, crop, open_image, resize_for_inference, scale_box, with_depth
-from .vlm import ask_on
+from .vlm import ask_on, read_book_spines
 
 log = logging.getLogger("visroom.worker")
 _vision: Vision | None = None
@@ -88,8 +88,8 @@ def _process(session, obs: Observation) -> None:
     s = get_settings()
     v = vision()
     image = open_image(obs.image_path)
-    # Tespit, derinlik, geometri ve VLM küçültülmüş görüntüde (48 MP fotoğrafta 40 sn -> birkaç sn).
-    # DINOv2 kırpmaları ve DB'ye yazılan bbox orijinal görüntü koordinatlarında (to_orig).
+    # Tespit, derinlik, geometri ve konum doğrulama küçültülmüş görüntüde.
+    # DINOv2, kitap sırtları ve kaydedilen bbox orijinal görüntü koordinatlarında (to_orig).
     work_img, scale = resize_for_inference(image, s.max_image_side)
     to_orig = 1.0 / scale
 
@@ -97,11 +97,13 @@ def _process(session, obs: Observation) -> None:
     items = session.scalars(select(Item)).all()
     stacks = session.scalars(select(Stack)).all()
     stack_item_ids = {m.item_id for st in stacks for m in st.members}
+    # "open notebook" bir kitap istemi değildir.
+    books = [it for it in items if it.id in stack_item_ids or {"book", "books"}.intersection(tokens(it.detector_prompt))]
 
     # Her çapa/eşya virgülle birden çok istem taşıyabilir ("bottle, plastic bottle").
     prompts = {p for x in [*anchors, *items] for p in prompt_list(x.detector_prompt)}
-    if stacks:
-        prompts.add("book")
+    if stacks or books:
+        prompts.update(("book", "books"))
     # Ollama'da model duruyorsa (ör. az önceki soru, KEEP_ALIVE=2m) boşalt; yoksa ek istek yok.
     unload_ollama_if_loaded(s.ollama_url)
     # Çeldiriciler (monitör, lamba) eşyalarla AYNI geçişte: monitör "laptop", lamba "microphone" kutusu olmasın.
@@ -131,7 +133,8 @@ def _process(session, obs: Observation) -> None:
         """Bir istem metninin (eşanlamlılarıyla) tespitleri, güvene göre azalan."""
         idx = {i for p in prompt_list(prompt_text) for i in by_prompt.get(p, [])}
         return sorted(idx, key=lambda i: -dets[i].conf)
-    anchor_boxes: dict[int, object] = {}
+    anchor_boxes: dict[int, Box] = {}
+    anchor_conf = {}
     used: set[int] = set()
     anchors_by_prompt: dict[str, list[Anchor]] = defaultdict(list)
     for a in anchors:
@@ -159,6 +162,7 @@ def _process(session, obs: Observation) -> None:
             pairs = assign_greedy(costs, max_cost=1.0)
         for anchor_id, det_idx in pairs.items():
             anchor_boxes[anchor_id] = boxes[det_idx]
+            anchor_conf[anchor_id] = dets[det_idx].conf
             used.add(det_idx)
     anchor_by_id = {a.id: a for a in anchors}
 
@@ -216,7 +220,6 @@ def _process(session, obs: Observation) -> None:
             )
 
     # 3) Kitap yığınları: kayıtlı yığının kitap sayısına en yakın tespit edilen yığını eşle.
-    #    (2. aşamada bunun yerine sırt yazısı OCR'ı gelecek.)
     book_idx = [i for i in by_prompt.get("book", []) if i not in used]
     groups = [[book_idx[j] for j in g] for g in group_stacks([boxes[i] for i in book_idx])]
     for st in stacks:
@@ -235,7 +238,17 @@ def _process(session, obs: Observation) -> None:
             sg.detail = {**sg.detail, "stack_position": member.position, "stack_size": size}
             sightings.append(sg)
 
-    _ask_vlm(work_img, uncertain, anchor_boxes, anchor_by_id)  # kutular work_img koordinatında
+    # 4) Her iki VLM yolu aynı boşaltma sınırından geçer. Bundan sonra Vision çağrılmaz.
+    if s.vlm_enabled and anchor_boxes and (uncertain or books):
+        v.unload()
+        _ask_vlm(work_img, uncertain, anchor_boxes, anchor_by_id)
+        known = {sg.item_id for sg in sightings if sg.relation is not None}
+        catalog = [(it.id, [it.name, *it.aliases]) for it in books if it.id not in known]
+        if catalog:
+            book_boxes = [(boxes[i], d.conf) for i, d in enumerate(dets) if d.prompt in ("book", "books")]
+            sightings.extend(_read_book_spines(
+                image, work_img, obs, catalog, stacks, book_boxes, anchor_boxes, anchor_by_id, anchor_conf, depth, to_orig,
+            ))
     # Konumu bulunamayan tespitler kaydedilmez: "son görüldü" bilgisini "konumu belirsiz" ile ezerlerdi.
     # (CLAUDE.md: yanlış konum, hiç konum olmamasından kötü; belirsiz kayıt da önceki doğru konumu gölgeler.)
     located = [sg for sg in sightings if sg.relation is not None]
@@ -244,10 +257,57 @@ def _process(session, obs: Observation) -> None:
     session.add_all(located)
 
 
+def _read_book_spines(
+    image, work_img, obs, catalog, stacks, book_boxes, anchor_boxes, anchor_by_id, anchor_conf, depth, to_orig,
+) -> list[Sighting]:
+    """Vision boşaltıldıktan sonra aynı katalogla tüm bölgeleri oku, çelişen konumları ele."""
+    names = [variants[0] for _, variants in catalog if variants]
+    shelves = {aid: box for aid, box in anchor_boxes.items() if anchor_by_id[aid].shelf_levels}
+    found = []
+    for aid, shelf in shelves.items():
+        for level, band in shelf_band_boxes(shelf, anchor_by_id[aid].shelf_levels):
+            original = scale_box(band, to_orig)
+            # Dikey pay şeride zaten eklendi.
+            raw = read_book_spines(image, original, names, orientation="shelf", pad_frac=0)
+            for item_id in match_spine_titles(raw, catalog):
+                found.append(Sighting(
+                    item_id=item_id, observation_id=obs.id, anchor_id=aid, relation=Relation.inside,
+                    detail={"shelf_level": level, "source": "vlm_spine"},
+                    bbox=[original.x1, original.y1, original.x2, original.y2], confidence=anchor_conf[aid],
+                ))
+
+    outside = [(b, c) for b, c in book_boxes if not any(inside_shelf(b, sh) for sh in shelves.values())]
+    for region in merge_book_regions([b for b, _ in outside]):
+        region = with_depth(region, depth)
+        if any(inside_shelf(region, sh) for sh in shelves.values()):
+            continue
+        raw = read_book_spines(image, scale_box(region, to_orig), names, orientation="stack")
+        matched = match_spine_titles(raw, catalog)
+        if not matched:
+            continue
+        # Konum ve olası evet/hayır sorusu bütün yığın için ortaktır.
+        conf = max(c for b, c in outside if _overlap(b, region) > 0)
+        place = _locate(matched[0], obs, region, anchor_boxes, anchor_by_id, conf, depth, to_orig)
+        _ask_vlm(work_img, [(place, region, "stack of books")], anchor_boxes, anchor_by_id)
+        if place.relation != Relation.on:
+            continue
+        for pos, item_id in enumerate(matched, 1):
+            detail = {**place.detail, "source": "vlm_spine"}
+            if len(matched) >= 2:
+                detail.update(stack_position=pos, stack_size=len(matched))
+            memberships = [st.id for st in stacks if any(m.item_id == item_id for m in st.members)]
+            found.append(Sighting(
+                item_id=item_id, observation_id=obs.id, anchor_id=place.anchor_id, relation=place.relation,
+                detail=detail, stack_id=memberships[0] if len(memberships) == 1 else None,
+                bbox=place.bbox, confidence=place.confidence,
+            ))
+
+    counts = Counter(sg.item_id for sg in found)
+    return [sg for sg in found if counts[sg.item_id] == 1]
+
+
 def _ask_vlm(image, uncertain, anchor_boxes, anchor_by_id) -> None:
-    """Geometri 'üstünde' demediyse ve eşya bir çapayla 2B'de örtüşüyorsa yerel VLM'e sor.
-    Önce bu worker'ın GPU modelleri boşaltılır: VLM (Ollama) ile aynı anda 8 GB'a sığmasınlar."""
-    s = get_settings()
+    """Vision boşaltıldıktan sonra belirsiz ve örtüşen nesneleri yerel VLM'e sor."""
     todo = []
     for sg, box, item_prompt in uncertain:
         if sg.relation in (Relation.on, Relation.inside):
@@ -257,9 +317,6 @@ def _ask_vlm(image, uncertain, anchor_boxes, anchor_by_id) -> None:
             if not a.shelf_levels and vlm_candidate(box, abox):
                 todo.append((sg, box, item_prompt, aid, prompt_list(a.detector_prompt)[0]))
                 break
-    if not todo or not s.vlm_enabled:
-        return
-    vision().unload()
     for sg, box, item_prompt, aid, anchor_prompt in todo:
         answer = ask_on(image, box, item_prompt, anchor_prompt)
         log.warning("VLM: %s / %s -> %s", item_prompt, anchor_prompt, answer)

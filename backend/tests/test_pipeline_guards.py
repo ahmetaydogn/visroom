@@ -137,6 +137,8 @@ def shelf_scene(db_session, tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "unload_ollama_if_loaded", mock.Mock(return_value=[]))
     monkeypatch.setattr(pipeline, "ask_on", mock.Mock(side_effect=AssertionError("VLM'e sorulmamalı")))
 
+    monkeypatch.setattr(pipeline, "read_book_spines", mock.Mock(return_value=[]))
+
     def make_stack(titles):
         stack = Stack(name="yığın")
         db_session.add(stack)
@@ -169,6 +171,7 @@ def test_book_stack_matching_count_saves_positions(shelf_scene):
         assert sg.detail["shelf_level"] == 1
     # üstteki kitap üstteki kutuya eşlendi (y küçük = yukarıda)
     assert rows[top.id].bbox[1] == BOOKS[1].y1 and rows[bottom.id].bbox[1] == BOOKS[0].y1
+    pipeline.read_book_spines.assert_not_called()
 
 
 def test_book_stack_count_mismatch_saves_nothing(shelf_scene):
@@ -177,6 +180,89 @@ def test_book_stack_count_mismatch_saves_nothing(shelf_scene):
     pipeline._process(session, obs)
     session.commit()
     assert session.query(Sighting).filter(Sighting.observation_id == obs.id).count() == 0
+
+
+def test_shelf_spines_after_unload_in_original_coordinates(shelf_scene, monkeypatch):
+    session, obs, shelf, _ = shelf_scene
+    item = Item(name="Oblomov", detector_prompt="book", aliases=["Gonçarov"])
+    session.add(item)
+    session.commit()
+    monkeypatch.setattr(pipeline.get_settings(), "max_image_side", 225)
+    v = pipeline.vision()
+    v.detect.side_effect = lambda img, prompts: (
+        [Detection("bookshelf", Box(0, 0, 100, 200), 0.9)] if "bookshelf" in prompts else []
+    )
+
+    def read(image, box, names, **kwargs):
+        v.unload.assert_called_once()
+        assert image.size == (300, 450) and box.x2 == 200
+        assert kwargs == {"orientation": "shelf", "pad_frac": 0}
+        assert names == ["Oblomov"]
+        return ["Gonçarov"] if box.y1 == 192 else []
+
+    pipeline.read_book_spines.side_effect = read
+    pipeline._process(session, obs)
+    session.commit()
+    sg = session.query(Sighting).one()
+    assert (sg.item_id, sg.relation, sg.anchor_id) == (item.id, Relation.inside, shelf.id)
+    assert sg.detail == {"shelf_level": 2, "source": "vlm_spine"}
+    assert sg.bbox == [0, 192, 200, 308]
+    assert pipeline.read_book_spines.call_count == 4
+
+
+def test_ambiguous_shelf_spines_skipped(shelf_scene):
+    session, obs, _, make_stack = shelf_scene
+    make_stack(["Oblomov", "Devlet", "Beyaz Geceler"])
+    pipeline.read_book_spines.side_effect = [["Devlet"], ["Devlet"], [], []]
+    pipeline._process(session, obs)
+    session.commit()
+    assert session.query(Sighting).count() == 0
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_spines_on_desk(shelf_scene, monkeypatch, enabled):
+    session, obs, desk, make_stack = shelf_scene
+    desk.shelf_levels, desk.detector_prompt = None, "desk"
+    stack, (bottom, top) = make_stack(["Devlet", "Oblomov"])
+    monkeypatch.setattr(pipeline.get_settings(), "vlm_enabled", enabled)
+    v = pipeline.vision()
+    v.detect.side_effect = lambda img, prompts: (
+        [Detection("desk", DESK, 0.9), Detection("books", PHONE, 0.5)] if "desk" in prompts else []
+    )
+    pipeline.read_book_spines.return_value = ["Oblomov", "Devlet", "Uydurma"]
+    pipeline._process(session, obs)
+    session.commit()
+    assert {"book", "books"} <= set(v.detect.call_args_list[0].args[1])
+    if not enabled:
+        pipeline.read_book_spines.assert_not_called()
+        assert session.query(Sighting).count() == 0
+        return
+    v.unload.assert_called_once()
+    pipeline.read_book_spines.assert_called_once()
+    rows = {sg.item_id: sg for sg in session.query(Sighting)}
+    assert set(rows) == {bottom.id, top.id}
+    for pos, item in enumerate((top, bottom), 1):
+        sg = rows[item.id]
+        assert (sg.anchor_id, sg.relation, sg.stack_id) == (desk.id, Relation.on, stack.id)
+        assert sg.detail == {"stack_position": pos, "stack_size": 2, "source": "vlm_spine"}
+
+
+@pytest.mark.parametrize("answer", [True, False])
+def test_stack_needs_confirmed_support(shelf_scene, monkeypatch, answer):
+    session, obs, desk, make_stack = shelf_scene
+    desk.shelf_levels, desk.detector_prompt = None, "desk"
+    make_stack(["Devlet", "Oblomov"])
+    v = pipeline.vision()
+    v.detect.side_effect = lambda img, prompts: (
+        [Detection("desk", DESK, 0.9), Detection("books", Box(10, 50, 40, 95), 0.5)]
+        if "desk" in prompts else []
+    )
+    monkeypatch.setattr(pipeline, "ask_on", mock.Mock(return_value=answer))
+    pipeline.read_book_spines.return_value = ["Devlet", "Oblomov"]
+    pipeline._process(session, obs)
+    session.commit()
+    pipeline.ask_on.assert_called_once()
+    assert session.query(Sighting).count() == (2 if answer else 0)
 
 
 # --- O8: gpu_lock kendi açtığı Redis istemcisini kapatır ---

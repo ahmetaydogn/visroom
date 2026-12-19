@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from difflib import SequenceMatcher
 
 _TR = str.maketrans({"I": "ı", "İ": "i"})
 
@@ -14,6 +15,39 @@ def normalize(text: str) -> str:
 
 def tokens(text: str) -> list[str]:
     return [t for t in normalize(text).split() if t]
+
+
+def match_spine_titles(
+    raw_titles: list[str], catalog: list[tuple[int, list[str]]], min_ratio: float = 0.72,
+) -> list[int]:
+    """Sırtları okuma sırasında eşleştir. Aynı kitabın takma adları birbirine rakip olmaz."""
+    choices = []
+    for item_id, names in catalog:
+        for name in names:
+            words = tokens(name)
+            title = " ".join(words)
+            if len(title) >= 2:
+                choices.append((item_id, title, sorted(words)))
+
+    matched = []
+    for raw in raw_titles:
+        words = tokens(raw)
+        title = " ".join(words)
+        if len(title) < 2:
+            continue
+        ordered = sorted(words)
+        best, winners = min_ratio, set()
+        for item_id, name, name_words in choices:
+            score = 1.0 if ordered == name_words else SequenceMatcher(None, title, name).ratio()
+            if score > best:
+                best, winners = score, {item_id}
+            elif score == best:
+                winners.add(item_id)
+        if len(winners) == 1:
+            item_id = winners.pop()
+            if item_id not in matched:
+                matched.append(item_id)
+    return matched
 
 
 _SOFTEN = {"k": "ğ", "t": "d", "p": "b", "ç": "c"}

@@ -97,8 +97,9 @@ curl -X POST localhost:8000/ask -H 'Content-Type: application/json' -d '{"questi
   Şu an: oda seti 13/13; 9 farklı masanın yakın çekimleri geometriyle %56, geometri + VLM ile %84 (27/32).
   Dokunulmamış test seti (`data/test1`, başka bir oda, 8 foto, ayar yapılmadan): konum 15/17 (%88); 2 hata da masanın
   hiç tespit edilmediği fotoğrafta (hutch'lı masa önden "shelf" görünüyor). Tespit: mikrofon 0/6 (hiçbir istemle).
-  Kitaplık tespiti zayıf, raf/yığın kuralları henüz gerçek fotoğrafta denenmedi.
-- [ ] **Aşama 2:** Kitap sırtı OCR (PaddleOCR veya yerel VLM) ile kitapları adından tanımak.
+- [x] **Aşama 2:** Yerel Qwen3-VL ile raf şeritlerinde ve yığınlarda kayıtlı kitapları sırt yazısından tanımak.
+  - [x] Raf katını ve yığın sırasını ölçmek. `python -m app.degerlendir_kitaplik /data/kitaplik [--no-draw]`
+    komutu `beklenen.json` etiketlerini okur, veritabanına yazmadan `kitaplik_ozet.json` ve çizimleri üretir.
   - [x] Emin olunmayan "üstünde" ilişkilerinde yerel VLM'e (Qwen3-VL 4B, Ollama) danışmak.
 - [ ] **Aşama 3:** Ses: faster-whisper ile "bu benim termosum, masamın üstünde" ve "termosum nerede" sesli komutları.
 - [ ] **Aşama 4:** Video: ffmpeg ile anahtar kareler, ByteTrack ile aynı nesneyi tekrar saymamak.

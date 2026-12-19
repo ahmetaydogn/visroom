@@ -583,6 +583,44 @@ def shelf_level(obj: Box, shelf: Box, levels: int) -> int:
     return int(rel * levels) + 1
 
 
+def shelf_band_boxes(shelf: Box, levels: int, pad_frac: float = 0.08) -> list[tuple[int, Box]]:
+    """Alttan başlayarak raf şeritlerini çıkar. Dikey pay kitaplığın dışına taşmaz."""
+    if levels < 1:
+        raise ValueError("levels >= 1 olmalı")
+    height = shelf.h / levels
+    pad = height * pad_frac
+    bands = []
+    for level in range(1, levels + 1):
+        top = max(shelf.y1, shelf.y2 - level * height - pad)
+        bottom = min(shelf.y2, shelf.y2 - (level - 1) * height + pad)
+        bands.append((level, Box(shelf.x1, top, shelf.x2, bottom)))
+    return bands
+
+
+def merge_book_regions(boxes: list[Box], gap_frac: float = 0.25) -> list[Box]:
+    """Komşuluğu kapsayıcı kutudan değil, özgün kutu çiftlerinden hesapla."""
+    def adjacent(a: Box, b: Box) -> bool:
+        gap = gap_frac * max(min(a.w, a.h), min(b.w, b.h))
+        dx = max(a.x1 - b.x2, b.x1 - a.x2, 0.0)
+        dy = max(a.y1 - b.y2, b.y1 - a.y2, 0.0)
+        return max(dx, dy) <= gap
+
+    remaining = set(range(len(boxes)))
+    regions = []
+    while remaining:
+        pending = [remaining.pop()]
+        group = []
+        while pending:
+            box = boxes[pending.pop()]
+            group.append(box)
+            connected = {i for i in remaining if adjacent(box, boxes[i])}
+            remaining -= connected
+            pending.extend(connected)
+        regions.append(Box(min(b.x1 for b in group), min(b.y1 for b in group),
+                           max(b.x2 for b in group), max(b.y2 for b in group)))
+    return sorted(regions, key=lambda b: (b.y1, b.x1, b.y2, b.x2))
+
+
 def stack_order(boxes: list[Box]) -> list[int]:
     """Üst üste duran kutuları üstten alta sırala. Dönen liste: indeksler, ilk eleman en üstteki."""
     return sorted(range(len(boxes)), key=lambda i: boxes[i].cy)

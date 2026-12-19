@@ -69,6 +69,7 @@ docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /da
 # Eşik AYARLAYAN araçtır: dokunulmamış setleri (test1, test2, test_coklu_aci, test_odalar) verme.
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir_esya /data/benim_esyam/stanley_termos \
     --prompts "thermos, bottle, water bottle" --neg /data/daginik_masalar --neg /data/pc_setup [--no-draw]
+docker compose exec -w /root/.cache/weights worker python -m app.degerlendir_kitaplik /data/kitaplik [--no-draw]
 # Keşif: beklenen.json'u olmayan klasörü DB'ye yazmadan tara -> kesif_ozet.json, beklenen_taslak.json, kesif_gorsel/
 docker compose exec -w /root/.cache/weights worker python -m app.kesfet /data/daginik_masalar [--limit 10] [--vlm] [--ciz-hepsi]
 docker compose exec -w /root/.cache/weights worker python -m app.kesfet /data/odalar --oda [--limit 15] [--vlm] [--ciz-hepsi]
