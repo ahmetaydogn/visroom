@@ -60,6 +60,15 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
 - `backend/app/whereabouts.py`: son görüldü / en sık görüldü sorguları ve LLM'e giden olgu metni.
 - `backend/app/llm.py`: önce veritabanından olguları getir, sonra küçük yerel LLM'e cümle kurdur. LLM olguda olmayanı uydurmamalı.
 - `backend/app/worker/`: GPU işleri (`vision.py` modeller, `pipeline.py` akış, `matching.py` eşleştirme).
+- `backend/app/worker/speech.py` Türkçe sesi yerel `faster-whisper medium` ile yazıya döker.
+  Yalnızca worker `EXTRAS="[vision,speech]"` ile kurulur. Model `visroom:gpu_lock` altında çalışır.
+  CUDA öncesi Ollama boşaltılır, iş sonunda Whisper bellekten çıkarılır. Otomatik seçimde CUDA
+  `int8_float16` için yaklaşık 2 GB VRAM planlanır. CUDA yoksa veya çalışma hatası verirse CPU `int8` kullanılır.
+  Ağırlıklar kalıcı `/root/.cache/whisper` klasöründedir.
+- `POST /voice/ask` metni `llm.answer` ile yanıtlar. `POST /voice/note` kayıtlı tek eşya, oda, çapa ve ilişki
+  belirlenirse `ObservationSource.voice` ile konum ekler. Oda seçiminde `room_id`, söylenen oda adı,
+  çapaların işaret ettiği tek oda ve kayıtlı tek oda sırasıyla değerlendirilir. API geçici ses dosyasını
+  hata ve zaman aşımı dahil her durumda siler. Web arayüzü mikrofon veya ses dosyası kabul eder.
 - `web/index.html`: tek dosyalık arayüz, FastAPI `/` adresinden sunar.
 
 ## Komutlar
@@ -117,3 +126,5 @@ docker compose exec -w /root/.cache/weights worker python -m app.kesfet /data/od
 
 ## Yol haritası
 README.md'deki "Yol haritası" bölümüne bak ve aşama bitince işaretle.
+
+- [x] **Aşama 3 (Ses)** — Görev 3.1 ve 3.2 tamamlandı. Yerel sesli soru ve konum notu destekleniyor.

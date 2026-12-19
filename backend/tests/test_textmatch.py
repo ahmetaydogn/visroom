@@ -1,3 +1,5 @@
+import pytest
+
 from app.textmatch import find_items, parse_relation, parse_shelf_level
 
 ITEMS = [(1, ["termos"]), (2, ["Karamazov Kardeşler", "karamazov"]), (3, ["Devlet"]), (4, ["İnce Memed"])]
@@ -25,6 +27,26 @@ def test_relation_and_shelf():
     assert parse_shelf_level("en üst rafta", 5) == 5
     assert parse_shelf_level("üstten 2. rafta", 5) == 4
     assert parse_shelf_level("masanın üstünde", 5) is None
+
+
+@pytest.mark.parametrize("text,levels,expected", [
+    ("kitaplığın alttan ikinci rafına koydum", 5, 2),
+    ("üstten üçüncü rafta", 5, 3),
+    ("birinci rafta", None, 1),
+    ("ilk rafta", 5, 1),
+    ("dördüncü rafta", 5, 4),
+    ("BEŞİNCİ RAFTA", 5, 5),
+    ("üstten altıncı raf", 8, 3),
+    ("yedinci rafta", 10, 7),
+    ("rafların sekizincisinde", 10, 8),
+    ("dokuzuncu raf", 10, 9),
+    ("üstten onuncu raf", 5, 1),
+    ("ikinci kitabı alttan 3. rafa koydum", 5, 3),
+    ("ikinci kitabı aldım", 5, None),
+    ("kitaplığın rafında", 5, None),
+])
+def test_shelf_ordinal_words(text, levels, expected):
+    assert parse_shelf_level(text, levels) == expected
 
 
 def test_possessive_compound_names():

@@ -3,7 +3,7 @@
 Oda fotoğraflarından önemli eşyaları tanıyıp **en son nerede** ve **en sık nerede** görüldüklerini kaydeden,
 sonra "termosum nerede?" sorusuna doğal Türkçe cevap veren yerel bir sistem.
 
-> Her şey senin bilgisayarında çalışır. Fotoğraflar hiçbir bulut servisine gönderilmez.
+> Her şey senin bilgisayarında çalışır. Fotoğraflar ve ses kayıtları bulut servislerine gönderilmez.
 > Hedef donanım: RTX 4060 (8 GB VRAM).
 
 ## Nasıl çalışır
@@ -33,7 +33,7 @@ Temel kavramlar:
 | Çapa (anchor) | çalışma masası (`desk`), kitaplık (`bookshelf`, 5 raf) | Konumların anlatıldığı sabit eşyalar. Her oda için bir kez tanımlanır. |
 | Eşya (item) | termos (`thermos`) | Takip edilen eşya. Referans fotoğrafı varsa aynı türden başka eşyalardan ayırt edilir. |
 | Yığın (stack) | 1. Oblomov, 2. Devlet, ... | Kitap yığını. 1 = en üstteki. |
-| Görülme (sighting) | termos, masa, üstünde, 14:05 | Her fotoğraf veya elle bildirim bir kayıt ekler. |
+| Görülme (sighting) | termos, masa, üstünde, 14:05 | Fotoğraftan, elle bildirimden veya sesli konum notundan oluşturulur. |
 
 ## Çalıştırma
 
@@ -54,15 +54,40 @@ Veritabanını sıfırlarken `docker compose down -v` **kullanmayın**: model ö
 
 İlk fotoğrafta YOLOE-26 ağırlıkları ve metin kodlayıcısı, DINOv2 ve Depth Anything modelleri indirilir (bir kez).
 
+### Sesli soru ve konum notu
+
+Web arayüzünün 5. bölümünde **Mikrofonla sor** veya **Sesli konum notu** düğmesine basın.
+Konuşmanız bitince aynı düğmeye tekrar basın. Mikrofon kapanır ve algılanan metin sonuçla birlikte gösterilir.
+Mikrofon yerine en fazla 20 MB boyutunda WAV, MP3, M4A, OGG, WebM, FLAC, Opus, AAC veya MP4 dosyası seçebilirsiniz.
+
+- `POST /voice/ask` ile “Termosum nerede?” gibi bir soru mevcut `/ask` akışında yanıtlanır.
+- `POST /voice/note` ile “Termosum çalışma masasının üstünde” gibi bir bildirim kayıtlı eşyanın konumunu günceller.
+  Web arayüzü 1. bölümde seçilen odayı gönderir. API'de `room_id` verilmezse önce oda adına, sonra çapanın
+  bulunduğu odaya bakılır. Tek oda varsa o kullanılır. Eşya, oda, çapa veya ilişki belirlenemezse
+  API 422 döndürür ve kayıt oluşturmaz.
+
+API ses dosyasını geçici olarak kaydeder ve Redis kuyruğuna yalnızca dosya yolunu gönderir.
+Yalnızca worker imajı `EXTRAS="[vision,speech]"` ile kurulur. `backend/app/worker/speech.py`,
+`faster-whisper medium` modelini `visroom:gpu_lock` altında Türkçe için çalıştırır. CUDA öncesi yüklü
+Ollama modeli boşaltılır. Otomatik seçimde GPU'da `int8_float16`, CUDA yoksa veya çalıştırma hatası
+olursa CPU'da `int8` kullanılır. İş bitince model bellekten boşaltılır. API başarı, hata ve zaman aşımında
+geçici dosyayı siler.
+
+İlk kullanımda model kalıcı `models` birimindeki `/root/.cache/whisper` klasörüne indirilir.
+İlk indirme veya kuyruk beklemesi API'nin varsayılan 120 saniyelik süresini aşarsa tekrar deneyin.
+Bekleme süresini `.env` içindeki `WHISPER_TIMEOUT` ile saniye cinsinden ayarlayabilirsiniz.
+
 ### Docker olmadan geliştirme
 
 ```bash
 cd backend
 python -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev,vision]"
+pip install -e ".[dev]"      # API ve testler
 pytest                       # GPU ve veritabanı gerektirmeyen testler
 uvicorn app.main:app --reload
-rq worker visroom            # ayrı terminalde
+# Ayrı terminalde, worker ortamında
+pip install -e ".[vision,speech]"
+rq worker visroom
 ```
 
 ## Örnek akış
@@ -87,6 +112,10 @@ curl -X POST localhost:8000/observations -F room_id=1 -F image=@oda.jpg
 
 # Soru
 curl -X POST localhost:8000/ask -H 'Content-Type: application/json' -d '{"question":"Karamazov Kardeşler nerede?"}'
+
+# Sesli soru ve sesli konum notu
+curl -X POST localhost:8000/voice/ask -F audio=@soru.webm
+curl -X POST localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 ```
 
 ## Yol haritası
@@ -111,7 +140,7 @@ curl -X POST localhost:8000/ask -H 'Content-Type: application/json' -d '{"questi
     ayrılmış 3 gönderiden 20 fotoğraf içerir. Geliştirme setiyle ortak gönderi yoktur. Yalnızca son
     genelleme ölçümünde kullanılır (bkz. `data/test_kitaplik/_DOKUNMA.txt`).
   - [x] Emin olunmayan "üstünde" ilişkilerinde yerel VLM'e (Qwen3-VL 4B, Ollama) danışmak.
-- [ ] **Aşama 3:** Ses: faster-whisper ile "bu benim termosum, masamın üstünde" ve "termosum nerede" sesli komutları.
+- [x] **Aşama 3 (Ses)** — Yerel Türkçe konuşma tanıma, mikrofon veya dosyayla soru sorma ve konum notu ekleme.
 - [ ] **Aşama 4:** Video: ffmpeg ile anahtar kareler, ByteTrack ile aynı nesneyi tekrar saymamak.
 - [ ] **Aşama 5:** Toplanan fotoğraflarla kendi YOLO modelini ince ayar (fine-tune) etmek.
 - [ ] **Aşama 6:** Mobil uygulama (aynı API üzerine).

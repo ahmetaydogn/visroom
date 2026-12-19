@@ -152,6 +152,12 @@ def parse_relation(text: str) -> str | None:
     return None
 
 
+_ORDINALS = {
+    "ilk": 1, "birinci": 1, "ikinci": 2, "üçüncü": 3, "dördüncü": 4, "beşinci": 5,
+    "altıncı": 6, "yedinci": 7, "sekizinci": 8, "dokuzuncu": 9, "onuncu": 10,
+}
+
+
 def parse_shelf_level(text: str, levels: int | None) -> int | None:
     """Raf katını alttan sayarak döndür: 'en alt raf' -> 1, 'en üst raf' -> levels, 'alttan 2. raf' -> 2,
     'üstten 2. raf' -> levels - 1. Raf geçmiyorsa None."""
@@ -159,17 +165,21 @@ def parse_shelf_level(text: str, levels: int | None) -> int | None:
     if not any(t.startswith("raf") for t in toks):
         return None
     norm = " ".join(toks)
-    if "en alt" in norm:
+    # "Üstten altıncı" içindeki "en alt" ayrı bir sözcükle başlamaz.
+    if re.search(r"\ben alt", norm):
         return 1
-    if "en üst" in norm and levels:
+    if levels and re.search(r"\ben üst", norm):
         return levels
     m = re.search(r"(\d+)", text)
     if m:
         n = int(m.group(1))
-        if "üstten" in toks and levels:
-            return max(1, levels - n + 1)
-        return n
-    return None
+    else:
+        n = next((value for t in toks for word, value in _ORDINALS.items() if t.startswith(word)), None)
+        if n is None:
+            return None
+    if "üstten" in toks and levels:
+        return max(1, levels - n + 1)
+    return n
 
 
 def prompt_list(text: str) -> list[str]:

@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -20,10 +21,10 @@ from .models import (
 )
 from .schemas import (
     AnchorIn, AnchorOut, AskIn, AskOut, ItemOut, ItemReferenceOut, ManualSightingIn, ObservationOut, PlaceOut, RoomIn,
-    RoomOut, StackIn, StackOut, WhereaboutsOut,
+    RoomOut, StackIn, StackOut, VoiceAskOut, VoiceNoteOut, WhereaboutsOut,
 )
 from .spatial import describe
-from .textmatch import find_items, normalize, parse_relation, parse_shelf_level, tokens
+from .textmatch import find_items, first_mention, normalize, parse_relation, parse_shelf_level, tokens
 from .whereabouts import last_seen, most_frequent
 
 @asynccontextmanager
@@ -45,18 +46,42 @@ def index() -> FileResponse:
 
 
 ALLOWED_UPLOAD_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"})
+ALLOWED_AUDIO_SUFFIXES = frozenset({".wav", ".mp3", ".m4a", ".ogg", ".webm", ".flac", ".opus", ".aac", ".mp4"})
+AUDIO_CONTENT_TYPES = {
+    "audio/webm": ".webm",
+    "audio/ogg": ".ogg",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/wave": ".wav",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/m4a": ".m4a",
+    "audio/flac": ".flac",
+    "audio/aac": ".aac",
+    "audio/opus": ".opus",
+}
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 _UPLOAD_CHUNK = 1024 * 1024
 
 
-def _save_upload(file: UploadFile, kind: str) -> str:
-    """Fotoğrafı diske yaz. Uzantı beyaz listede değilse 400, 20 MB'ı aşarsa 413.
-    Dosya parça parça okunur; dev bir dosya RAM'i doldurmaz, sınır aşılınca kısmi dosya silinir."""
+def _save_upload(
+    file: UploadFile, kind: str, allowed_suffixes: frozenset[str] = ALLOWED_UPLOAD_SUFFIXES,
+    content_types: dict[str, str] | None = None,
+) -> str:
+    """Dosyayı parça parça yaz. 20 MB aşılırsa veya yazma başarısız olursa kısmi dosyayı sil."""
     suffix = Path(file.filename or "").suffix.lower()
-    if suffix not in ALLOWED_UPLOAD_SUFFIXES:
-        raise HTTPException(
-            400, f"desteklenmeyen dosya türü: {suffix or '(uzantısız)'}; izinli: jpg, jpeg, png, webp, heic, heif"
-        )
+    # MediaRecorder uzantısız bir "blob" gönderebilir. Açık bir uzantıyı MIME türüyle değiştirme.
+    if not suffix and content_types:
+        mime = (file.content_type or "").split(";")[0].strip().lower()
+        suffix = content_types.get(mime, "")
+    if suffix not in allowed_suffixes:
+        if allowed_suffixes == ALLOWED_UPLOAD_SUFFIXES:
+            allowed = "jpg, jpeg, png, webp, heic, heif"
+        else:
+            allowed = ", ".join(sorted(ext.lstrip(".") for ext in allowed_suffixes))
+        raise HTTPException(400, f"desteklenmeyen dosya türü: {suffix or '(uzantısız)'}; izinli: {allowed}")
     path = Path(get_settings().media_dir) / kind / f"{uuid.uuid4().hex}{suffix}"
     path.parent.mkdir(parents=True, exist_ok=True)
     size = 0
@@ -71,6 +96,48 @@ def _save_upload(file: UploadFile, kind: str) -> str:
         path.unlink(missing_ok=True)
         raise
     return str(path)
+
+
+def _voice_prompt(db: Session, max_chars: int = 400) -> str | None:
+    """Whisper için kayıtlı adları ilk yazımlarını koruyarak ve bölmeden birleştir."""
+    def names() -> Iterator[str]:
+        for name, aliases in db.execute(select(Item.name, Item.aliases).order_by(Item.id)):
+            yield name
+            yield from aliases
+        yield from db.scalars(select(Anchor.name).order_by(Anchor.id))
+        yield from db.scalars(select(Room.name).order_by(Room.id))
+
+    seen: set[str] = set()
+    prompt = ""
+    for raw in names():
+        name = " ".join(raw.split())
+        key = " ".join(normalize(name).split())
+        if not key or key in seen:
+            continue
+        candidate = f"{prompt}, {name}" if prompt else name
+        if len(candidate) <= max_chars:
+            seen.add(key)
+            prompt = candidate
+            if len(prompt) == max_chars:
+                break
+    return prompt or None
+
+
+def _transcribe_upload(audio: UploadFile, db: Session | None = None) -> str:
+    path = _save_upload(audio, "voice", ALLOWED_AUDIO_SUFFIXES, AUDIO_CONTENT_TYPES)
+    try:
+        prompt = _voice_prompt(db) if db is not None else None
+        text = jobs.run_transcription(path, initial_prompt=prompt) if prompt else jobs.run_transcription(path)
+    except TimeoutError:
+        raise HTTPException(504, "ses işleme zaman aşımına uğradı") from None
+    except (RedisError, RuntimeError):
+        raise HTTPException(503, "ses işleme servisi şu an yanıt veremedi") from None
+    finally:
+        Path(path).unlink(missing_ok=True)
+    transcript = " ".join(text.split())
+    if not transcript:
+        raise HTTPException(400, "seste anlaşılır konuşma bulunamadı")
+    return transcript
 
 
 # --- odalar ve çapalar ---
@@ -195,8 +262,11 @@ def delete_reference(item_id: int, ref_id: int, db: Session = Depends(get_sessio
     return {"deleted": ref_id}
 
 
-def _manual_sighting(db: Session, item_id: int, body: ManualSightingIn, stack_detail: dict | None = None) -> Sighting:
-    """Elle bildirilen konum. Commit etmez; çağıran tek transaction'da commit eder. Oda yoksa 404."""
+def _manual_sighting(
+    db: Session, item_id: int, body: ManualSightingIn, stack_detail: dict | None = None, *,
+    source: ObservationSource = ObservationSource.manual,
+) -> Sighting:
+    """Elle veya sesle bildirilen konumu hazırla. İşlemi çağıran tamamlar. Oda yoksa 404."""
     if db.get(Room, body.room_id) is None:
         raise HTTPException(404, "oda yok")
     anchor_id, relation = body.anchor_id, body.relation
@@ -208,16 +278,24 @@ def _manual_sighting(db: Session, item_id: int, body: ManualSightingIn, stack_de
         relation = relation or parse_relation(body.text)
     detail = dict(stack_detail or {})
     # "Yanında", "YANINDA" da sayılır; "Ayan" gibi içinde "yan" geçen adlar sayılmaz.
-    if body.text and len(found) > 1 and parse_relation(body.text) and any(t.startswith("yan") for t in tokens(body.text)):
+    if body.text and len(found) > 1:
         names = {a.id: a.name for a in anchors}
-        detail["neighbors"] = [names[i] for i in found if i != anchor_id]
+        words = tokens(body.text)
+        has_neighbors = any(t.startswith("yan") for t in words)
+        if source == ObservationSource.voice:
+            # Tek bir "masa" sözü hem çalışma hem yemek masasına uyabilir. Kayıt sırası karar vermesin.
+            mentions = {first_mention(words, [names[i]]) for i in found}
+            if not has_neighbors or len(mentions) != len(found):
+                anchor_id = None
+        if has_neighbors and anchor_id is not None:
+            detail["neighbors"] = [names[i] for i in found if i != anchor_id]
     shelf = body.shelf_level
     if shelf is None and body.text:
         anchor = db.get(Anchor, anchor_id) if anchor_id else None
         shelf = parse_shelf_level(body.text, anchor.shelf_levels if anchor else None)
     if shelf:
         detail["shelf_level"] = shelf
-    obs = Observation(room_id=body.room_id, source=ObservationSource.manual, status="done")
+    obs = Observation(room_id=body.room_id, source=source, status="done")
     db.add(obs)
     db.flush()
     sg = Sighting(
@@ -334,3 +412,56 @@ def observation_sightings(obs_id: int, db: Session = Depends(get_session)):
 @app.post("/ask", response_model=AskOut)
 def ask(body: AskIn, db: Session = Depends(get_session)):
     return llm.answer(db, body.question)
+
+
+@app.post("/voice/ask", response_model=VoiceAskOut)
+def voice_ask(audio: UploadFile = File(...), db: Session = Depends(get_session)):
+    transcript = _transcribe_upload(audio, db)
+    res = AskOut.model_validate(llm.answer(db, transcript), from_attributes=True)
+    return VoiceAskOut(transcript=transcript, answer=res.answer, items=res.items, facts=res.facts)
+
+
+def _infer_voice_room(db: Session, transcript: str) -> int:
+    rooms = db.scalars(select(Room)).all()
+    matched_rooms = find_items(transcript, [(r.id, [r.name]) for r in rooms])
+    if len(matched_rooms) == 1:
+        return matched_rooms[0]
+
+    anchors = db.scalars(select(Anchor)).all()
+    matched_anchors = find_items(transcript, [(a.id, [a.name]) for a in anchors])
+    room_ids = {a.room_id for a in anchors if a.id in matched_anchors}
+    if len(room_ids) == 1:
+        return room_ids.pop()
+    if len(rooms) == 1:
+        return rooms[0].id
+    raise HTTPException(422, f"hangi oda olduğu anlaşılamadı; oda seçin veya oda adını söyleyin: {transcript}")
+
+
+@app.post("/voice/note", response_model=VoiceNoteOut)
+def voice_note(
+    audio: UploadFile = File(...), room_id: int | None = Form(None), db: Session = Depends(get_session),
+):
+    transcript = _transcribe_upload(audio, db)
+    items = db.scalars(select(Item)).all()
+    matched_items = find_items(transcript, [(it.id, [it.name, *it.aliases]) for it in items])
+    if not matched_items:
+        raise HTTPException(422, f"seste kayıtlı bir eşya bulunamadı: {transcript}")
+    if len(matched_items) > 1:
+        raise HTTPException(422, f"birden çok eşya eşleşti, hangisi olduğu belirsiz: {transcript}")
+    item = db.get(Item, matched_items[0])
+
+    # Elle bildirimle aynı oda kontrolü ve konum ayrıştırması kullanılır.
+    resolved_room_id = room_id if room_id is not None else _infer_voice_room(db, transcript)
+    sg = _manual_sighting(
+        db, item.id, ManualSightingIn(room_id=resolved_room_id, text=transcript), source=ObservationSource.voice,
+    )
+    if sg.anchor_id is None or sg.relation is None:
+        db.rollback()
+        raise HTTPException(422, f"cümlede çapa veya konum ilişkisi anlaşılamadı: {transcript}")
+    db.commit()
+    anchor = db.get(Anchor, sg.anchor_id)
+    return VoiceNoteOut(
+        transcript=transcript, sighting_id=sg.id, item_id=item.id, item_name=item.name,
+        room_id=resolved_room_id, anchor_id=sg.anchor_id, anchor_name=anchor.name,
+        relation=sg.relation, detail=sg.detail, text=describe(sg.relation, anchor.name, sg.detail),
+    )

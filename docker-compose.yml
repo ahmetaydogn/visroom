@@ -46,7 +46,7 @@ services:
   worker:
     build:
       context: ./backend
-      args: { EXTRAS: "[vision]" }
+      args: { EXTRAS: "[vision,speech]" }
     # Çalışma klasörü kalıcı volume'da: ultralytics ağırlıkları (YOLOE, MobileCLIP) buraya iner, bir kez.
     # --path /srv: uygulama kodu orada.
     working_dir: /root/.cache/weights
@@ -57,6 +57,7 @@ services:
     environment:
       PYTHONPATH: /srv
       HF_HUB_DISABLE_TELEMETRY: "1"
+      HF_HUB_DISABLE_XET: "1"
       YOLO_VERBOSE: "false"
     volumes:
       - ./backend/app:/srv/app

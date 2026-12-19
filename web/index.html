@@ -17,6 +17,13 @@
   #itemRefs { list-style: none; padding: 0; margin: .4rem 0 }
   #itemRefs button { margin-left: .6rem }
   .answer { font-size: 1.15rem; }
+  #voice { border-top: 1px solid #ddd; margin-top: .8rem; padding-top: .3rem }
+  #voice p { margin: .4rem 0; font-size: .95rem; color: #555 }
+  #voiceFile { box-sizing: border-box; max-width: 100%; padding-left: 0 }
+  #voice button[aria-pressed=true] { background: #a02323; color: white; border-color: #a02323 }
+  #voice button:disabled { cursor: default }
+  #transcript, #answer { overflow-wrap: anywhere }
+  #transcript:empty, #answer:empty { display: none }
 </style>
 </head>
 <body>
@@ -65,10 +72,24 @@
 </section>
 
 <section>
-  <h2>5. Sor</h2>
+  <h2>5. Soru sor veya sesli konum notu ekle</h2>
   <input id="question" type="text" placeholder="Termosum nerede?" onkeydown="if(event.key==='Enter')ask()">
-  <button onclick="ask()">Sor</button>
-  <p class="answer" id="answer"></p>
+  <button id="askText" onclick="ask()">Sor</button>
+  <div id="voice">
+    <h3>Mikrofon</h3>
+    <p>Kaydı bitirip göndermek için aynı düğmeye tekrar basın. Konum notu için önce 1. bölümden odayı seçin.</p>
+    <button id="recordAsk" aria-pressed="false">Mikrofonla sor</button>
+    <button id="recordNote" aria-pressed="false">Sesli konum notu</button>
+    <h3><label for="voiceFile">Ses dosyası (en fazla 20 MB)</label></h3>
+    <input id="voiceFile" type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm,.flac">
+    <div>
+      <button id="fileAsk">Ses dosyasını sor</button>
+      <button id="fileNote">Ses dosyasını not ekle</button>
+    </div>
+    <p id="voiceStatus" role="status"></p>
+  </div>
+  <p id="transcript"></p>
+  <p class="answer" id="answer" aria-live="polite"></p>
   <details><summary>Veritabanından gelen olgular</summary><pre id="facts"></pre></details>
 </section>
 
@@ -80,7 +101,7 @@ const log = x => $("log").textContent = typeof x === "string" ? x : JSON.stringi
 async function api(path, opts = {}) {
   const r = await fetch(path, opts);
   const body = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(body.detail ? JSON.stringify(body.detail) : r.status);
+  if (!r.ok) throw new Error(typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail || r.status));
   return body;
 }
 const json = body => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -88,7 +109,7 @@ const roomId = () => Number($("room").value);
 
 async function loadRooms() {
   const rooms = await api("/rooms");
-  // innerHTML yok: oda adı HTML olarak yorumlanmasın (XSS).
+  // Oda adını düz metin olarak göster.
   const select = $("room");
   select.replaceChildren(...rooms.map(r => {
     const opt = document.createElement("option");
@@ -122,7 +143,7 @@ async function createItem() {
   await loadItems(item.id);
 }
 
-// --- eşyanın referans fotoğrafları (innerHTML yok: XSS) ---
+// --- eşyanın referans fotoğrafları ---
 const itemId = () => Number($("itemSelect").value);
 let refTimer = null;
 
@@ -197,10 +218,104 @@ async function uploadPhoto() {
   }
 }
 async function ask() {
-  $("answer").textContent = "...";
-  const r = await api("/ask", json({ question: $("question").value }));
-  $("answer").textContent = r.answer; $("facts").textContent = r.facts;
+  if ($("askText").disabled) return;
+  setBusy(true);
+  if (canRecord) voiceStatus.textContent = "";
+  $("transcript").textContent = $("facts").textContent = "";
+  $("answer").textContent = "Yanıt hazırlanıyor…";
+  try {
+    const r = await api("/ask", json({ question: $("question").value }));
+    $("answer").textContent = r.answer;
+    $("facts").textContent = r.facts;
+  } catch (error) {
+    $("answer").textContent = error.message;
+  } finally {
+    setBusy(false);
+  }
 }
+
+const canRecord = !!(navigator.mediaDevices?.getUserMedia && window.MediaRecorder);
+const voiceStatus = $("voiceStatus");
+function setBusy(busy) {
+  for (const id of ["askText", "voiceFile", "fileAsk", "fileNote"]) $(id).disabled = busy;
+  $("recordAsk").disabled = $("recordNote").disabled = busy || !canRecord;
+}
+
+async function recordVoice(button) {
+  voiceStatus.textContent = "Mikrofon izni bekleniyor…";
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const label = button.textContent;
+  const start = button.onclick;
+  try {
+    const recorder = new MediaRecorder(stream);
+    const chunks = [];
+    await new Promise((resolve, reject) => {
+      recorder.ondataavailable = event => { if (event.data.size) chunks.push(event.data); };
+      recorder.onerror = () => reject(new Error("Ses kaydı kesildi."));
+      recorder.onstop = resolve;
+      recorder.start();
+      button.textContent = "Durdur ve gönder";
+      button.setAttribute("aria-pressed", "true");
+      button.onclick = () => {
+        button.disabled = true;
+        if (recorder.state !== "inactive") recorder.stop();
+      };
+      button.disabled = false;
+      voiceStatus.textContent = "Kayıt sürüyor…";
+    });
+    return new Blob(chunks, { type: chunks[0]?.type || recorder.mimeType });
+  } finally {
+    stream.getTracks().forEach(t => t.stop());
+    button.disabled = true;
+    button.onclick = start;
+    button.textContent = label;
+    button.setAttribute("aria-pressed", "false");
+  }
+}
+
+async function sendVoice(path, button = null) {
+  const file = $("voiceFile").files[0];
+  if (!button && !file) {
+    voiceStatus.textContent = "Önce bir ses dosyası seçin.";
+    return;
+  }
+  const room = roomId();
+  const note = path === "/voice/note";
+  setBusy(true);
+  $("transcript").textContent = $("answer").textContent = $("facts").textContent = "";
+  try {
+    let audio = file;
+    if (button) {
+      try {
+        audio = await recordVoice(button);
+      } catch {
+        voiceStatus.textContent = "Kayıt yapılamadı. Mikrofon iznini kontrol edin veya ses dosyası seçin.";
+        return;
+      }
+    }
+    if (!audio.size) throw new Error("Ses kaydı boş. Tekrar deneyin.");
+    if (audio.size > 20 * 1024 * 1024) throw new Error("Ses dosyası 20 MB sınırını aşıyor.");
+    const form = new FormData();
+    form.append("audio", audio);
+    if (note && room) form.append("room_id", room);
+    voiceStatus.textContent = "Ses bu bilgisayarda işleniyor…";
+    const r = await api(path, { method: "POST", body: form });
+    $("transcript").textContent = "Algılanan metin: " + r.transcript;
+    $("answer").textContent = note ? r.item_name + " — " + r.text : r.answer;
+    $("facts").textContent = r.facts || "";
+    voiceStatus.textContent = note ? "Konum notu kaydedildi." : "Yanıt hazır.";
+  } catch (error) {
+    voiceStatus.textContent = error instanceof TypeError ? "Ses servisine bağlanılamadı." : error.message;
+  } finally {
+    setBusy(false);
+  }
+}
+$("recordAsk").onclick = () => sendVoice("/voice/ask", $("recordAsk"));
+$("recordNote").onclick = () => sendVoice("/voice/note", $("recordNote"));
+$("fileAsk").onclick = () => sendVoice("/voice/ask");
+$("fileNote").onclick = () => sendVoice("/voice/note");
+setBusy(false);
+if (!canRecord) voiceStatus.textContent = "Bu tarayıcıda mikrofon kaydı desteklenmiyor. Ses dosyası seçebilirsiniz.";
 window.onerror = (m) => log(String(m));
 window.addEventListener("unhandledrejection", e => log(String(e.reason)));
 loadRooms();

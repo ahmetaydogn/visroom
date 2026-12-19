@@ -92,3 +92,20 @@ class AskOut(BaseModel):
     answer: str
     items: list[int]
     facts: str
+
+
+class VoiceAskOut(AskOut):
+    transcript: str
+
+
+class VoiceNoteOut(BaseModel):
+    transcript: str
+    sighting_id: int
+    item_id: int
+    item_name: str
+    room_id: int
+    anchor_id: int
+    anchor_name: str
+    relation: Relation
+    detail: dict
+    text: str

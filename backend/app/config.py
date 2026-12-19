@@ -19,6 +19,13 @@ class Settings(BaseSettings):
     # Geometri belirsiz kaldığında "masanın üstünde mi?" diye sorulan yerel görsel model (Ollama).
     vlm_model: str = "qwen3-vl:4b-instruct"
     vlm_enabled: bool = True
+    whisper_model: str = "medium"
+    whisper_language: str = "tr"
+    whisper_device: str = "auto"  # auto, cuda veya cpu
+    whisper_compute_type: str = "auto"  # auto, int8_float16, float16 veya int8
+    whisper_download_root: str = "/root/.cache/whisper"  # Kalıcı models biriminde.
+    whisper_beam_size: int = 5
+    whisper_timeout: float = 120.0  # API'nin ses sonucunu bekleme süresi (saniye).
     detector_weights: str = "yoloe-26s-seg.pt"
     embed_model: str = "facebook/dinov2-small"
     embed_dim: int = 384
