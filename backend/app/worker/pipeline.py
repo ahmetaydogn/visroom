@@ -4,21 +4,26 @@ from __future__ import annotations
 
 import logging
 from collections import Counter, defaultdict
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 
+import numpy as np
+from PIL import Image
 from sqlalchemy import select
 
-from ..config import get_settings
+from ..config import Settings, get_settings
 from ..db import SessionLocal
 from ..gpulock import gpu_lock, unload_ollama_if_loaded
-from ..models import Anchor, Item, ItemReference, Observation, Relation, Sighting, Stack
+from ..models import Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Sighting, Stack
 from ..spatial import (
     Box, best_anchor, group_stacks, inside_shelf, merge_book_regions, neighbors, select_anchor_parts,
     shelf_band_boxes, shelf_level, support_chain, vlm_candidate, x_overlap, y_overlap,
 )
 from ..textmatch import match_spine_titles, prompt_list, tokens
 from .matching import assign_greedy, compatible_item_costs, cosine_distance
-from .vision import Vision, crop, open_image, resize_for_inference, scale_box, select_shelf_with_fallback, with_depth
+from .video import consolidate_video_sightings, extract_keyframes, sharpness_score
+from .vision import (
+    Detection, Vision, crop, open_image, resize_for_inference, scale_box, select_shelf_with_fallback, with_depth,
+)
 from .vlm import ask_on, read_book_spines
 
 log = logging.getLogger("visroom.worker")
@@ -68,9 +73,13 @@ def process_observation(observation_id: int) -> None:
             log.warning("gözlem %s bulunamadı, işlem atlandı", observation_id)
             return
         # Kilit: api'deki /ask (Ollama LLM) ile aynı anda GPU kullanılmasın.
-        with gpu_lock():
+        is_video = obs.source == ObservationSource.video
+        with (gpu_lock(timeout=900) if is_video else gpu_lock()):
             try:
-                _process(session, obs)
+                if is_video:
+                    _process_video(session, obs)
+                else:
+                    _process(session, obs)
                 obs.status = "done"
             except Exception as e:  # iş düşse bile kaydı işaretle
                 session.rollback()
@@ -78,21 +87,48 @@ def process_observation(observation_id: int) -> None:
                 raise
             finally:
                 session.commit()
-                if s.unload_models_after_job:
+                if not is_video and s.unload_models_after_job:
                     vision().unload()
 
 
-def _process(session, obs: Observation) -> None:
-    """GPU kilidi altında çağrılır (process_observation). Modeller aşama aşama boşaltılır:
-    tespit → derinlik → gömme; aynı anda VRAM'de tek model kalır."""
-    s = get_settings()
-    v = vision()
-    image = open_image(obs.image_path)
-    # Tespit, derinlik, geometri ve konum doğrulama küçültülmüş görüntüde.
-    # DINOv2, kitap sırtları ve kaydedilen bbox orijinal görüntü koordinatlarında (to_orig).
-    work_img, scale = resize_for_inference(image, s.max_image_side)
-    to_orig = 1.0 / scale
+@dataclass
+class _Catalog:
+    """Gözlemin bütün karelerinde aynı kalan kayıtlar ve tespit istemleri."""
+    anchor_by_id: dict[int, Anchor]
+    anchors_by_prompt: dict[str, list[Anchor]]
+    stacks: list[Stack]
+    books: list[Item]
+    prompt_owners: Counter[str]
+    main_prompts: list[str]
+    support_only: list[str]
+    no_chain: set[str]
+    item_prompts: dict[int, set[str]]
+    refs: dict[int, list[list[float]]]
+    no_ref: list[Item]
+    no_ref_owners: Counter[str]
 
+
+@dataclass
+class _Frame:
+    """Tespit ve geometri işlenmiş görüntüde, kırpmalar ve kayıt kutuları orijinal ölçekte."""
+    image: Image.Image
+    work_img: Image.Image
+    to_orig: float
+    dets: list[Detection] = field(default_factory=list)
+    depth: np.ndarray | None = None
+    anchor_boxes: dict[int, Box] = field(default_factory=dict)
+    anchor_conf: dict[int, float] = field(default_factory=dict)
+    sightings: list[Sighting] = field(default_factory=list)
+    uncertain: list[tuple[Sighting, Box, str]] = field(default_factory=list)
+    book_boxes: list[tuple[Box, float]] = field(default_factory=list)
+
+    @classmethod
+    def prepare(cls, image: Image.Image, max_side: int) -> _Frame:
+        work_img, scale = resize_for_inference(image, max_side)
+        return cls(image, work_img, 1.0 / scale)
+
+
+def _prepare_catalog(session, obs: Observation, s: Settings) -> _Catalog:
     anchors = session.scalars(select(Anchor).where(Anchor.room_id == obs.room_id)).all()
     items = session.scalars(select(Item)).all()
     stacks = session.scalars(select(Stack)).all()
@@ -105,42 +141,54 @@ def _process(session, obs: Observation) -> None:
     prompts = set(prompt_owners)
     if stacks or books:
         prompts.update(("book", "books"))
-    # Ollama'da model duruyorsa (ör. az önceki soru, KEEP_ALIVE=2m) boşalt; yoksa ek istek yok.
-    unload_ollama_if_loaded(s.ollama_url)
     # Çeldiriciler (monitör, lamba) eşyalarla AYNI geçişte: monitör "laptop", lamba "microphone" kutusu olmasın.
     # Kullanıcının çapa/eşya istemiyle çakışanlar çeldirici sayılmaz (o istemin tespiti normal kullanılır).
     extra_distractors = {p for raw in s.distractor_prompts for p in prompt_list(raw)} - prompts
-    dets = v.detect(work_img, sorted(prompts | extra_distractors))
     # Destek zinciri istemleri AYRI geçişte: aynı sözlükte olurlarsa eşyaların tespitini çalarlar
     # (YOLOE her kutuya tek sınıf verir: şişe "bottle" olunca "water bottle" eşyası bulunamaz).
     support_only = sorted(set(s.support_prompts) - prompts - extra_distractors)
-    if support_only:
-        dets += v.detect(work_img, support_only)
-
-    # Yakın çekim yedeğini derinlik modelini yüklemeden, YOLOE hâlâ bellekteyken dene.
     anchors_by_prompt: dict[str, list[Anchor]] = defaultdict(list)
     for a in anchors:
         anchors_by_prompt[a.detector_prompt].append(a)
-    for prompt, group in anchors_by_prompt.items():
+    anchor_prompts = {p for a in anchors for p in prompt_list(a.detector_prompt)}
+    tracked = sorted((i for i in items if i.id not in stack_item_ids), key=lambda i: i.id)
+    item_prompts = {it.id: set(prompt_list(it.detector_prompt)) for it in tracked}
+    refs = {it.id: [list(r.embedding) for r in it.references if r.embedding is not None] for it in tracked}
+    refs = {item_id: embs for item_id, embs in refs.items() if embs}
+    no_ref = [it for it in tracked if it.id not in refs]
+    return _Catalog(
+        anchor_by_id={a.id: a for a in anchors}, anchors_by_prompt=anchors_by_prompt, stacks=stacks, books=books,
+        prompt_owners=prompt_owners, main_prompts=sorted(prompts | extra_distractors), support_only=support_only,
+        no_chain=anchor_prompts | extra_distractors, item_prompts=item_prompts, refs=refs, no_ref=no_ref,
+        no_ref_owners=Counter(p for it in no_ref for p in item_prompts[it.id]),
+    )
+
+
+def _detect_frame(v: Vision, frame: _Frame, catalog: _Catalog) -> None:
+    dets = v.detect(frame.work_img, catalog.main_prompts)
+    if catalog.support_only:
+        dets += v.detect(frame.work_img, catalog.support_only)
+
+    # Yakın çekim yedeğini derinlik modelini yüklemeden, YOLOE hâlâ bellekteyken dene.
+    for prompt, group in catalog.anchors_by_prompt.items():
         if len(group) != 1 or not group[0].shelf_levels:
             continue
         shelf_prompts = prompt_list(prompt)
         parts = [d for d in dets if d.prompt in shelf_prompts]
         if not parts:
             continue
-        _, alt = select_shelf_with_fallback(v, work_img, shelf_prompts, parts, depth=None)
+        _, alt = select_shelf_with_fallback(v, frame.work_img, shelf_prompts, parts, depth=None)
         if alt:
             # Ortak istemde diğer çapa veya eşyanın adaylarını koru.
-            if all(prompt_owners[p] == 1 for p in shelf_prompts):
+            if all(catalog.prompt_owners[p] == 1 for p in shelf_prompts):
                 dets = [d for d in dets if d.prompt not in shelf_prompts]
             dets.extend(alt)
-    v.unload_detector()
-    log.warning(
-        "gözlem %s: %d tespit: %s", obs.id, len(dets),
-        ", ".join(f"{d.prompt}({d.conf:.2f})@{[round(c) for c in (d.box.x1, d.box.y1, d.box.x2, d.box.y2)]}" for d in dets),
-    )
-    depth = v.depth_map(work_img) if dets else None
-    v.unload_depth()
+    frame.dets = dets
+
+
+def _match_frame(v: Vision, frame: _Frame, catalog: _Catalog, obs: Observation, threshold: float) -> None:
+    """Fotoğraf ve video için aynı çapa, destek zinciri, eşya ve yığın kurallarını uygula."""
+    image, to_orig, dets, depth = frame.image, frame.to_orig, frame.dets, frame.depth
     boxes = [with_depth(d.box, depth) for d in dets]
 
     # 1) Çapaları bul. Aynı sınıftan birden çok çapa varsa gömme ile ayırt et.
@@ -152,10 +200,9 @@ def _process(session, obs: Observation) -> None:
         """Bir istem metninin (eşanlamlılarıyla) tespitleri, güvene göre azalan."""
         idx = {i for p in prompt_list(prompt_text) for i in by_prompt.get(p, [])}
         return sorted(idx, key=lambda i: -dets[i].conf)
-    anchor_boxes: dict[int, Box] = {}
-    anchor_conf = {}
+    anchor_boxes, anchor_conf = frame.anchor_boxes, frame.anchor_conf
     used: set[int] = set()
-    for prompt, group in anchors_by_prompt.items():
+    for prompt, group in catalog.anchors_by_prompt.items():
         cand = candidates(prompt)
         if not cand:
             continue
@@ -180,26 +227,20 @@ def _process(session, obs: Observation) -> None:
             anchor_boxes[anchor_id] = boxes[det_idx]
             anchor_conf[anchor_id] = dets[det_idx].conf
             used.add(det_idx)
-    anchor_by_id = {a.id: a for a in anchors}
+    anchor_by_id = catalog.anchor_by_id
 
     # 1b) Destek zinciri: masanın üstündeki her şey (klavye, kitap, eşyalar) masanın destek bölgesine eklenir.
     #     Kitaplıkta yapılmaz: raftaki kitaplar "içinde"dir, inside_shelf ele alır.
     #     Çapa sınıfındaki fazladan tespitler (ör. sehpanın "desk" diye ikinci tespiti) ve çeldiriciler
     #     (duvara asılı monitör, lamba) zincire girmez.
-    anchor_prompts = {p for a in anchors for p in prompt_list(a.detector_prompt)}
-    no_chain = anchor_prompts | extra_distractors
-    others = [boxes[i] for i, d in enumerate(dets) if d.prompt not in no_chain]
+    others = [boxes[i] for i, d in enumerate(dets) if d.prompt not in catalog.no_chain]
     for aid, abox in list(anchor_boxes.items()):
         if abox.mask is not None and not anchor_by_id[aid].shelf_levels:
             anchor_boxes[aid] = replace(abox, support=support_chain(abox, others, depth))
 
     # 2) Eşyaları bul (yığın üyesi kitaplar hariç, onlar 3. adımda).
-    sightings: list[Sighting] = []
-    uncertain: list[tuple[Sighting, object, str]] = []  # (kayıt, kutu, tespit istemi): VLM'e sorulacaklar
-    tracked = sorted((i for i in items if i.id not in stack_item_ids), key=lambda i: i.id)
-    item_prompts = {it.id: set(prompt_list(it.detector_prompt)) for it in tracked}
-    refs = {it.id: [list(r.embedding) for r in it.references if r.embedding is not None] for it in tracked}
-    refs = {item_id: embs for item_id, embs in refs.items() if embs}
+    sightings, uncertain = frame.sightings, frame.uncertain
+    item_prompts, refs = catalog.item_prompts, catalog.refs
 
     def add_sighting(item_id: int, det_idx: int, confidence: float, **detail) -> None:
         used.add(det_idx)
@@ -215,17 +256,15 @@ def _process(session, obs: Observation) -> None:
     if cand:
         embs = dict(zip(cand, v.embed([crop(image, scale_box(boxes[i], to_orig)) for i in cand])))
         costs = compatible_item_costs(embs, {i: dets[i].prompt for i in cand}, refs, item_prompts)
-        for item_id, det_idx in assign_greedy(costs, s.match_threshold).items():
+        for item_id, det_idx in assign_greedy(costs, threshold).items():
             cost = costs[(item_id, det_idx)]
             add_sighting(item_id, det_idx, max(0.0, 1.0 - cost), match_distance=round(cost, 4))
 
     # 2b) Referansı olmayanlar kalan tespitlerden en güvenlisini alır; yalnızca başka bir referanssız eşyayla
     #     paylaşılmayan istemlerde (paylaşılanda hangisi olduğu bilinemez, rastgele atanmaz).
-    no_ref = [it for it in tracked if it.id not in refs]
-    owners = Counter(p for it in no_ref for p in item_prompts[it.id])
-    for it in no_ref:
+    for it in catalog.no_ref:
         cand = [i for i, d in enumerate(dets) if i not in used and d.prompt in item_prompts[it.id]]
-        unique = [i for i in cand if owners[dets[i].prompt] == 1]
+        unique = [i for i in cand if catalog.no_ref_owners[dets[i].prompt] == 1]
         if unique:
             best = max(unique, key=lambda i: dets[i].conf)
             add_sighting(it.id, best, dets[best].conf * 0.7)
@@ -238,7 +277,7 @@ def _process(session, obs: Observation) -> None:
     # 3) Kitap yığınları: kayıtlı yığının kitap sayısına en yakın tespit edilen yığını eşle.
     book_idx = [i for i in by_prompt.get("book", []) if i not in used]
     groups = [[book_idx[j] for j in g] for g in group_stacks([boxes[i] for i in book_idx])]
-    for st in stacks:
+    for st in catalog.stacks:
         if not groups or not st.members:
             continue
         g = min(groups, key=lambda g: abs(len(g) - len(st.members)))
@@ -254,22 +293,122 @@ def _process(session, obs: Observation) -> None:
             sg.detail = {**sg.detail, "stack_position": member.position, "stack_size": size}
             sightings.append(sg)
 
-    # 4) Her iki VLM yolu aynı boşaltma sınırından geçer. Bundan sonra Vision çağrılmaz.
-    if s.vlm_enabled and anchor_boxes and (uncertain or books):
+    frame.book_boxes = [(boxes[i], d.conf) for i, d in enumerate(dets) if d.prompt in ("book", "books")]
+
+
+def _missing_books(frame: _Frame, catalog: _Catalog) -> list[tuple[int, list[str]]]:
+    known = {sg.item_id for sg in frame.sightings if sg.relation is not None}
+    return [(it.id, [it.name, *it.aliases]) for it in catalog.books if it.id not in known]
+
+
+def _read_frame_books(frame: _Frame, obs: Observation, catalog: _Catalog, missing: list[tuple[int, list[str]]]) -> None:
+    frame.sightings.extend(_read_book_spines(
+        frame.image, frame.work_img, obs, missing, catalog.stacks, frame.book_boxes, frame.anchor_boxes,
+        catalog.anchor_by_id, frame.anchor_conf, frame.depth, frame.to_orig,
+    ))
+
+
+def _process(session, obs: Observation) -> None:
+    """Tek fotoğrafı GPU kilidi altında işle."""
+    s = get_settings()
+    v = vision()
+    frame = _Frame.prepare(open_image(obs.image_path), s.max_image_side)
+    catalog = _prepare_catalog(session, obs, s)
+    unload_ollama_if_loaded(s.ollama_url)
+    _detect_frame(v, frame, catalog)
+    v.unload_detector()
+    dets = frame.dets
+    log.warning(
+        "gözlem %s: %d tespit: %s", obs.id, len(dets),
+        ", ".join(f"{d.prompt}({d.conf:.2f})@{[round(c) for c in (d.box.x1, d.box.y1, d.box.x2, d.box.y2)]}" for d in dets),
+    )
+    frame.depth = v.depth_map(frame.work_img) if dets else None
+    v.unload_depth()
+    _match_frame(v, frame, catalog, obs, s.match_threshold)
+
+    # Her iki VLM yolu aynı boşaltma sınırından geçer. Bundan sonra Vision çağrılmaz.
+    if s.vlm_enabled and frame.anchor_boxes and (frame.uncertain or catalog.books):
         v.unload()
-        _ask_vlm(work_img, uncertain, anchor_boxes, anchor_by_id)
-        known = {sg.item_id for sg in sightings if sg.relation is not None}
-        catalog = [(it.id, [it.name, *it.aliases]) for it in books if it.id not in known]
-        if catalog:
-            book_boxes = [(boxes[i], d.conf) for i, d in enumerate(dets) if d.prompt in ("book", "books")]
-            sightings.extend(_read_book_spines(
-                image, work_img, obs, catalog, stacks, book_boxes, anchor_boxes, anchor_by_id, anchor_conf, depth, to_orig,
-            ))
+        _ask_vlm(frame.work_img, frame.uncertain, frame.anchor_boxes, catalog.anchor_by_id)
+        missing = _missing_books(frame, catalog)
+        if missing:
+            _read_frame_books(frame, obs, catalog, missing)
     # Konumu bulunamayan tespitler kaydedilmez: "son görüldü" bilgisini "konumu belirsiz" ile ezerlerdi.
     # (CLAUDE.md: yanlış konum, hiç konum olmamasından kötü; belirsiz kayıt da önceki doğru konumu gölgeler.)
+    sightings = frame.sightings
     located = [sg for sg in sightings if sg.relation is not None]
     if len(located) < len(sightings):
         log.warning("gözlem %s: konumu belirsiz %d tespit kaydedilmedi", obs.id, len(sightings) - len(located))
+    session.add_all(located)
+
+
+def _book_coverage(frame: _Frame, catalog: _Catalog) -> int:
+    """Kitaplık ve kitap kutularının kapladığı alanı örtüşen pikselleri bir kez sayarak ölç."""
+    regions = [box for aid, box in frame.anchor_boxes.items() if catalog.anchor_by_id[aid].shelf_levels]
+    regions.extend(box for box, _ in frame.book_boxes)
+    if not regions:
+        return 0
+    covered = np.zeros((frame.work_img.height, frame.work_img.width), dtype=bool)
+    for box in regions:
+        covered[max(0, round(box.y1)):round(box.y2), max(0, round(box.x1)):round(box.x2)] = True
+    return int(np.count_nonzero(covered))
+
+
+def _video_vlm(frames: list[_Frame], obs: Observation, catalog: _Catalog) -> None:
+    """Belirsiz konumları doğrula, kitaplar için alanı geniş ve net en fazla üç kareyi oku."""
+    candidates = []
+    for frame in frames:
+        if not frame.anchor_boxes:
+            continue
+        if any(sg.relation not in (Relation.on, Relation.inside) for sg, _, _ in frame.uncertain):
+            _ask_vlm(frame.work_img, frame.uncertain, frame.anchor_boxes, catalog.anchor_by_id)
+        if catalog.books:
+            missing = _missing_books(frame, catalog)
+            area = _book_coverage(frame, catalog) if missing else 0
+            if area:
+                candidates.append((area, sharpness_score(frame.image), frame, missing))
+
+    candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
+    for _, _, frame, missing in candidates[:3]:
+        _read_frame_books(frame, obs, catalog, missing)
+
+
+def _process_video(session, obs: Observation) -> None:
+    """8 GB VRAM için her modeli tüm karelerde kullanıp sonraki aşamadan önce boşalt."""
+    s = get_settings()
+    images = extract_keyframes(
+        obs.image_path, fps=s.video_sample_fps, max_candidates=s.video_max_candidates, max_frames=s.video_max_frames,
+        min_diff=s.video_min_frame_diff, min_sharpness_ratio=s.video_min_sharpness_ratio,
+    )
+    if not images:
+        raise RuntimeError("videodan okunabilir kare çıkarılamadı")
+
+    catalog = _prepare_catalog(session, obs, s)
+    v = vision()
+    unload_ollama_if_loaded(s.ollama_url)
+    frames = []
+    try:
+        for image in images:
+            frame = _Frame.prepare(image, s.max_image_side)
+            _detect_frame(v, frame, catalog)
+            frames.append(frame)
+        v.unload_detector()
+
+        for frame in frames:
+            if frame.dets:
+                frame.depth = v.depth_map(frame.work_img)
+        v.unload_depth()
+
+        for frame in frames:
+            _match_frame(v, frame, catalog, obs, s.match_threshold)
+            frame.dets = []  # Eşleştirmeden sonra kullanılmayan maskeleri bırak.
+    finally:
+        # DINOv2 dahil tüm modelleri VLM'den önce ve hata durumunda da boşalt.
+        v.unload()
+
+    if s.vlm_enabled:
+        _video_vlm(frames, obs, catalog)
+    located = consolidate_video_sightings([frame.sightings for frame in frames])
     session.add_all(located)
 
 

@@ -46,6 +46,15 @@ def index() -> FileResponse:
 
 
 ALLOWED_UPLOAD_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"})
+ALLOWED_VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"})
+VIDEO_CONTENT_TYPES = {
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+    "video/webm": ".webm",
+    "video/x-matroska": ".mkv",
+    "video/x-msvideo": ".avi",
+    "video/x-m4v": ".m4v",
+}
 ALLOWED_AUDIO_SUFFIXES = frozenset({".wav", ".mp3", ".m4a", ".ogg", ".webm", ".flac", ".opus", ".aac", ".mp4"})
 AUDIO_CONTENT_TYPES = {
     "audio/webm": ".webm",
@@ -68,9 +77,9 @@ _UPLOAD_CHUNK = 1024 * 1024
 
 def _save_upload(
     file: UploadFile, kind: str, allowed_suffixes: frozenset[str] = ALLOWED_UPLOAD_SUFFIXES,
-    content_types: dict[str, str] | None = None,
+    content_types: dict[str, str] | None = None, max_bytes: int = MAX_UPLOAD_BYTES,
 ) -> str:
-    """Dosyayı parça parça yaz. 20 MB aşılırsa veya yazma başarısız olursa kısmi dosyayı sil."""
+    """Dosyayı parça parça yaz. Boyut sınırı aşılırsa veya yazma başarısız olursa kısmi dosyayı sil."""
     suffix = Path(file.filename or "").suffix.lower()
     # MediaRecorder uzantısız bir "blob" gönderebilir. Açık bir uzantıyı MIME türüyle değiştirme.
     if not suffix and content_types:
@@ -89,8 +98,8 @@ def _save_upload(
         with path.open("wb") as out:
             while chunk := file.file.read(_UPLOAD_CHUNK):
                 size += len(chunk)
-                if size > MAX_UPLOAD_BYTES:
-                    raise HTTPException(413, "dosya 20 MB sınırını aşıyor")
+                if size > max_bytes:
+                    raise HTTPException(413, f"dosya {max_bytes // (1024 * 1024)} MB sınırını aşıyor")
                 out.write(chunk)
     except BaseException:
         path.unlink(missing_ok=True)
@@ -364,22 +373,36 @@ def create_stack(body: StackIn, db: Session = Depends(get_session)):
     return StackOut(id=stack.id, name=stack.name, item_ids=ids)
 
 
-# --- gözlemler (fotoğraf) ---
-@app.post("/observations", response_model=ObservationOut)
-def upload_photo(room_id: int = Form(...), image: UploadFile = File(...), db: Session = Depends(get_session)):
-    if not db.get(Room, room_id):
-        raise HTTPException(404, "oda yok")
-    obs = Observation(room_id=room_id, source=ObservationSource.photo, image_path=_save_upload(image, "observations"))
+# --- gözlemler (fotoğraf ve video) ---
+def _queue_observation(db: Session, room_id: int, source: ObservationSource, path: str) -> Observation:
+    obs = Observation(room_id=room_id, source=source, image_path=path)
     db.add(obs)
-    image_path = obs.image_path  # rollback sonrası nesnenin alanları süresi dolmuş olur
     try:
         db.commit()
     except BaseException:
         db.rollback()
-        Path(image_path).unlink(missing_ok=True)  # kayıt yoksa diskteki fotoğraf da kalmasın (create_item gibi)
+        Path(path).unlink(missing_ok=True)
         raise
     jobs.enqueue_observation(obs.id)
     return obs
+
+
+@app.post("/observations", response_model=ObservationOut)
+def upload_photo(room_id: int = Form(...), image: UploadFile = File(...), db: Session = Depends(get_session)):
+    if not db.get(Room, room_id):
+        raise HTTPException(404, "oda yok")
+    return _queue_observation(db, room_id, ObservationSource.photo, _save_upload(image, "observations"))
+
+
+@app.post("/observations/video", response_model=ObservationOut)
+def upload_video(room_id: int = Form(...), video: UploadFile = File(...), db: Session = Depends(get_session)):
+    if not db.get(Room, room_id):
+        raise HTTPException(404, "oda yok")
+    path = _save_upload(
+        video, "observations", ALLOWED_VIDEO_SUFFIXES, VIDEO_CONTENT_TYPES,
+        max_bytes=get_settings().video_max_upload_bytes,
+    )
+    return _queue_observation(db, room_id, ObservationSource.video, path)
 
 
 @app.get("/observations/{obs_id}", response_model=ObservationOut)
@@ -392,7 +415,7 @@ def get_observation(obs_id: int, db: Session = Depends(get_session)):
 
 @app.get("/observations/{obs_id}/sightings")
 def observation_sightings(obs_id: int, db: Session = Depends(get_session)):
-    """Bu fotoğrafta hangi eşya nerede bulundu. Ayar ve hata ayıklama için."""
+    """Bu gözlemde hangi eşyanın nerede bulunduğunu göster."""
     rows = db.scalars(select(Sighting).where(Sighting.observation_id == obs_id)).all()
     return [
         {

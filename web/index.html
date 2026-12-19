@@ -19,7 +19,9 @@
   .answer { font-size: 1.15rem; }
   #voice { border-top: 1px solid #ddd; margin-top: .8rem; padding-top: .3rem }
   #voice p { margin: .4rem 0; font-size: .95rem; color: #555 }
-  #voiceFile { box-sizing: border-box; max-width: 100%; padding-left: 0 }
+  #voiceFile, #video { box-sizing: border-box; max-width: 100%; padding-left: 0 }
+  #videoStatus { white-space: pre-line; overflow-wrap: anywhere; margin: .5rem 0 0 }
+  #videoStatus:empty { display: none }
   #voice button[aria-pressed=true] { background: #a02323; color: white; border-color: #a02323 }
   #voice button:disabled { cursor: default }
   #transcript, #answer { overflow-wrap: anywhere }
@@ -66,9 +68,15 @@
 </section>
 
 <section>
-  <h2>4. Oda fotoğrafı yükle</h2>
+  <h2>4. Oda fotoğrafı veya videosu yükle</h2>
   <input id="photo" type="file" accept="image/*,.heic,.heif">
   <button onclick="uploadPhoto()">Yükle ve tara</button>
+  <hr>
+  <h3><label for="video">Oda videosu</label></h3>
+  <p class="sub">Varsayılan ayarlarda en fazla 100 MB yükleyebilirsiniz. Videonun ilk 30 saniyesi taranır.</p>
+  <input id="video" type="file" accept="video/*,.mp4,.mov,.webm,.mkv">
+  <button id="uploadVideoBtn" onclick="uploadVideo()">Videoyu yükle ve tara</button>
+  <p id="videoStatus" role="status"></p>
 </section>
 
 <section>
@@ -217,6 +225,40 @@ async function uploadPhoto() {
     if (o.status !== "queued") { log(o); return; }
   }
 }
+async function uploadVideo() {
+  const button = $("uploadVideoBtn"), status = $("videoStatus");
+  if (button.disabled) return;
+  const room = roomId(), file = $("video").files[0];
+  if (!room) { status.textContent = "Önce bir oda seçin."; return; }
+  if (!file) { status.textContent = "Önce bir video seçin."; return; }
+  const form = new FormData();
+  form.append("room_id", room);
+  form.append("video", file);
+  button.disabled = $("video").disabled = true;
+  status.textContent = "Video yükleniyor…";
+  try {
+    const obs = await api("/observations/video", { method: "POST", body: form });
+    status.textContent = "Video bu bilgisayarda taranıyor…";
+    while (true) {
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      const current = await api(`/observations/${obs.id}`);
+      if (current.status === "failed") throw new Error(current.error || "Video taranamadı.");
+      if (current.status === "done") break;
+    }
+    const rows = await api(`/observations/${obs.id}/sightings`);
+    const results = rows.map(row =>
+      `${row.item} — ${row.text} (${row.detail.video_frames}/${row.detail.video_total_frames} kare)`
+    );
+    status.textContent = results.length
+      ? "Tarama tamamlandı.\n" + results.join("\n")
+      : "Tarama tamamlandı. Konumu doğrulanan eşya bulunamadı.";
+  } catch (error) {
+    status.textContent = error instanceof TypeError ? "Video servisine bağlanılamadı." : error.message;
+  } finally {
+    button.disabled = $("video").disabled = false;
+  }
+}
+
 async function ask() {
   if ($("askText").disabled) return;
   setBusy(true);

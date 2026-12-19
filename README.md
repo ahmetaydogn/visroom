@@ -1,9 +1,9 @@
 # Visroom
 
-Oda fotoğraflarından önemli eşyaları tanıyıp **en son nerede** ve **en sık nerede** görüldüklerini kaydeden,
+Oda fotoğraflarından ve videolarından önemli eşyaları tanıyıp **en son nerede** ve **en sık nerede** görüldüklerini kaydeden,
 sonra "termosum nerede?" sorusuna doğal Türkçe cevap veren yerel bir sistem.
 
-> Her şey senin bilgisayarında çalışır. Fotoğraflar ve ses kayıtları bulut servislerine gönderilmez.
+> Her şey senin bilgisayarında çalışır. Fotoğraflar, videolar ve ses kayıtları bulut servislerine gönderilmez.
 > Hedef donanım: RTX 4060 (8 GB VRAM).
 
 ## Nasıl çalışır
@@ -33,7 +33,7 @@ Temel kavramlar:
 | Çapa (anchor) | çalışma masası (`desk`), kitaplık (`bookshelf`, 5 raf) | Konumların anlatıldığı sabit eşyalar. Her oda için bir kez tanımlanır. |
 | Eşya (item) | termos (`thermos`) | Takip edilen eşya. Referans fotoğrafı varsa aynı türden başka eşyalardan ayırt edilir. |
 | Yığın (stack) | 1. Oblomov, 2. Devlet, ... | Kitap yığını. 1 = en üstteki. |
-| Görülme (sighting) | termos, masa, üstünde, 14:05 | Fotoğraftan, elle bildirimden veya sesli konum notundan oluşturulur. |
+| Görülme (sighting) | termos, masa, üstünde, 14:05 | Fotoğraftan, videodan, elle bildirimden veya sesli konum notundan oluşturulur. |
 
 ## Çalıştırma
 
@@ -53,6 +53,29 @@ Veritabanını sıfırlarken `docker compose down -v` **kullanmayın**: model ö
 (güvenli yol için `scripts/deneme.py` başındaki nota bakın).
 
 İlk fotoğrafta YOLOE-26 ağırlıkları ve metin kodlayıcısı, DINOv2 ve Depth Anything modelleri indirilir (bir kez).
+
+### Oda videosu tarama (Seçenek A+)
+
+Önce odayı seçin. Web arayüzünün 4. bölümünde MP4, MOV, WebM, MKV, AVI veya M4V dosyası seçip
+**Videoyu yükle ve tara** düğmesine basın. Varsayılan ayarlarda boyut sınırı 100 MB ve tarama
+süresi videonun ilk 30 saniyesiyle sınırlı. Çekim sırasında kamerayı yavaşça hareket ettirin.
+
+1. `POST /observations/video` formdaki `room_id` ve `video` alanlarını alır. Video yerelde saklanır.
+   FFmpeg saniyede 2 kare örnekler. İlk 60 adaydan bulanık ve birbirine çok benzeyenler elenir,
+   en fazla 10 anahtar kare seçilir. Geçici JPEG'ler hata durumunda da silinir.
+2. Worker 8 GB VRAM için her modeli tüm karelerde sırayla kullanır. Önce Ollama boşaltılır.
+   YOLOE tüm kareleri tarayıp boşaltılır. Derinlik modeli yalnızca tespit olan kareleri işleyip boşaltılır.
+   Geometri ve DINOv2 eşleştirmesi bitince `Vision.unload()` çağrılır. Ardından gerekirse yerel VLM
+   belirsiz konumları doğrular. Kitap sırtları, kitaplık ve kitapların en geniş alanı kapladığı en fazla
+   üç karede okunur. Alanlar eşitse daha net kareye öncelik verilir.
+3. Her eşya için en çok oy alan konumun en güvenilir tespiti kaydedilir. Konumu belirsiz tespitler
+   oylamaya katılmaz. Birincilikte eşitlik varsa o eşya için kayıt oluşturulmaz.
+
+Arayüz, `GET /observations/{id}` ile işi izler. Tamamlanınca `GET /observations/{id}/sightings`
+sonucunda her eşyanın konumunu ve bu konumu destekleyen kare sayısını gösterir.
+Örneğin **3/5 kare**, taranan beş anahtar karenin üçünde aynı konumun bulunduğunu gösterir.
+Bu sayılar `detail.video_frames` ve `detail.video_total_frames` alanlarında saklanır.
+Docker imajında FFmpeg hazırdır. Docker dışında video işlemek için worker'ın `ffmpeg` komutuna erişmesi gerekir.
 
 ### Sesli soru ve konum notu
 
@@ -110,6 +133,9 @@ curl -X POST localhost:8000/stacks -H 'Content-Type: application/json' -d '{"nam
 # Oda fotoğrafı
 curl -X POST localhost:8000/observations -F room_id=1 -F image=@oda.jpg
 
+# Oda videosu
+curl -X POST localhost:8000/observations/video -F room_id=1 -F video=@oda.mp4
+
 # Soru
 curl -X POST localhost:8000/ask -H 'Content-Type: application/json' -d '{"question":"Karamazov Kardeşler nerede?"}'
 
@@ -141,6 +167,6 @@ curl -X POST localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
     genelleme ölçümünde kullanılır (bkz. `data/test_kitaplik/_DOKUNMA.txt`).
   - [x] Emin olunmayan "üstünde" ilişkilerinde yerel VLM'e (Qwen3-VL 4B, Ollama) danışmak.
 - [x] **Aşama 3 (Ses)** — Yerel Türkçe konuşma tanıma, mikrofon veya dosyayla soru sorma ve konum notu ekleme.
-- [ ] **Aşama 4:** Video: ffmpeg ile anahtar kareler, ByteTrack ile aynı nesneyi tekrar saymamak.
+- [x] **Aşama 4 (Video)** — Seçenek A+ ile akıllı anahtar kare seçimi, toplu GPU işleme ve çoklu kare konsensüsü.
 - [ ] **Aşama 5:** Toplanan fotoğraflarla kendi YOLO modelini ince ayar (fine-tune) etmek.
 - [ ] **Aşama 6:** Mobil uygulama (aynı API üzerine).

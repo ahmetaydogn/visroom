@@ -41,6 +41,12 @@ class Settings(BaseSettings):
     # 1600 denendi: masalar'daki 1920 px fotoğrafları da küçültüp çift yeniden örneklemeyle eşikteki iki tespiti
     # kaybettirdi (27/32 -> 25/30); hızda 2048'den farkı yok.
     max_image_side: int = 2048
+    video_sample_fps: float = 2.0
+    video_max_candidates: int = 60
+    video_max_frames: int = 10
+    video_min_frame_diff: float = 0.08
+    video_min_sharpness_ratio: float = 0.35
+    video_max_upload_bytes: int = 100 * 1024 * 1024  # 100 MB
     # Eşya olarak kaydedilmez; sadece "destek zinciri" için tespit edilir: masanın arka kenarı bunlarla
     # örtülüyse (laptop duvar dibinde, önünde klavye) masa → klavye → laptop zinciri kurulur.
     support_prompts: list[str] = ["keyboard", "book", "paper", "bottle", "box", "computer mouse", "notebook", "tablet"]

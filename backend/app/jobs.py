@@ -15,7 +15,7 @@ def queue() -> Queue:
 
 
 def enqueue_observation(observation_id: int) -> None:
-    queue().enqueue("app.worker.pipeline.process_observation", observation_id, job_timeout=600)
+    queue().enqueue("app.worker.pipeline.process_observation", observation_id, job_timeout=900)
 
 
 def enqueue_reference(reference_id: int) -> None:

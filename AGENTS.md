@@ -69,6 +69,15 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   belirlenirse `ObservationSource.voice` ile konum ekler. Oda seçiminde `room_id`, söylenen oda adı,
   çapaların işaret ettiği tek oda ve kayıtlı tek oda sırasıyla değerlendirilir. API geçici ses dosyasını
   hata ve zaman aşımı dahil her durumda siler. Web arayüzü mikrofon veya ses dosyası kabul eder.
+- `POST /observations/video` seçili odanın videosunu yerel diske kaydeder (varsayılan 100 MB).
+  Seçenek A+ için `worker/video.py` FFmpeg ile saniyede 2 kare örnekler. İlk 60 adaydan netlik ve
+  görüntü farkına göre en fazla 10 anahtar kare seçer. Geçici JPEG'ler hata durumunda da silinir.
+  `pipeline._process_video` GPU kilidi altında Ollama'yı bir kez boşaltır. Tüm karelerde YOLOE
+  ve kesik kitaplık yedeği → `unload_detector()` → tespitli karelerde derinlik → `unload_depth()`
+  → tüm karelerde geometri ve DINOv2 → `Vision.unload()` → gerekirse yerel VLM sırasını izler.
+  Kitap sırtları için kapsama alanına, eşitlikte netliğe göre en fazla 3 kare okunur.
+  `consolidate_video_sightings` konumu belirsiz tespitleri ve en çok oyu eşit alan çelişkili
+  konumları eler. Her eşya için en fazla bir kayıt üretir (`video_frames`, `video_total_frames`).
 - `web/index.html`: tek dosyalık arayüz, FastAPI `/` adresinden sunar.
 
 ## Komutlar
@@ -128,3 +137,4 @@ docker compose exec -w /root/.cache/weights worker python -m app.kesfet /data/od
 README.md'deki "Yol haritası" bölümüne bak ve aşama bitince işaretle.
 
 - [x] **Aşama 3 (Ses)** — Görev 3.1 ve 3.2 tamamlandı. Yerel sesli soru ve konum notu destekleniyor.
+- [x] **Aşama 4 (Video)** — Seçenek A+ ile anahtar kare seçimi, toplu GPU işleme ve çoklu kare konsensüsü tamamlandı.
