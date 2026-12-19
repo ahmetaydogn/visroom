@@ -1,4 +1,4 @@
-"""Yerel Ollama ile konum doğrulama ve kapalı katalogdan kitap sırtı okuma."""
+"""Yerel Ollama ile konum doğrulama ve katalogsuz kitap sırtı okuma."""
 
 from __future__ import annotations
 
@@ -76,8 +76,11 @@ def _encode(image: Image.Image) -> str:
     return base64.b64encode(buf.getvalue()).decode()
 
 
-def _chat(encoded: str, prompt: str, num_predict: int) -> str | None:
+def _chat(encoded: str, prompt: str, num_predict: int, *, repeat_penalty: float | None = None) -> str | None:
     s = get_settings()
+    options: dict[str, int | float] = {"temperature": 0, "num_predict": num_predict}
+    if repeat_penalty is not None:
+        options["repeat_penalty"] = repeat_penalty
     try:
         r = httpx.post(
             f"{s.ollama_url}/api/chat",
@@ -85,7 +88,7 @@ def _chat(encoded: str, prompt: str, num_predict: int) -> str | None:
                 "model": s.vlm_model,
                 "stream": False,
                 "think": False,
-                "options": {"temperature": 0, "num_predict": num_predict},
+                "options": options,
                 "messages": [{
                     "role": "user",
                     "content": prompt,
@@ -117,18 +120,15 @@ def crop_region(image: Image.Image, box: Box, pad_frac: float = 0.08, max_side: 
     return resize_for_inference(image.crop((left, top, right, bottom)), max_side)[0]
 
 
-def spine_question(catalog: list[str], orientation: str = "stack") -> str:
-    order = "TOP to BOTTOM" if orientation == "stack" else "TOP to BOTTOM (or LEFT to RIGHT if vertical)"
-    # Qwen3-VL 4B, JSON dizisi biçiminde verilen kataloğu yanıta kopyalayabiliyor.
-    items = "\n".join(f"- {title}" for title in catalog)
+def spine_question(orientation: str = "stack") -> str:
+    order = (
+        "Scan the entire shelf from TOP to BOTTOM and LEFT to RIGHT. Read vertical spines from LEFT to RIGHT."
+        if orientation == "shelf" else "Read the stack from TOP to BOTTOM."
+    )
     return (
-        "Look carefully at the book spines in this image.\n"
-        "Here is the user's known book list:\n"
-        f"{items}\n\n"
-        "Which of these books are clearly readable on the book spines in this image? "
-        f"Return ONLY a JSON array of the matching titles from the list above, ordered from {order}. "
-        "Do NOT guess or include any book whose title you cannot actually read. "
-        "If none are readable, return []."
+        f"{order} Transcribe every readable book title exactly as printed on the spine, in order. "
+        "List each book at most once. Do not guess or invent titles from blurry, cut-off or unreadable spines. "
+        'Return ONLY a JSON array of strings ["..."]. If no titles are readable, return [].'
     )
 
 
@@ -164,9 +164,9 @@ def read_book_spines(
         encoded = _encode(crop_region(image, box, pad_frac))
     except ValueError:
         return []
-    prompt = spine_question(catalog, orientation)
+    prompt = spine_question(orientation)
     for _ in range(retries + 1):
-        text = _chat(encoded, prompt, 256)
+        text = _chat(encoded, prompt, 512, repeat_penalty=1.2)
         titles = _parse_spines(text) if text else None
         if titles is not None:
             return titles

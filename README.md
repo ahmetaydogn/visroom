@@ -98,8 +98,18 @@ curl -X POST localhost:8000/ask -H 'Content-Type: application/json' -d '{"questi
   Dokunulmamış test seti (`data/test1`, başka bir oda, 8 foto, ayar yapılmadan): konum 15/17 (%88); 2 hata da masanın
   hiç tespit edilmediği fotoğrafta (hutch'lı masa önden "shelf" görünüyor). Tespit: mikrofon 0/6 (hiçbir istemle).
 - [x] **Aşama 2:** Yerel Qwen3-VL ile raf şeritlerinde ve yığınlarda kayıtlı kitapları sırt yazısından tanımak.
+  - `spatial.py` kitaplıkta (`shelf=True`) düzlem aramaz. Örtüşen parçanın ve güncel birleşik maskenin
+    ortanca derinlikleri arasındaki fark, görüntünün derinlik aralığının %25'ini aşmıyorsa parçalar birleşir.
+    Derinlik veya kullanılabilir maske eksikse kutuların örtüşmesi yeterlidir.
+  - Yerel model, katalog başlıklarını görmeden okunaklı sırtları açık OCR ile okur
+    (`num_predict=512`, `repeat_penalty=1.2`). Ardından `textmatch.match_spine_titles` Türkçe harfleri
+    katlar (örneğin `ş → s`, `ı → i`) ve kayan kelime pencereleriyle yazar veya yayınevi eklenmiş
+    başlıkları katalogda arar. Birbirine çok yakın puan alan farklı kitaplar elenir.
   - [x] Raf katını ve yığın sırasını ölçmek. `python -m app.degerlendir_kitaplik /data/kitaplik [--no-draw]`
     komutu `beklenen.json` etiketlerini okur, veritabanına yazmadan `kitaplik_ozet.json` ve çizimleri üretir.
+    Beşinci dokunulmamış set `data/test_kitaplik`, Instagram'dan gönderi kimliğine göre `seed=42` ile
+    ayrılmış 3 gönderiden 20 fotoğraf içerir. Geliştirme setiyle ortak gönderi yoktur. Yalnızca son
+    genelleme ölçümünde kullanılır (bkz. `data/test_kitaplik/_DOKUNMA.txt`).
   - [x] Emin olunmayan "üstünde" ilişkilerinde yerel VLM'e (Qwen3-VL 4B, Ollama) danışmak.
 - [ ] **Aşama 3:** Ses: faster-whisper ile "bu benim termosum, masamın üstünde" ve "termosum nerede" sesli komutları.
 - [ ] **Aşama 4:** Video: ffmpeg ile anahtar kareler, ByteTrack ile aynı nesneyi tekrar saymamak.

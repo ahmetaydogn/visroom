@@ -32,6 +32,45 @@ def test_match_spines_ties_and_duplicates():
     assert match_spine_titles(["a"], [(1, ["a"])]) == []
 
 
+def test_match_spines_folds_turkish_letters():
+    catalog = [(1, ["Beden Dili"]), (2, ["Olasılıksız"]), (3, ["Küçük Masum Şeyler"]),
+               (4, ["İnsancıklar"]), (5, ["Çığ Gölü"])]
+    raw = ["BEDEN DILI", "ÇLASILIKSIZ", "KÜÇÜK MASUM SEYLER", "INSANCIKLAR", "CIG GOLU"]
+    assert match_spine_titles(raw, catalog) == [1, 2, 3, 4, 5]
+    assert match_spine_titles(raw, catalog, min_ratio=1.0) == [1, 3, 4, 5]
+
+
+def test_match_spines_finds_title_among_author_and_publisher_words():
+    catalog = [(1, ["Daha"]), (2, ["Olasılıksız"]), (3, ["Beyaz Geceler"]), (4, ["Da Vinci Şifresi"])]
+    raw = ["KLASIK FYODOR DOSTOYEVSKI | BEYAZ GECELER", "DAHA HAKAN GONDAY",
+           "O'LASILIKSIZ Adam Fawer", "DAN BROWN DA VINCI RESİ"]
+    assert match_spine_titles(raw, catalog) == [3, 1, 2, 4]
+    assert match_spine_titles(raw, catalog, min_ratio=1.0) == [3, 1]
+
+
+@pytest.mark.parametrize("raw, title, expected", [
+    ("Siyaset ve Siyasi Bilimler", "Simyacı", []),
+    ("The New York Times Best Seller", "Sefiller", []),
+    ("O'LASILIKSIZ Adam Fawer", "Olasılıksız", [1]),
+    ("DAHA HAKAN GONDAY", "Daha", [1]),
+])
+def test_match_spines_single_word_window(raw, title, expected):
+    assert match_spine_titles([raw], [(1, [title])]) == expected
+
+
+def test_match_spines_short_title_window_requires_stronger_match():
+    # Pencerede 4/5 harf aynı. Tam başlığın olağan benzerlik eşiği korunur.
+    catalog = [(1, ["Kitap"]), (2, ["Nar"])]
+    assert match_spine_titles(["KITAB YAYINLARI", "NAR YAYINLARI"], catalog) == []
+    assert match_spine_titles(["KITAB"], catalog) == [1]
+
+
+def test_match_spines_rejects_close_books_but_not_aliases():
+    raw = ["Beyaz Geceler"]
+    assert match_spine_titles(raw, [(1, ["Beyaz Geceler"]), (2, ["Beyaz Geceleri"])]) == []
+    assert match_spine_titles(raw, [(1, ["Beyaz Geceler", "Beyaz Geceleri"])]) == [1]
+
+
 def test_shelf_bands_bottom_up_and_clipped():
     shelf = Box(10, 20, 120, 320)
     assert shelf_band_boxes(shelf, 3) == [
@@ -56,9 +95,16 @@ def test_crop_clipped_and_scaled():
     image = Image.new("RGB", (200, 100))
     assert vlm.crop_region(image, Box(0, 50, 100, 100), 0.1).size == (110, 55)
     assert vlm.crop_region(image, Box(0, 0, 200, 100), max_side=80).size == (80, 40)
-    prompt = vlm.spine_question(["Devlet", "İrade Terbiyesi"], "shelf")
-    assert "TOP to BOTTOM (or LEFT to RIGHT if vertical)" in prompt
-    assert "\n- Devlet\n- İrade Terbiyesi\n\n" in prompt
+
+
+def test_spine_question_describes_open_ocr_in_reading_order():
+    stack, shelf = vlm.spine_question(), vlm.spine_question("shelf")
+    assert "LEFT to RIGHT" not in stack
+    assert "LEFT to RIGHT" in shelf and "vertical" in shelf
+    for prompt in (stack, shelf):
+        assert "TOP to BOTTOM" in prompt and "exactly as printed" in prompt
+        assert "at most once" in prompt and "Do not guess" in prompt
+        assert "JSON array of strings" in prompt and "[]" in prompt
 
 
 @pytest.mark.parametrize("text", [
@@ -81,18 +127,29 @@ def response(text):
     return result
 
 
-def test_spines_no_catalog_or_valid_negative(monkeypatch):
+@pytest.mark.parametrize("orientation", ["stack", "shelf"])
+def test_spines_no_catalog_or_valid_negative(monkeypatch, orientation):
     post = mock.Mock(return_value=response("[]"))
     monkeypatch.setattr(vlm.httpx, "post", post)
     image, box = Image.new("RGB", (200, 100)), Box(10, 10, 100, 60)
     assert vlm.read_book_spines(image, box, []) == []
     post.assert_not_called()
-    assert vlm.read_book_spines(image, box, ["İnce Memed"]) == []
+    catalog = ["İnce Memed", "Devlet"]
+    assert vlm.read_book_spines(image, box, catalog, orientation=orientation) == []
     post.assert_called_once()
     body = post.call_args.kwargs["json"]
-    assert body["options"] == {"temperature": 0, "num_predict": 256}
+    assert body["options"] == {"temperature": 0, "num_predict": 512, "repeat_penalty": 1.2}
     assert body["stream"] is body["think"] is False
-    assert "İnce Memed" in body["messages"][0]["content"]
+    prompt = body["messages"][0]["content"]
+    assert prompt == vlm.spine_question(orientation)
+    assert all(title not in prompt for title in catalog)
+
+
+def test_ask_on_keeps_original_options(monkeypatch):
+    post = mock.Mock(return_value=response("yes"))
+    monkeypatch.setattr(vlm.httpx, "post", post)
+    assert vlm.ask_on(Image.new("RGB", (200, 100)), Box(10, 10, 100, 60), "book", "desk") is True
+    assert post.call_args.kwargs["json"]["options"] == {"temperature": 0, "num_predict": 5}
 
 
 @pytest.mark.parametrize("bad", [response(""), response("[bozuk]"), httpx.ConnectError("bağlanamadı")])
@@ -169,9 +226,8 @@ def test_evaluation_two_stages(tmp_path, monkeypatch, draw):
     report = json.loads((tmp_path / "kitaplik_ozet.json").read_text(encoding="utf-8"))
     assert report["ozet"]["tp"] == 2 and report["ozet"]["f1"] == 1
     assert report["ozet"]["bolge_bulunamadi"] == 1 and report["ozet"]["tam_eslesme"] == 3
-    assert [c.args[1] for c in v.detect.call_args_list] == [
-        ["bookshelf", "shelf"], ["book", "books"], ["bookshelf", "shelf"],
-    ]
+    shelf_prompts = ["bookshelf", "bookcase", "shelf", "shelving unit"]
+    assert [c.args[1] for c in v.detect.call_args_list] == [shelf_prompts, ["book", "books"], shelf_prompts]
     assert (tmp_path / "kitaplik_gorsel" / "raf_kitaplik.jpg").exists() == draw
 
 

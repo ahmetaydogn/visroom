@@ -34,10 +34,13 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
      destek bölgesine eklenir; eşya bu bölgeye kısa boşlukla değiyorsa ve aradaki derinlik yolunda sıçrama
      yoksa (aynı yüzey) "üstünde". Duvar dibindeki laptop: masa → klavye → laptop.
   Tek kayıtlı çapa için worker, `app.degerlendir` ve `app.kesfet` aynı `select_anchor_parts` işlevini kullanır.
-  İlk aday maskesizse diğer maskeli adaylar da incelenir. Geçerli yatay düzlemi olan en güvenli aday seçilir.
+  Masa ve sehpada ilk aday maskesizse diğer maskeli adaylar da incelenir. Geçerli yatay düzlemi olan en güvenli aday seçilir.
   Örtüşen parçaların yeni piksellerinde ana düzleme göre ortanca hata en çok derinlik aralığının %8'i
   olmalı ve yeterli piksel varsa yatay yüzey bulunmalı. Böylece duvar ve ayrı sehpa masaya katılmaz.
-  Destek zinciri birleşik maskeden yüzeyi yeniden çıkarır. Kitaplıkta yataylık aranmaz.
+  Destek zinciri birleşik maskeden yüzeyi yeniden çıkarır.
+  Kitaplıkta (`shelf=True`) düzlem aranmaz. Örtüşen parçanın maskesi ile güncel birleşik maskenin
+  ortanca derinlik farkı görüntünün derinlik aralığının en çok %25'i olabilir. Derinlik yoksa veya
+  maskelerden biri eksik ya da boşsa kutuların örtüşmesi yeterlidir.
   Destek istemleri eşyalarla AYNI geçişte tespit edilmez (YOLOE kutuya tek sınıf verir; "bottle" "water bottle"ı çalar).
   Maske yoksa eski kutu kuralları. Bilinen sınır: masanın ARKASINDA kalan nesne (görünen alt kenarı masanın
   arka kenarı) 2B'de masanın arka kenarında duran nesneden ayırt edilemez.
@@ -45,6 +48,10 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   örtüşüyorsa (`spatial.vlm_candidate`), Ollama'daki görsel modele (`VLM_MODEL`) kırmızı kutulu fotoğrafla evet/hayır
   sorulur. Önce worker'ın GPU modelleri boşaltılır; Ollama `OLLAMA_MAX_LOADED_MODELS=1` ile tek model tutar.
   Geometri "üstünde" dediyse VLM'e sorulmaz (oda setinde geometri %100).
+- Kitap sırtları için `worker/vlm.py` yerel VLM'e katalog göndermeden açık OCR uygular
+  (`num_predict=512`, `repeat_penalty=1.2`). Katalog boşsa çağrı yapılmaz. `textmatch.match_spine_titles`
+  Türkçe harfleri katlar, tam metni ve kayan kelime pencerelerini ad ve takma adlarla karşılaştırır.
+  Eşiği geçen iki farklı kitabın puan farkı 0,05'ten küçükse eşleşme elenir.
 - Tespit istemleri virgülle eşanlamlı alabilir (`textmatch.prompt_list`): "bottle, plastic bottle". Kelime seçimi
   çok önemli: "water bottle" 3/6, "bottle" 6/6; "notebook" laptop ile karışıyor, "open notebook" daha iyi.
 - `backend/app/textmatch.py`: Türkçe ad eşleştirme (ekler, ünsüz yumuşaması) ve "üstünde / en alt rafta" ayrıştırma.
@@ -66,7 +73,7 @@ docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /da
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/test1     # DOKUNULMAMIŞ test seti
 # test2 (2. dokunulmamış set, 20 foto) için beklenen.json henüz yok; etiketlenince aynı komutla /data/test2
 # Kişisel eşya (DINOv2) mesafe ve eşik ölçümü; DB'ye yazmaz. Klasörde referans/ ve pozitif/ (isteğe bağlı negatif_zor/) olur.
-# Eşik AYARLAYAN araçtır: dokunulmamış setleri (test1, test2, test_coklu_aci, test_odalar) verme.
+# Eşik AYARLAYAN araçtır: dokunulmamış setleri (test1, test2, test_coklu_aci, test_odalar, test_kitaplik) verme.
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir_esya /data/benim_esyam/stanley_termos \
     --prompts "thermos, bottle, water bottle" --neg /data/daginik_masalar --neg /data/pc_setup [--no-draw]
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir_kitaplik /data/kitaplik [--no-draw]
@@ -100,6 +107,10 @@ docker compose exec -w /root/.cache/weights worker python -m app.kesfet /data/od
   kullanılmaz (ayrıntı: `data/test_coklu_aci/_DOKUNMA.txt`).
 - **`data/test_odalar` da dokunulmamıştır** (4. set, aynı kural). Pinterest'ten 50 oda fotoğrafı
   `seed=42` ile ayrıldı. Ayar için kullanılmaz. Ayrıntılar `data/test_odalar/_DOKUNMA.txt` dosyasında.
+- **`data/test_kitaplik` beşinci dokunulmamış settir.** Instagram'dan 3 benzersiz gönderiye ait 20 fotoğraf
+  gönderi kimliğine göre `seed=42` ile ayrıldı. `data/kitaplik_instagram` ile ortak gönderi yoktur.
+  Görsellere bakma, eşik, istem veya kural ayarlama. Yalnızca geliştirme bittikten sonra genelleme
+  sonucunu raporla. Ayrıntılar `data/test_kitaplik/_DOKUNMA.txt` dosyasında.
 - Kural değiştirirken önce gerçek fotoğrafta ölç (bkz. `data/ornek/maske_hata_ayikla.py`), sonra sentetik maskeyle test yaz.
 
 ## Yol haritası

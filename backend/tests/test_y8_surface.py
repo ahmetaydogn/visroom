@@ -188,6 +188,43 @@ def test_only_vertical_candidates_do_not_create_a_table():
     assert select_anchor_parts(boxes, {0: 0.4, 1: 0.8}, depth, shelf=True)[2] == [0]
 
 
+def test_shelf_chain_uses_updated_median_instead_of_top_plane():
+    left, middle, right = rect(0, 0, 50, 160), rect(40, 0, 135, 160), rect(125, 0, W, 160)
+    depth = np.ones((H, W))
+    depth[right.mask] = 0.75
+    depth[middle.mask] = 0.50
+    depth[left.mask] = 0.25
+    depth[:60, :50] = 0.0
+    # Aralık 1. Üst dilimdeki düzlem 0, orta parçanın yeni piksellerinde hata 0,50.
+    # Sağ parça ilk turda sola değmez. İkinci turda ortanca 0,25'ten 0,50'ye çıkmıştır.
+    main, merged, taken = select_anchor_parts(
+        [left, right, middle], {0: 0.9, 1: 0.8, 2: 0.7}, depth, shelf=True,
+    )
+    assert main == 0 and taken == [1, 2]
+    np.testing.assert_array_equal(merged.mask, left.mask | middle.mask | right.mask)
+
+
+def test_shelf_rejects_overlapping_object_at_different_depth():
+    shelf, other = rect(0, 0, 120, 160), rect(100, 0, W, 160)
+    depth = np.ones((H, W))
+    depth[other.mask] = 0.51
+    depth[shelf.mask] = 0.25
+    depth[160:180] = 0
+    main, merged, taken = select_anchor_parts([shelf, other], {0: 0.9, 1: 0.8}, depth, shelf=True)
+    assert main == 0 and merged is shelf and taken == []
+
+
+@pytest.mark.parametrize("missing", ["depth", "main_mask", "part_mask", "empty_main", "empty_part"])
+def test_shelf_uses_overlap_when_depth_cannot_be_compared(missing):
+    shelf, part = rect(0, 0, 120, H), rect(100, 0, W, H)
+    depth = None if missing == "depth" else X / W
+    if missing in ("main_mask", "empty_main"):
+        shelf = replace(shelf, mask=None if missing == "main_mask" else np.zeros_like(shelf.mask))
+    if missing in ("part_mask", "empty_part"):
+        part = replace(part, mask=None if missing == "part_mask" else np.zeros_like(part.mask))
+    assert select_anchor_parts([shelf, part], {0: 0.9, 1: 0.8}, depth, shelf=True)[2] == [1]
+
+
 @pytest.mark.parametrize("depth", [None, np.ones((H, W))], ids=["missing", "constant"])
 def test_uninformative_depth_preserves_mask_and_confidence_order(depth):
     boxes = [rect(0, 0, 130, H), rect(70, 0, W, H)]

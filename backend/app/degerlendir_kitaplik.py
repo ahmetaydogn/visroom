@@ -31,6 +31,8 @@ from .textmatch import match_spine_titles
 from .worker.vision import Vision, open_image, resize_for_inference, scale_box
 from .worker.vlm import read_book_spines
 
+SHELF_PROMPTS = ["bookshelf", "bookcase", "shelf", "shelving unit"]
+
 
 def _counts(expected: list[str], predicted: list[str]) -> dict:
     tp = sum((Counter(expected) & Counter(predicted)).values())
@@ -95,7 +97,7 @@ def _regions(v: Vision, path: Path, case: dict) -> list[tuple[int | None, Box]]:
         boxes = [Box(*case["kutu"])]
     else:
         work, scale = resize_for_inference(open_image(path), get_settings().max_image_side)
-        detections = v.detect(work, ["bookshelf", "shelf"] if shelf else ["book", "books"])
+        detections = v.detect(work, SHELF_PROMPTS if shelf else ["book", "books"])
         if not detections:
             return []
         depth = v.depth_map(work) if shelf else None

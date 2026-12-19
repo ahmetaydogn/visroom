@@ -45,7 +45,7 @@ ROOM_ANCHOR_GROUPS: dict[str, list[str]] = {
     "table": ["table", "coffee table", "nightstand"],
     "bed": ["bed"],
     "chair": ["chair"],
-    "bookshelf": ["bookshelf", "shelf"],
+    "bookshelf": ["bookshelf", "bookcase", "shelf", "shelving unit"],
 }
 ROOM_SHELF_GROUPS = frozenset({"bookshelf"})
 

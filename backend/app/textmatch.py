@@ -17,6 +17,13 @@ def tokens(text: str) -> list[str]:
     return [t for t in normalize(text).split() if t]
 
 
+_SPINE_FOLD = str.maketrans("çğıöşü", "cgiosu")
+
+
+def _fold_spine(text: str) -> list[str]:
+    return normalize(text).translate(_SPINE_FOLD).split()
+
+
 def match_spine_titles(
     raw_titles: list[str], catalog: list[tuple[int, list[str]]], min_ratio: float = 0.72,
 ) -> list[int]:
@@ -24,29 +31,45 @@ def match_spine_titles(
     choices = []
     for item_id, names in catalog:
         for name in names:
-            words = tokens(name)
+            words = _fold_spine(name)
             title = " ".join(words)
             if len(title) >= 2:
                 choices.append((item_id, title, sorted(words)))
 
     matched = []
     for raw in raw_titles:
-        words = tokens(raw)
+        words = _fold_spine(raw)
         title = " ".join(words)
         if len(title) < 2:
             continue
         ordered = sorted(words)
-        best, winners = min_ratio, set()
+        scores: dict[int, float] = {}
         for item_id, name, name_words in choices:
-            score = 1.0 if ordered == name_words else SequenceMatcher(None, title, name).ratio()
-            if score > best:
-                best, winners = score, {item_id}
-            elif score == best:
-                winners.add(item_id)
-        if len(winners) == 1:
-            item_id = winners.pop()
-            if item_id not in matched:
-                matched.append(item_id)
+            if ordered == name_words:
+                score = 1.0
+            else:
+                matcher = SequenceMatcher(None, title, name)
+                score = matcher.ratio()
+                # OCR başlığın önüne veya arkasına yazar ve yayınevi ekleyebilir.
+                k = len(name_words)
+                if len(words) > k and len(name) >= 4:
+                    threshold = max(min_ratio, 0.90) if k == 1 else min_ratio
+                    for start in range(len(words) - k + 1):
+                        matcher.set_seq1(" ".join(words[start:start + k]))
+                        ratio = matcher.ratio()
+                        if ratio >= threshold:
+                            score = max(score, ratio)
+            if score >= min_ratio:
+                scores[item_id] = max(scores.get(item_id, 0.0), score)
+
+        if not scores:
+            continue
+        ranked = sorted(scores, key=scores.get, reverse=True)
+        winner = ranked[0]
+        if len(ranked) > 1 and scores[winner] - scores[ranked[1]] < 0.05:
+            continue
+        if winner not in matched:
+            matched.append(winner)
     return matched
 
 

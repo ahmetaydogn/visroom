@@ -78,6 +78,7 @@ def depth_compatible(a: Box, b: Box, tol: float = 0.25) -> bool:
 
 SUPPORT_MIN = 0.6        # taban noktalarının en az bu kadarı zarfın içinde olmalı
 SUPPORT_DEPTH_TOL = 0.08  # |taban derinliği - düzlem tahmini| / görüntünün derinlik aralığı
+DEPTH_TOL = 0.25          # kitaplık parçalarının ortanca derinlik farkı / görüntünün derinlik aralığı
 # İkinci kademe: zarfın içinde daha az ama düzlemle çok iyi uyuşuyorsa (masanın örtülü köşesindeki laptop).
 SUPPORT_MIN_WEAK = 0.3
 TOP_SLICE = 0.35
@@ -411,13 +412,14 @@ def select_anchor_parts(
     return _merge_candidates(boxes, order, depth, reselect=True, shelf=shelf)
 
 
-def _anchor_plane(mask: np.ndarray, depth: np.ndarray, span: float, shelf: bool) -> np.ndarray | None:
-    """Birleştirmede referans alınacak düzlem. Kitaplık dikey olabilir, önceki gibi üst dilimi kullan."""
-    ys, xs = np.nonzero(mask)
-    if shelf and ys.size:
-        top = ys <= ys[0] + TOP_SLICE * (ys[-1] - ys[0])
-        return _fit_points(depth, ys[top], xs[top])
-    return _surface_fit(depth, ys, xs, span)[0]
+def _shelf_depth_matches(part: Box, merged: Box, depth: np.ndarray | None, span: float | None) -> bool:
+    """Derin raflarda tek düzlem aranmaz. Her adayı güncel birleşik maskeyle karşılaştır."""
+    if depth is None or span is None or part.mask is None or merged.mask is None:
+        return True
+    if not part.mask.any() or not merged.mask.any():
+        return True
+    diff = abs(float(np.median(depth[part.mask])) - float(np.median(depth[merged.mask])))
+    return diff <= DEPTH_TOL * span
 
 
 def _merge_candidates(
@@ -427,18 +429,20 @@ def _merge_candidates(
     if not rest:
         return main, boxes[main], []
     plane = span = None
-    candidates = order if reselect and not shelf else order[:1]
-    if depth is not None and any(boxes[i].mask is not None for i in candidates):
+    candidates = order if reselect else order[:1]
+    if shelf:
+        span = _depth_span(depth) if depth is not None else None
+    elif depth is not None and any(boxes[i].mask is not None for i in candidates):
         span = _depth_span(depth)
         for pos, i in enumerate(candidates):
             if boxes[i].mask is None:
                 continue
-            plane = _anchor_plane(boxes[i].mask, depth, span, shelf)
+            plane = _surface_fit(depth, *np.nonzero(boxes[i].mask), span)[0]
             if plane is not None:
                 # Önceki adaylar geçersizdi. Onları yeniden masaya katma.
                 main, rest = i, order[pos + 1:]
                 break
-        if plane is None and not shelf:
+        if plane is None:
             # Konum ve VLM için kutuyu koru, düzlem kanıtı olmadan maskeyi büyütme.
             return main, boxes[main], []
     merged = boxes[main]
@@ -448,7 +452,11 @@ def _merge_candidates(
         changed = False
         for j in list(rest):
             p = boxes[j]
-            if boxes_overlap(merged, p) and _coplanar(p, merged, plane, depth, span=span, shelf=shelf):
+            if not boxes_overlap(merged, p):
+                continue
+            compatible = (_shelf_depth_matches(p, merged, depth, span) if shelf
+                          else _coplanar(p, merged, plane, depth, span=span))
+            if compatible:
                 mask = merged.mask | p.mask if merged.mask is not None and p.mask is not None else merged.mask
                 merged = Box(min(merged.x1, p.x1), min(merged.y1, p.y1), max(merged.x2, p.x2), max(merged.y2, p.y2),
                              mask=mask)
@@ -458,7 +466,7 @@ def _merge_candidates(
     return main, merged, sorted(taken)
 
 
-def _coplanar(part: Box, merged: Box, plane, depth, *, span: float | None = None, shelf: bool = False) -> bool:
+def _coplanar(part: Box, merged: Box, plane, depth, *, span: float | None = None) -> bool:
     """Parçanın yeni pikselleri ana parçanın düzlemine uyuyor mu? Aynı masanın iki yarısı aynı düzlemdedir;
     masanın arkasıyla birlikte sehpayı kapsayan bir 'desk' tespiti uymaz (oda2'de birleşip yüzeyi bozuyordu)."""
     if plane is None or part.mask is None or merged.mask is None:
@@ -474,7 +482,7 @@ def _coplanar(part: Box, merged: Box, plane, depth, *, span: float | None = None
         return False
     # Tabla ile kesişen duvarın ortanca hatası küçük olabilir. Yeni bölgenin kendisinde de
     # yatay bir yüzey ara, ortak pikseller duvara masa görünümü vermesin.
-    return shelf or _surface_fit(depth, ys, xs, span)[0] is not None
+    return _surface_fit(depth, ys, xs, span)[0] is not None
 
 
 def relation(
