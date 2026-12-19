@@ -574,6 +574,23 @@ def neighbors(
     return out
 
 
+def shelf_looks_cropped(box: Box, image_size: tuple[int, int]) -> bool:
+    """Yakın çekimde yalnızca kitaplığın üst kısmı tespit edilmiş olabilir mi?"""
+    w, h = image_size
+    if w <= 0 or h <= 0:
+        return False
+    return box.y1 <= 0.05 * h and box.w >= 0.60 * w and box.y2 <= 0.68 * h
+
+
+def prefer_wider_shelf(current: Box, candidate: Box) -> bool:
+    """Hem alan hem yükseklik %15'ten fazla artmalı."""
+    # Tam sınırda 100 * 1.15 aşağı yuvarlanıp 115'i kabul etmesin.
+    return (
+        candidate.w * candidate.h > current.w * current.h * 115 / 100
+        and candidate.h > current.h * 115 / 100
+    )
+
+
 def inside_shelf(obj: Box, shelf: Box) -> bool:
     return (
         x_overlap(obj, shelf) / max(obj.w, 1e-6) >= 0.7

@@ -18,7 +18,7 @@ from ..spatial import (
 )
 from ..textmatch import match_spine_titles, prompt_list, tokens
 from .matching import assign_greedy, compatible_item_costs, cosine_distance
-from .vision import Vision, crop, open_image, resize_for_inference, scale_box, with_depth
+from .vision import Vision, crop, open_image, resize_for_inference, scale_box, select_shelf_with_fallback, with_depth
 from .vlm import ask_on, read_book_spines
 
 log = logging.getLogger("visroom.worker")
@@ -101,7 +101,8 @@ def _process(session, obs: Observation) -> None:
     books = [it for it in items if it.id in stack_item_ids or {"book", "books"}.intersection(tokens(it.detector_prompt))]
 
     # Her çapa/eşya virgülle birden çok istem taşıyabilir ("bottle, plastic bottle").
-    prompts = {p for x in [*anchors, *items] for p in prompt_list(x.detector_prompt)}
+    prompt_owners = Counter(p for x in [*anchors, *items] for p in prompt_list(x.detector_prompt))
+    prompts = set(prompt_owners)
     if stacks or books:
         prompts.update(("book", "books"))
     # Ollama'da model duruyorsa (ör. az önceki soru, KEEP_ALIVE=2m) boşalt; yoksa ek istek yok.
@@ -115,7 +116,25 @@ def _process(session, obs: Observation) -> None:
     support_only = sorted(set(s.support_prompts) - prompts - extra_distractors)
     if support_only:
         dets += v.detect(work_img, support_only)
-    v.unload_detector()  # iki geçiş de bitti; bu fotoğrafta YOLOE'ye tekrar gerek yok
+
+    # Yakın çekim yedeğini derinlik modelini yüklemeden, YOLOE hâlâ bellekteyken dene.
+    anchors_by_prompt: dict[str, list[Anchor]] = defaultdict(list)
+    for a in anchors:
+        anchors_by_prompt[a.detector_prompt].append(a)
+    for prompt, group in anchors_by_prompt.items():
+        if len(group) != 1 or not group[0].shelf_levels:
+            continue
+        shelf_prompts = prompt_list(prompt)
+        parts = [d for d in dets if d.prompt in shelf_prompts]
+        if not parts:
+            continue
+        _, alt = select_shelf_with_fallback(v, work_img, shelf_prompts, parts, depth=None)
+        if alt:
+            # Ortak istemde diğer çapa veya eşyanın adaylarını koru.
+            if all(prompt_owners[p] == 1 for p in shelf_prompts):
+                dets = [d for d in dets if d.prompt not in shelf_prompts]
+            dets.extend(alt)
+    v.unload_detector()
     log.warning(
         "gözlem %s: %d tespit: %s", obs.id, len(dets),
         ", ".join(f"{d.prompt}({d.conf:.2f})@{[round(c) for c in (d.box.x1, d.box.y1, d.box.x2, d.box.y2)]}" for d in dets),
@@ -136,9 +155,6 @@ def _process(session, obs: Observation) -> None:
     anchor_boxes: dict[int, Box] = {}
     anchor_conf = {}
     used: set[int] = set()
-    anchors_by_prompt: dict[str, list[Anchor]] = defaultdict(list)
-    for a in anchors:
-        anchors_by_prompt[a.detector_prompt].append(a)
     for prompt, group in anchors_by_prompt.items():
         cand = candidates(prompt)
         if not cand:

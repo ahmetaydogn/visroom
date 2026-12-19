@@ -1,15 +1,20 @@
 """GPU, Redis ve Ollama olmadan kitap sırtı okuma ve değerlendirme."""
 
+import base64
+import io
 import json
 from contextlib import nullcontext
 from unittest import mock
 
 import httpx
+import numpy as np
 import pytest
 from PIL import Image
 
 from app import degerlendir_kitaplik as evaluation
-from app.spatial import Box, merge_book_regions, shelf_band_boxes, shelf_level
+from app.spatial import (
+    Box, merge_book_regions, prefer_wider_shelf, shelf_band_boxes, shelf_level, shelf_looks_cropped,
+)
 from app.textmatch import match_spine_titles
 from app.worker import vlm
 from app.worker.vision import Detection
@@ -71,6 +76,27 @@ def test_match_spines_rejects_close_books_but_not_aliases():
     assert match_spine_titles(raw, [(1, ["Beyaz Geceler", "Beyaz Geceleri"])]) == [1]
 
 
+def test_shelf_looks_cropped_limits():
+    size = (200, 100)
+    assert shelf_looks_cropped(Box(5, 0, 190, 57), size)
+    assert shelf_looks_cropped(Box(10, 5, 130, 68), size)
+    assert not shelf_looks_cropped(Box(10, 6, 130, 68), size)
+    assert not shelf_looks_cropped(Box(10, 5, 129, 68), size)
+    assert not shelf_looks_cropped(Box(10, 5, 130, 69), size)
+    assert not shelf_looks_cropped(Box(60, 20, 140, 90), size)
+    assert not shelf_looks_cropped(Box(0, 0, 120, 60), (0, 100))
+    assert not shelf_looks_cropped(Box(0, 0, 120, 0), (200, 0))
+
+
+def test_prefer_wider_shelf_requires_both_gains():
+    current = Box(0, 0, 100, 100)
+    assert not prefer_wider_shelf(current, Box(0, 0, 60, 160))
+    assert not prefer_wider_shelf(current, Box(0, 0, 120, 110))
+    assert not prefer_wider_shelf(current, Box(0, 0, 120, 115))  # yükseklik tam %15
+    assert not prefer_wider_shelf(current, Box(0, 0, 92, 125))  # alan tam %15
+    assert prefer_wider_shelf(current, Box(0, 0, 100, 116))
+
+
 def test_shelf_bands_bottom_up_and_clipped():
     shelf = Box(10, 20, 120, 320)
     assert shelf_band_boxes(shelf, 3) == [
@@ -95,6 +121,24 @@ def test_crop_clipped_and_scaled():
     image = Image.new("RGB", (200, 100))
     assert vlm.crop_region(image, Box(0, 50, 100, 100), 0.1).size == (110, 55)
     assert vlm.crop_region(image, Box(0, 0, 200, 100), max_side=80).size == (80, 40)
+
+
+def vertical_stripes():
+    # Dikey şeritlere hafif bir aydınlık geçişi ekle ki gy sıfır olmasın.
+    y, x = np.indices((48, 96))
+    return Image.fromarray((180 * ((x // 16) % 2) + y).astype(np.uint8))
+
+
+def test_needs_vertical_rotation():
+    stripes = vertical_stripes()
+    assert vlm.needs_vertical_rotation(stripes)
+    assert not vlm.needs_vertical_rotation(stripes.rotate(90, expand=True))
+    assert not vlm.needs_vertical_rotation(Image.new("L", (20, 20), 100))
+    assert not vlm.needs_vertical_rotation(Image.new("L", (1, 20)))
+    assert not vlm.needs_vertical_rotation(Image.new("L", (20, 1)))
+    boundary = Image.fromarray(np.array([[0, 23], [20, 43]], dtype=np.uint8))
+    assert vlm.needs_vertical_rotation(boundary)
+    assert not vlm.needs_vertical_rotation(boundary, min_ratio=1.16)
 
 
 def test_spine_question_describes_open_ocr_in_reading_order():
@@ -125,6 +169,25 @@ def response(text):
     result = mock.Mock()
     result.json.return_value = {"message": {"content": text}}
     return result
+
+
+@pytest.mark.parametrize("orientation", ["stack", "shelf"])
+def test_spines_rotate_only_vertical_shelf_once(monkeypatch, orientation):
+    post = mock.Mock(return_value=response("[]"))
+    monkeypatch.setattr(vlm.httpx, "post", post)
+    image = vertical_stripes()
+    vlm.read_book_spines(image, Box(0, 0, 96, 48), ["Devlet"], orientation=orientation)
+    post.assert_called_once()
+    encoded, = post.call_args.kwargs["json"]["messages"][0]["images"]
+    with Image.open(io.BytesIO(base64.b64decode(encoded))) as sent:
+        assert sent.format == "JPEG"
+        if orientation == "shelf":
+            assert sent.size == (48, 96)
+            # Saat yönünün tersine dönüşte sağdaki açık şerit üste gelir.
+            assert sent.getpixel((24, 8))[0] > sent.getpixel((24, 88))[0]
+        else:
+            assert sent.size == image.size
+            assert sent.getpixel((8, 24))[0] < sent.getpixel((88, 24))[0]
 
 
 @pytest.mark.parametrize("orientation", ["stack", "shelf"])
@@ -190,6 +253,30 @@ def test_shelf_wrong_level_and_summary():
     assert summary["f1"] == pytest.approx(4 / 7)
     assert summary["halusinasyon"] == 1 and summary["ortalama_vlm_sn"] == 3
     assert evaluation.summarize_book_eval([])["f1"] == 0
+
+
+@pytest.mark.parametrize("alternatives, expected", [
+    ([Box(0, 0, 200, 55), Box(0, 45, 200, 98)], Box(0, 0, 200, 98)),
+    ([], Box(0, 0, 180, 60)),
+    ([Box(0, 0, 100, 95)], Box(0, 0, 180, 60)),
+    ([Box(0, 0, 200, 65)], Box(0, 0, 180, 60)),
+])
+def test_evaluation_cropped_shelf_fallback(tmp_path, alternatives, expected):
+    path = tmp_path / "raf.png"
+    Image.new("RGB", (200, 100)).save(path)
+    v = mock.Mock()
+    v.depth_map.return_value = None
+    v.detect.side_effect = [
+        [Detection("shelf", Box(0, 0, 100, 60), .9), Detection("bookcase", Box(80, 0, 180, 60), .8)],
+        [Detection("bookshelf", box, .7) for box in alternatives],
+    ]
+    regions = evaluation._regions(v, path, {"tur": "kitaplik", "raf_sayisi": 1})
+    assert regions == [(1, expected)]
+    assert v.detect.call_args_list == [
+        mock.call(mock.ANY, evaluation.SHELF_PROMPTS),
+        mock.call(mock.ANY, evaluation.SHELF_PROMPTS, imgsz=640),
+    ]
+    v.depth_map.assert_called_once()
 
 
 @pytest.mark.parametrize("draw", [True, False])

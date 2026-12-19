@@ -156,6 +156,54 @@ def shelf_scene(db_session, tmp_path, monkeypatch):
     return db_session, obs, shelf, make_stack
 
 
+@pytest.mark.parametrize("shared", [False, True])
+def test_cropped_shelf_fallback_before_detector_unload(shelf_scene, monkeypatch, shared):
+    session, obs, shelf, _ = shelf_scene
+    shelf.detector_prompt = "bookshelf, shelf"
+    session.add(Item(name="Devlet", detector_prompt="book", aliases=[]))
+    if shared:
+        session.add(Item(name="raf", detector_prompt="shelf, rack", aliases=[]))
+    session.commit()
+    monkeypatch.setattr(pipeline.get_settings(), "support_prompts", ["keyboard"])
+    v = pipeline.vision()
+
+    def detect(image, prompts, *, imgsz=None):
+        v.unload_detector.assert_not_called()
+        if imgsz is not None:
+            assert imgsz == 640 and prompts == ["bookshelf", "shelf"]
+            return [Detection("bookshelf", Box(10, 0, 290, 440), .8)]
+        if "bookshelf" in prompts:
+            return [Detection("shelf", Box(0, 0, 260, 250), .9)]
+        return []
+
+    v.detect.side_effect = detect
+    pipeline._process(session, obs)
+    assert [c[0] for c in v.method_calls] == [
+        "detect", "detect", "detect", "unload_detector", "depth_map", "unload_depth", "unload",
+    ]
+    assert v.detect.call_args_list[-1].kwargs == {"imgsz": 640}
+    # Ortak istemde ilk kutu da birleşime katılır, aksi halde yalnızca yedek kalır.
+    bottom = pipeline.read_book_spines.call_args_list[0].args[1]
+    assert (bottom.x1, bottom.x2, bottom.y2) == (0 if shared else 10, 290, 440)
+
+
+@pytest.mark.parametrize("levels, count", [(None, 1), (4, 2)])
+def test_cropped_box_skips_fallback_for_desk_or_multiple_shelves(shelf_scene, levels, count):
+    session, obs, anchor, _ = shelf_scene
+    anchor.shelf_levels = levels
+    if levels is None:
+        anchor.detector_prompt = "desk"
+    if count == 2:
+        session.add(Anchor(room_id=obs.room_id, name="ikinci kitaplık", detector_prompt="bookshelf", shelf_levels=4))
+    session.commit()
+    v = pipeline.vision()
+    v.detect.side_effect = lambda image, prompts: (
+        [Detection(anchor.detector_prompt, Box(0, 0, 260, 250), .9)] if anchor.detector_prompt in prompts else []
+    )
+    pipeline._process(session, obs)
+    assert all("imgsz" not in call.kwargs for call in v.detect.call_args_list)
+
+
 def test_book_stack_matching_count_saves_positions(shelf_scene):
     session, obs, shelf, make_stack = shelf_scene
     stack, (top, bottom) = make_stack(["Oblomov", "Devlet"])

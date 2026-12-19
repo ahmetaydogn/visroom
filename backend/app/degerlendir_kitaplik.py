@@ -26,9 +26,9 @@ from PIL import Image, ImageDraw
 from .config import get_settings
 from .degerlendir import _font
 from .gpulock import gpu_lock, unload_ollama_if_loaded
-from .spatial import Box, merge_book_regions, select_anchor_parts, shelf_band_boxes
+from .spatial import Box, merge_book_regions, shelf_band_boxes
 from .textmatch import match_spine_titles
-from .worker.vision import Vision, open_image, resize_for_inference, scale_box
+from .worker.vision import Vision, open_image, resize_for_inference, scale_box, select_shelf_with_fallback
 from .worker.vlm import read_book_spines
 
 SHELF_PROMPTS = ["bookshelf", "bookcase", "shelf", "shelving unit"]
@@ -100,14 +100,11 @@ def _regions(v: Vision, path: Path, case: dict) -> list[tuple[int | None, Box]]:
         detections = v.detect(work, SHELF_PROMPTS if shelf else ["book", "books"])
         if not detections:
             return []
-        depth = v.depth_map(work) if shelf else None
-        boxes = [d.box for d in detections]
         if shelf:
-            scores = {i: d.conf for i, d in enumerate(detections)}
-            _, merged, _ = select_anchor_parts(boxes, scores, depth, shelf=True)
+            merged, _ = select_shelf_with_fallback(v, work, SHELF_PROMPTS, detections, v.depth_map(work))
             boxes = [merged]
         else:
-            boxes = merge_book_regions(boxes)
+            boxes = merge_book_regions([d.box for d in detections])
         boxes = [scale_box(Box(b.x1, b.y1, b.x2, b.y2), 1 / scale) for b in boxes]
     if shelf:
         return shelf_band_boxes(boxes[0], case["raf_sayisi"])

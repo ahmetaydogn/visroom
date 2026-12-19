@@ -41,6 +41,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   Kitaplıkta (`shelf=True`) düzlem aranmaz. Örtüşen parçanın maskesi ile güncel birleşik maskenin
   ortanca derinlik farkı görüntünün derinlik aralığının en çok %25'i olabilir. Derinlik yoksa veya
   maskelerden biri eksik ya da boşsa kutuların örtüşmesi yeterlidir.
+  Yakın çekimde yalnızca kitaplığın üst yarısı tespit edilirse worker `unload_detector` öncesinde `imgsz=640` yedeğini dener.
   Destek istemleri eşyalarla AYNI geçişte tespit edilmez (YOLOE kutuya tek sınıf verir; "bottle" "water bottle"ı çalar).
   Maske yoksa eski kutu kuralları. Bilinen sınır: masanın ARKASINDA kalan nesne (görünen alt kenarı masanın
   arka kenarı) 2B'de masanın arka kenarında duran nesneden ayırt edilemez.
@@ -52,6 +53,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   (`num_predict=512`, `repeat_penalty=1.2`). Katalog boşsa çağrı yapılmaz. `textmatch.match_spine_titles`
   Türkçe harfleri katlar, tam metni ve kayan kelime pencerelerini ad ve takma adlarla karşılaştırır.
   Eşiği geçen iki farklı kitabın puan farkı 0,05'ten küçükse eşleşme elenir.
+  Dikey sırtlarda (`gx/gy >= 1.15`) yalnızca raf şeridi OCR öncesinde saat yönünün tersine 90° döndürülür.
 - Tespit istemleri virgülle eşanlamlı alabilir (`textmatch.prompt_list`): "bottle, plastic bottle". Kelime seçimi
   çok önemli: "water bottle" 3/6, "bottle" 6/6; "notebook" laptop ile karışıyor, "open notebook" daha iyi.
 - `backend/app/textmatch.py`: Türkçe ad eşleştirme (ekler, ünsüz yumuşaması) ve "üstünde / en alt rafta" ayrıştırma.

@@ -12,7 +12,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from ..config import get_settings
-from ..spatial import Box
+from ..spatial import Box, prefer_wider_shelf, select_anchor_parts, shelf_looks_cropped
 
 
 @lru_cache(maxsize=1)
@@ -53,7 +53,7 @@ class Vision:
         self._depth = None
 
     # --- tespit (YOLOE-26, açık kelimeli) ---
-    def detect(self, image: Image.Image, prompts: list[str]) -> list[Detection]:
+    def detect(self, image: Image.Image, prompts: list[str], *, imgsz: int | None = None) -> list[Detection]:
         if not prompts:
             return []
         from ultralytics import YOLOE
@@ -69,7 +69,8 @@ class Vision:
             self._set_classes(classes)
             self._detector_classes = classes
         result = self._detector.predict(
-            image, conf=self.s.detect_conf, imgsz=self.s.detect_imgsz, retina_masks=True, verbose=False
+            image, conf=self.s.detect_conf, imgsz=self.s.detect_imgsz if imgsz is None else imgsz,
+            retina_masks=True, verbose=False,
         )[0]
         # retina_masks: maskeler orijinal görüntü boyutunda (H, W) gelir.
         masks = (result.masks.data.cpu().numpy() > 0.5) if result.masks is not None else [None] * len(result.boxes)
@@ -160,6 +161,26 @@ def _free_cuda() -> None:
         return
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+def select_shelf_with_fallback(
+    v: Vision, image: Image.Image, prompts: list[str], detections: list[Detection], depth: np.ndarray | None = None,
+) -> tuple[Box, list[Detection]]:
+    """Birleşik kitaplık kutusunu ve yalnızca yedek seçildiyse yeni tespitleri döndür."""
+    def merge(parts: list[Detection]) -> Box:
+        _, box, _ = select_anchor_parts(
+            [d.box for d in parts], {i: d.conf for i, d in enumerate(parts)}, depth, shelf=True,
+        )
+        return box
+
+    merged = merge(detections)
+    if shelf_looks_cropped(merged, image.size):
+        alt = v.detect(image, prompts, imgsz=640)
+        if alt:
+            candidate = merge(alt)
+            if prefer_wider_shelf(merged, candidate):
+                return candidate, alt
+    return merged, []
 
 
 def with_depth(box: Box, depth: np.ndarray | None) -> Box:

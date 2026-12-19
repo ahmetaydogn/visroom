@@ -115,6 +115,17 @@ def fake_ultralytics(monkeypatch):
     monkeypatch.setitem(sys.modules, "ultralytics", mod)
 
 
+def test_detect_imgsz_override_is_per_call(fake_ultralytics):
+    v = Vision()
+    v._detector = det = _FakeYOLOE()
+    image = Image.new("RGB", (32, 32))
+    with mock.patch.object(det, "predict", wraps=det.predict) as predict:
+        v.detect(image, ["bookshelf"])
+        v.detect(image, ["bookshelf"], imgsz=640)
+        v.detect(image, ["bookshelf"])
+    assert [c.kwargs["imgsz"] for c in predict.call_args_list] == [v.s.detect_imgsz, 640, v.s.detect_imgsz]
+
+
 def test_detect_caches_text_embeddings_per_class_list(fake_ultralytics):
     """Eşya ve destek istemleri arasında gidip gelince her liste yalnızca bir kez kodlanır."""
     v = Vision()

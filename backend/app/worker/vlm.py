@@ -9,6 +9,7 @@ import logging
 import math
 
 import httpx
+import numpy as np
 from PIL import Image, ImageDraw
 
 from ..config import get_settings
@@ -120,6 +121,18 @@ def crop_region(image: Image.Image, box: Box, pad_frac: float = 0.08, max_side: 
     return resize_for_inference(image.crop((left, top, right, bottom)), max_side)[0]
 
 
+def needs_vertical_rotation(image: Image.Image, min_ratio: float = 1.15) -> bool:
+    """Dikey sırtlarda parlaklık soldan sağa daha hızlı değişir."""
+    if image.width < 2 or image.height < 2:
+        return False
+    gray = np.asarray(image.convert("L"), dtype=np.float32)
+    gx = float(np.mean(np.abs(np.diff(gray, axis=1))))
+    gy = float(np.mean(np.abs(np.diff(gray, axis=0))))
+    if gy <= 1e-6:
+        return False
+    return gx / gy >= min_ratio
+
+
 def spine_question(orientation: str = "stack") -> str:
     order = (
         "Scan the entire shelf from TOP to BOTTOM and LEFT to RIGHT. Read vertical spines from LEFT to RIGHT."
@@ -161,7 +174,10 @@ def read_book_spines(
     if not catalog:
         return []
     try:
-        encoded = _encode(crop_region(image, box, pad_frac))
+        cropped = crop_region(image, box, pad_frac)
+        if orientation == "shelf" and needs_vertical_rotation(cropped):
+            cropped = cropped.rotate(90, expand=True)
+        encoded = _encode(cropped)
     except ValueError:
         return []
     prompt = spine_question(orientation)
