@@ -60,6 +60,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
 - `backend/app/whereabouts.py`: son görüldü / en sık görüldü sorguları ve LLM'e giden olgu metni.
 - `backend/app/llm.py`: önce veritabanından olguları getir, sonra küçük yerel LLM'e cümle kurdur. LLM olguda olmayanı uydurmamalı.
 - `backend/app/worker/`: GPU işleri (`vision.py` modeller, `pipeline.py` akış, `matching.py` eşleştirme).
+  DINOv2 gömmesinde uzun ince eşyaların uçları kesilmesin diye `vision.pad_square` kırpmaları gri dolguyla kareye tamamlar.
 - `backend/app/worker/speech.py` Türkçe sesi yerel `faster-whisper medium` ile yazıya döker.
   Yalnızca worker `EXTRAS="[vision,speech]"` ile kurulur. Model `visroom:gpu_lock` altında çalışır.
   CUDA öncesi Ollama boşaltılır, iş sonunda Whisper bellekten çıkarılır. Otomatik seçimde CUDA

@@ -33,6 +33,15 @@ def open_image(path: str | Path) -> Image.Image:
         return ImageOps.exif_transpose(img).convert("RGB")
 
 
+def pad_square(image: Image.Image, color: tuple[int, int, int] = (128, 128, 128)) -> Image.Image:
+    """Görüntüyü en-boy oranını koruyarak RGB kareye tamamla."""
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
+    if rgb.width == rgb.height:
+        return rgb
+    side = max(rgb.width, rgb.height)
+    return ImageOps.pad(rgb, (side, side), color=color)
+
+
 @dataclass
 class Detection:
     prompt: str
@@ -107,7 +116,8 @@ class Vision:
             self._embedder = (proc, model, device)
         proc, model, device = self._embedder
         with torch.inference_mode():
-            inputs = proc(images=crops, return_tensors="pt").to(device)
+            # Kare dolgu, DINOv2'nin merkez kırpmasında uzun ince eşyaların uçlarındaki kaybı azaltır.
+            inputs = proc(images=[pad_square(c) for c in crops], return_tensors="pt").to(device)
             feats = model(**inputs).pooler_output
             feats = torch.nn.functional.normalize(feats, dim=-1)
         return feats.cpu().tolist()
