@@ -11,7 +11,7 @@ from PIL import Image
 from app import gpulock
 from app.gpulock import gpu_lock
 from app.models import (
-    Anchor, Item, Observation, ObservationSource, Relation, Room, Sighting, Stack, StackMember,
+    Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Room, Sighting, Stack, StackMember,
 )
 from app.spatial import Box
 from app.whereabouts import last_seen
@@ -265,6 +265,55 @@ def test_ambiguous_shelf_spines_skipped(shelf_scene):
     pipeline._process(session, obs)
     session.commit()
     assert session.query(Sighting).count() == 0
+
+
+@pytest.fixture
+def single_book_on_desk(shelf_scene, monkeypatch):
+    """O14: Katalogda yığına ait olmayan tek kitap, masada kimliği belirsiz tek kitap kutusu."""
+    session, obs, desk, _ = shelf_scene
+    desk.name, desk.shelf_levels, desk.detector_prompt = "masa", None, "desk"
+    book = Item(name="Nutuk", detector_prompt="book")
+    session.add(book)
+    session.commit()
+    monkeypatch.setattr(pipeline.get_settings(), "vlm_enabled", True)
+    pipeline.vision().detect.side_effect = lambda img, prompts: (
+        [Detection("desk", DESK, 0.9), Detection(book.detector_prompt, Box(10, 40, 60, 55), 0.8)]
+        if "desk" in prompts else []
+    )
+    return session, obs, desk, book
+
+
+@pytest.mark.parametrize("prompt", ["book", "books"])
+def test_unreferenced_book_without_spine_is_not_saved(single_book_on_desk, prompt):
+    session, obs, _, book = single_book_on_desk
+    book.detector_prompt = prompt
+    pipeline._process(session, obs)
+    session.commit()
+    assert session.query(Sighting).count() == 0
+    pipeline.read_book_spines.assert_called_once()
+
+
+def test_unreferenced_book_identified_by_spine(single_book_on_desk):
+    session, obs, desk, book = single_book_on_desk
+    pipeline.read_book_spines.return_value = ["Nutuk"]
+    pipeline._process(session, obs)
+    session.commit()
+    sg = session.query(Sighting).one()
+    assert (sg.item_id, sg.anchor_id, sg.relation) == (book.id, desk.id, Relation.on)
+    assert sg.detail["source"] == "vlm_spine"
+
+
+def test_referenced_book_identified_by_embedding(single_book_on_desk):
+    session, obs, desk, book = single_book_on_desk
+    vector = [1.0] + [0.0] * (pipeline.get_settings().embed_dim - 1)
+    book.references.append(ItemReference(image_path="kapak.jpg", embedding=vector))
+    pipeline.vision().embed.return_value = [vector]
+    pipeline._process(session, obs)
+    session.commit()
+    sg = session.query(Sighting).one()
+    assert (sg.item_id, sg.anchor_id, sg.relation) == (book.id, desk.id, Relation.on)
+    assert sg.detail["match_distance"] == 0
+    pipeline.read_book_spines.assert_not_called()
 
 
 @pytest.mark.parametrize("enabled", [True, False])

@@ -155,7 +155,9 @@ def _prepare_catalog(session, obs: Observation, s: Settings) -> _Catalog:
     item_prompts = {it.id: set(prompt_list(it.detector_prompt)) for it in tracked}
     refs = {it.id: [list(r.embedding) for r in it.references if r.embedding is not None] for it in tracked}
     refs = {item_id: embs for item_id, embs in refs.items() if embs}
-    no_ref = [it for it in tracked if it.id not in refs]
+    # Katalogda tek kitap olsa bile kutudan hangi kitap olduğu anlaşılamaz.
+    book_ids = {it.id for it in books}
+    no_ref = [it for it in tracked if it.id not in refs and it.id not in book_ids]
     return _Catalog(
         anchor_by_id={a.id: a for a in anchors}, anchors_by_prompt=anchors_by_prompt, stacks=stacks, books=books,
         prompt_owners=prompt_owners, main_prompts=sorted(prompts | extra_distractors), support_only=support_only,

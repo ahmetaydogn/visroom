@@ -269,6 +269,32 @@ def test_video_spines_only_three_largest_regions_preferring_sharp_frames(worker,
     assert [id(call.args[0]) for call in read.call_args_list] == [id(images[i]) for i in [3, 2, 4]]
 
 
+@pytest.mark.parametrize("enabled, titles", [(False, []), (True, []), (True, ["Nutuk"])])
+def test_video_unreferenced_book_needs_spine(worker, db_session, enabled, titles):
+    obs, v, _, settings = worker
+    settings.vlm_enabled = enabled
+    settings.support_prompts = []
+    desk = Anchor(room_id=obs.room_id, name="masa", detector_prompt="desk")
+    book = Item(name="Nutuk", detector_prompt="book")
+    db_session.add_all([desk, book])
+    db_session.commit()
+    v.detect.return_value = [
+        Detection("desk", Box(0, 50, 100, 100), 0.9),
+        Detection("book", Box(10, 40, 60, 55), 0.8),
+    ]
+    pipeline.read_book_spines.return_value = titles
+    pipeline._process_video(db_session, obs)
+    db_session.commit()
+
+    assert pipeline.read_book_spines.call_count == (3 if enabled else 0)
+    if not titles:
+        assert db_session.query(Sighting).count() == 0
+        return
+    sg = db_session.query(Sighting).one()
+    assert (sg.item_id, sg.anchor_id, sg.relation) == (book.id, desk.id, Relation.on)
+    assert sg.detail == {"source": "vlm_spine", "video_frames": 3, "video_total_frames": 3}
+
+
 def test_video_stack_without_vlm_counts_empty_frames(worker, db_session):
     obs, v, extract, settings = worker
     settings.vlm_enabled = False
@@ -453,6 +479,8 @@ class TestVideoAPI:
 def test_video_web_controls():
     html = (main.WEB_DIR / "index.html").read_text(encoding="utf-8")
     assert "innerHTML" not in html
+    assert "for (let i = 0; i < 450; i++)" in html
+    assert "Video taraması zaman aşımına uğradı; worker durumunu kontrol edin." in html
     for part in ('id="video"', 'id="uploadVideoBtn"', 'id="videoStatus"', 'onclick="uploadVideo()"',
                  '"/observations/video"', "`/observations/${obs.id}`", "`/observations/${obs.id}/sightings`"):
         assert part in html

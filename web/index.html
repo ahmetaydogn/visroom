@@ -239,11 +239,15 @@ async function uploadVideo() {
   try {
     const obs = await api("/observations/video", { method: "POST", body: form });
     status.textContent = "Video bu bilgisayarda taranıyor…";
-    while (true) {
+    let current = obs;
+    for (let i = 0; i < 450; i++) {
       await new Promise(resolve => setTimeout(resolve, 2000));
-      const current = await api(`/observations/${obs.id}`);
+      current = await api(`/observations/${obs.id}`);
       if (current.status === "failed") throw new Error(current.error || "Video taranamadı.");
       if (current.status === "done") break;
+    }
+    if (current.status !== "done") {
+      throw new Error("Video taraması zaman aşımına uğradı; worker durumunu kontrol edin.");
     }
     const rows = await api(`/observations/${obs.id}/sightings`);
     const results = rows.map(row =>
