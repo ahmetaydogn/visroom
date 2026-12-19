@@ -1,0 +1,105 @@
+# Visroom: Codex için notlar
+
+Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük metinler Türkçe olsun. Kod tanımlayıcıları İngilizce.
+
+## Kısıtlar (kullanıcının kararları)
+- **Her şey yerel.** Fotoğraflar, ses ve videolar bulut API'lerine gönderilmez. LLM de yerel (Ollama).
+- **GPU: RTX 4060, 8 GB VRAM.** Modeller aynı anda bellekte tutulmaz: tek GPU worker işleri sırayla yapar,
+  aşama aşama boşaltır (tespit → `unload_detector`, derinlik → `unload_depth`, iş sonu `Vision.unload()`),
+  Ollama `OLLAMA_KEEP_ALIVE=2m` ile modeli boşaltır. `backend/app/gpulock.py`: worker işleri ve `/ask` (LLM)
+  Redis kilidi `visroom:gpu_lock` altında çalışır; worker başlamadan Ollama'nın `/api/ps`'ine bakar, yalnızca
+  yüklü model varsa `keep_alive: 0` ile boşaltır. Redis yoksa uyarıyla kilitsiz devam eder.
+- **Ağ:** docker-compose'daki yayımlanan portlar `127.0.0.1`'e bağlı (şifresiz Postgres yerel ağa açılmasın).
+  Redis'in host portu HİÇ yok: api/worker iç ağdan `redis:6379` kullanır (WSL `wslrelay` 6379 çakışması da biter);
+  hata ayıklama `docker compose exec redis redis-cli`. `OLLAMA_URL` yalnızca yerel host kabul eder, telemetri kapalı.
+  Yeni model eklerken VRAM bütçesini hesapla (YOLOE-26s ~1 GB, DINOv2-small + Depth-Anything-small ~1 GB, LLM 3-4B Q4 ~3 GB).
+- Önce web, sonra mobil. Python ağırlıklı.
+
+## Yapı
+- `backend/app/main.py`: FastAPI uç noktaları.
+- `backend/app/models.py`: SQLAlchemy şeması (Room, Anchor, Item, ItemReference, Stack, Observation, Sighting).
+  Şema henüz `create_all` ile kuruluyor; oturunca Alembic'e geçilecek.
+- `backend/app/spatial.py`: konum ilişkisi kuralları (numpy, testli). Geometri eşikleri dosyanın başında.
+  "Üstünde" maskeyle bulunur, üç katman:
+  1. `surface_mask` maskenin yüksekliğine göre %0–35, %30–70, %50–90 ve %60–100 bantlarını sırayla dener.
+     En az 50 pikselden hesaplanan ilk geçerli yatay düzlem seçilir. Ters derinlikte `by = b·H/span > 1e-9`
+     aranır. Eşik yalnızca yuvarlama payıdır. X eğimi sınırlanmaz. Sabit derinlikte yön aranmaz.
+     Üst bantta `by <= 1e-9` ve o bantta en az %50 uyum varsa duvar pikselleri sonraki bantlardan çıkarılır.
+     Normalde tüm maskenin en az %20'si düzleme uymalıdır (oda1'de tabla %21). Duvar çıkarıldıysa
+     hem kalan piksellerin en az %50'si hem tüm maskenin en az %12'si de yeterlidir.
+     Düzlem yoksa `None` döner. Maske yalnızca duvar doğrulandıysa boşaltılır, aksi halde korunur.
+  2. `support_score`: eşyanın taban noktaları yüzeyin dış bükey zarfında mı + taban derinliği düzleme uyuyor mu.
+     Zarf içi oranı düşük ama düzlem uyumu çok iyiyse de kabul (örtülü köşe).
+  3. `support_chain` + `contact_score`: masada duran şeyler (config `support_prompts`: klavye, kitap, şişe...)
+     destek bölgesine eklenir; eşya bu bölgeye kısa boşlukla değiyorsa ve aradaki derinlik yolunda sıçrama
+     yoksa (aynı yüzey) "üstünde". Duvar dibindeki laptop: masa → klavye → laptop.
+  Tek kayıtlı çapa için worker, `app.degerlendir` ve `app.kesfet` aynı `select_anchor_parts` işlevini kullanır.
+  İlk aday maskesizse diğer maskeli adaylar da incelenir. Geçerli yatay düzlemi olan en güvenli aday seçilir.
+  Örtüşen parçaların yeni piksellerinde ana düzleme göre ortanca hata en çok derinlik aralığının %8'i
+  olmalı ve yeterli piksel varsa yatay yüzey bulunmalı. Böylece duvar ve ayrı sehpa masaya katılmaz.
+  Destek zinciri birleşik maskeden yüzeyi yeniden çıkarır. Kitaplıkta yataylık aranmaz.
+  Destek istemleri eşyalarla AYNI geçişte tespit edilmez (YOLOE kutuya tek sınıf verir; "bottle" "water bottle"ı çalar).
+  Maske yoksa eski kutu kuralları. Bilinen sınır: masanın ARKASINDA kalan nesne (görünen alt kenarı masanın
+  arka kenarı) 2B'de masanın arka kenarında duran nesneden ayırt edilemez.
+- VLM yedeği (`backend/app/worker/vlm.py`): geometri "üstünde" demediyse ve eşya çapanın kutusuyla 2B'de
+  örtüşüyorsa (`spatial.vlm_candidate`), Ollama'daki görsel modele (`VLM_MODEL`) kırmızı kutulu fotoğrafla evet/hayır
+  sorulur. Önce worker'ın GPU modelleri boşaltılır; Ollama `OLLAMA_MAX_LOADED_MODELS=1` ile tek model tutar.
+  Geometri "üstünde" dediyse VLM'e sorulmaz (oda setinde geometri %100).
+- Tespit istemleri virgülle eşanlamlı alabilir (`textmatch.prompt_list`): "bottle, plastic bottle". Kelime seçimi
+  çok önemli: "water bottle" 3/6, "bottle" 6/6; "notebook" laptop ile karışıyor, "open notebook" daha iyi.
+- `backend/app/textmatch.py`: Türkçe ad eşleştirme (ekler, ünsüz yumuşaması) ve "üstünde / en alt rafta" ayrıştırma.
+- `backend/app/whereabouts.py`: son görüldü / en sık görüldü sorguları ve LLM'e giden olgu metni.
+- `backend/app/llm.py`: önce veritabanından olguları getir, sonra küçük yerel LLM'e cümle kurdur. LLM olguda olmayanı uydurmamalı.
+- `backend/app/worker/`: GPU işleri (`vision.py` modeller, `pipeline.py` akış, `matching.py` eşleştirme).
+- `web/index.html`: tek dosyalık arayüz, FastAPI `/` adresinden sunar.
+
+## Komutlar
+```bash
+cd backend && pip install -e ".[dev]" && pytest     # GPU'suz testler
+docker compose up -d --build                        # tüm sistem
+python scripts/deneme.py data/ornek/*.webp          # uçtan uca: kayıt + foto yükle + sonuçları yazdır
+python scripts/sor.py "Cüzdanım nerede?"            # soru sor
+# Konum doğruluğunu ölç (DB'ye yazmaz; klasörde beklenen.json gerekir). Git Bash'te başa MSYS_NO_PATHCONV=1 ekle.
+docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/ornek     # oda seti (ayar)
+docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar   # masa yakın çekim seti (ayar)
+docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar --vlm   # + VLM yedeği
+docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/test1     # DOKUNULMAMIŞ test seti
+# test2 (2. dokunulmamış set, 20 foto) için beklenen.json henüz yok; etiketlenince aynı komutla /data/test2
+# Kişisel eşya (DINOv2) mesafe ve eşik ölçümü; DB'ye yazmaz. Klasörde referans/ ve pozitif/ (isteğe bağlı negatif_zor/) olur.
+# Eşik AYARLAYAN araçtır: dokunulmamış setleri (test1, test2, test_coklu_aci, test_odalar) verme.
+docker compose exec -w /root/.cache/weights worker python -m app.degerlendir_esya /data/benim_esyam/stanley_termos \
+    --prompts "thermos, bottle, water bottle" --neg /data/daginik_masalar --neg /data/pc_setup [--no-draw]
+# Keşif: beklenen.json'u olmayan klasörü DB'ye yazmadan tara -> kesif_ozet.json, beklenen_taslak.json, kesif_gorsel/
+docker compose exec -w /root/.cache/weights worker python -m app.kesfet /data/daginik_masalar [--limit 10] [--vlm] [--ciz-hepsi]
+docker compose exec -w /root/.cache/weights worker python -m app.kesfet /data/odalar --oda [--limit 15] [--vlm] [--ciz-hepsi]
+# DB'yi sıfırlama: `docker compose down -v` KULLANMA (~10 GB model önbelleği gider). Güvenli yol: scripts/deneme.py başı.
+```
+
+## Ortam notları (Windows + Docker Desktop)
+- api/worker `PYTHONPATH=/srv`: bağlanan kod imajdaki pip kopyasından önce bulunmalı (`rq --path` sona ekler).
+- Worker çalışma klasörü `/root/.cache/weights` (kalıcı volume): YOLOE ve MobileCLIP ağırlıkları buraya iner.
+- LLM `qwen3:4b-instruct-2507-q4_K_M`: `qwen3:4b` sadece-düşünen sürüm, `think:false`'u yok sayar.
+- Dockerfile'a `# syntax=` satırı ekleme (frontend imajı çekerken derleme askıda kaldı).
+- Git Bash'te Türkçe içeren `curl -d` bozuluyor; API'yi Python betikleriyle dene.
+
+## Kurallar
+- Geometri ve metin mantığını saf fonksiyonlarda tut, test yaz. GPU kodunu ince tut.
+- Yığın sırası: `position` 1 = en üst. Raf katı: 1 = en alt.
+- Emin olunmayan tespitleri kaydetme (ör. yığın kitap sayısı tutmuyorsa). Yanlış konum, hiç konum olmamasından kötü.
+- Kural değiştirirken üç seti de `app.degerlendir` ile ölç: `data/ornek`, `data/masalar` (biri iyileşip diğeri
+  bozulabiliyor: oda2 örneği) ve `data/test1`.
+- **`data/test1` dokunulmamış ölçüm setidir.** Yalnızca sonucu raporla; ona bakarak eşik, kural veya istem AYARLAMA,
+  hatalarını tek tek ayıklayıp düzeltme. Ayar yalnızca `data/ornek` ve `data/masalar` üzerinde yapılır; aksi halde
+  test1 sonucu genellemeyi ölçmez. Yeni ayar ihtiyacı görülürse yeni fotoğrafla ayrı bir set kur.
+- **`data/test2` de dokunulmamıştır** (aynı kural). `data/daginik_masalar` ve `data/pc_setup`'tan görsellere
+  bakılmadan `seed=42` ile 10'ar foto TAŞINDI (ayrıntı: `data/test2/_DOKUNMA.txt`). Kalan 40+40 foto ayar/keşif
+  setidir (`app.kesfet`); `beklenen_taslak.json` kullanıcı onaylamadan `beklenen.json` yapılmaz.
+- **`data/test_coklu_aci` de dokunulmamıştır** (3. set, aynı kural): 3 bütün masa (masa7, masa9, masa10), 9 foto.
+  Masa bazında bölündü (`seed=42`): aynı masanın açıları ayar ile test arasında paylaşılmaz. Kesinlikle ayar için
+  kullanılmaz (ayrıntı: `data/test_coklu_aci/_DOKUNMA.txt`).
+- **`data/test_odalar` da dokunulmamıştır** (4. set, aynı kural). Pinterest'ten 50 oda fotoğrafı
+  `seed=42` ile ayrıldı. Ayar için kullanılmaz. Ayrıntılar `data/test_odalar/_DOKUNMA.txt` dosyasında.
+- Kural değiştirirken önce gerçek fotoğrafta ölç (bkz. `data/ornek/maske_hata_ayikla.py`), sonra sentetik maskeyle test yaz.
+
+## Yol haritası
+README.md'deki "Yol haritası" bölümüne bak ve aşama bitince işaretle.
