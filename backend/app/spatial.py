@@ -80,7 +80,15 @@ SUPPORT_MIN = 0.6        # taban noktalarının en az bu kadarı zarfın içinde
 SUPPORT_DEPTH_TOL = 0.08  # |taban derinliği - düzlem tahmini| / görüntünün derinlik aralığı
 # İkinci kademe: zarfın içinde daha az ama düzlemle çok iyi uyuşuyorsa (masanın örtülü köşesindeki laptop).
 SUPPORT_MIN_WEAK = 0.3
-TOP_SLICE = 0.35          # yüzey düzlemi maskenin dikey uzunluğunun üst bu kadarına uydurulur
+TOP_SLICE = 0.35
+SURFACE_BANDS = ((0.0, TOP_SLICE), (0.30, 0.70), (0.50, 0.90), (0.60, 1.0))
+MIN_PLANE_POINTS = 50
+MIN_SURFACE_FRAC = 0.20   # tüm maske içindeki pay (oda1'de tabla yalnızca %21)
+MIN_DEPTH_SPAN = 1e-6
+MIN_TABLE_SLOPE = 1e-9    # düz duvarda sayısal yuvarlama pozitif eğim üretebilir
+MIN_WALL_BAND_FRAC = 0.50  # gürültülü bir üst bandı duvar saymamak için
+MIN_VISIBLE_FRAC = 0.50    # duvar dışındaki piksellerin en az yarısı
+MIN_TABLE_FRAC = 0.12      # küçük bir masa ucu duvarı ana çapa yapmasın
 CONTACT_MIN = 0.3         # destek zinciri: taban sütunlarının en az bu kadarı bölgeye değmeli
 CONTACT_JUMP = 0.05       # tabandan temasa giden yolda 3 px'lik adımda izin verilen en büyük derinlik sıçraması / aralık
 CONTACT_TOTAL = 0.12      # taban ile temas noktası arasındaki toplam derinlik farkı / aralık
@@ -165,46 +173,88 @@ def _mask_outline(mask: np.ndarray) -> np.ndarray:
 def fit_plane(depth: np.ndarray, mask: np.ndarray, max_points: int = 20000, keep: float = 0.7) -> np.ndarray | None:
     """Maskedeki piksellere d = a·x + b·y + c uydur. Aykırıları (ayaklar, üstteki eşyalar) atmak için:
     uydur, en iyi 'keep' oranını tut, tekrar uydur. Dönen: [a, b, c]."""
-    ys, xs = np.nonzero(mask)
-    if xs.size < 50:
+    return _fit_points(depth, *np.nonzero(mask), max_points, keep)
+
+
+def _fit_points(
+    depth: np.ndarray, ys: np.ndarray, xs: np.ndarray, max_points: int = 20000, keep: float = 0.7,
+) -> np.ndarray | None:
+    """Bant başına yeniden tam boy maske oluşturmadan aynı düzlem hesabını yap."""
+    if xs.size < MIN_PLANE_POINTS:
         return None
     if xs.size > max_points:
         idx = np.linspace(0, xs.size - 1, max_points).astype(int)
         xs, ys = xs[idx], ys[idx]
     A = np.stack([xs, ys, np.ones_like(xs)], axis=1).astype(np.float64)
     d = depth[ys, xs].astype(np.float64)
-    coef = np.linalg.lstsq(A, d, rcond=None)[0]
+    coef, _, rank, _ = np.linalg.lstsq(A, d, rcond=None)
+    if rank < 3:  # tek satır veya sütun eğimi belirlemeye yetmez
+        return None
     for _ in range(2):
         res = np.abs(A @ coef - d)
         good = res <= np.quantile(res, keep)
-        coef = np.linalg.lstsq(A[good], d[good], rcond=None)[0]
+        coef, _, rank, _ = np.linalg.lstsq(A[good], d[good], rcond=None)
+        if rank < 3:
+            return None
     return coef
 
 
+def is_horizontal_plane(plane: np.ndarray, shape: tuple[int, int], span: float) -> bool:
+    """Alçak ve çapraz açılarda x eğimi büyük olabilir. Yalnızca y yönünü kullan."""
+    return bool(span <= MIN_DEPTH_SPAN or plane[1] * shape[0] / span > MIN_TABLE_SLOPE)
+
+
+def _surface_fit(
+    depth: np.ndarray, ys: np.ndarray, xs: np.ndarray, span: float,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """İlk geçerli düzlem ve piksel seçimi. Seçim None ise özgün maskeyi koru.
+    Duvar kanıtı var ama tabla yoksa seçim tümüyle boş olur."""
+    if ys.size < MIN_PLANE_POINTS:
+        return None, None
+    # Bantlar piksel sayısına göre değil, maskenin dikey uzunluğuna göre. Aksi halde oda1'de
+    # geniş halı (74 bin piksel) dar tablayı (21 bin piksel) daha ilk bantta bastırır.
+    height = ys[-1] - ys[0]
+    wall = None
+    for start, end in SURFACE_BANDS:
+        lo = np.searchsorted(ys, ys[0] + start * height)
+        hi = np.searchsorted(ys, ys[0] + end * height, side="right")
+        rows, cols = ys[lo:hi], xs[lo:hi]
+        if wall is not None:
+            keep = ~wall[lo:hi]
+            rows, cols = rows[keep], cols[keep]
+        plane = _fit_points(depth, rows, cols)
+        if plane is None:
+            continue
+        predicted = plane[0] * xs + plane[1] * ys + plane[2]
+        fits = np.abs(depth[ys, xs] - predicted) <= SUPPORT_DEPTH_TOL * span
+        if not is_horizontal_plane(plane, depth.shape, span):
+            # Geçiş bandında duvar ile tabla arasındaki derinlik basamağı sahte bir pozitif
+            # eğim üretebilir. Üstteki duvara uyan pikselleri alt bantlara taşıma.
+            if start == 0 and fits[lo:hi].mean() >= MIN_WALL_BAND_FRAC:
+                wall = fits
+            continue
+        if wall is not None:
+            fits &= ~wall
+        count = np.count_nonzero(fits)
+        if count >= MIN_SURFACE_FRAC * ys.size:
+            return plane, fits
+        if wall is not None and count >= MIN_TABLE_FRAC * ys.size:
+            remaining = ys.size - np.count_nonzero(wall)
+            if count >= MIN_VISIBLE_FRAC * remaining:
+                return plane, fits
+    return None, np.zeros_like(wall) if wall is not None else None
+
+
 def surface_mask(anchor: Box, depth: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray | None]:
-    """Çapanın YÜZEYİ: maskenin, tabla düzlemine uyan pikselleri.
-    Düzlem maskenin ÜST DİLİMİNE (TOP_SLICE) uydurulur: tabla her zaman maskenin üstündedir. Bütün maskeye uydurulursa
-    YOLOE'nin maskeye kattığı ayaklar ve halı/zemin düzlemi kendine çeker ve onlar da 'yüzey' sayılır
-    (oda1: sandalyenin oturağı halıya değdiği için 'masanın üstünde' çıkıyordu).
-    Zarfa zemin girerse masanın önündeki her şey 'masanın üstü' sayılır. Dönen: (yüzey, düzlem)."""
-    if depth is None:
+    """Yatay düzlem bulunamazsa yalnızca doğrulanmış duvarda desteği boşalt."""
+    if depth is None or anchor.mask is None:
         return anchor.mask, None
     ys, xs = np.nonzero(anchor.mask)
-    if ys.size < 50:
+    plane, fits = _surface_fit(depth, ys, xs, _depth_span(depth))
+    if fits is None:
         return anchor.mask, None
-    # Üst dilim piksel SAYISINA göre değil, maskenin dikey UZUNLUĞUNA göre: oda1'de maskeye karışan halı
-    # (74 bin px) tabladan (21 bin px) büyüktü; "piksellerin üst yarısı" halının ortasına düşüyordu.
-    upper = np.zeros_like(anchor.mask)
-    top = ys <= ys.min() + TOP_SLICE * (ys.max() - ys.min())
-    upper[ys[top], xs[top]] = True
-    plane = fit_plane(depth, upper)
-    if plane is None:
-        return anchor.mask, None
-    fits = np.abs(depth[ys, xs] - (plane[0] * xs + plane[1] * ys + plane[2])) <= SUPPORT_DEPTH_TOL * _depth_span(depth)
     surface = np.zeros_like(anchor.mask)
     surface[ys[fits], xs[fits]] = True
-    if surface.sum() < 0.2 * anchor.mask.sum():  # düzlem tutmadıysa (çok eğri yüzey) maskeye geri dön
-        return anchor.mask, plane
     return surface, plane
 
 
@@ -251,7 +301,7 @@ def _support_on_surface(
 
 def _depth_span(depth: np.ndarray) -> float:
     lo, hi = np.percentile(depth, [2, 98])
-    return max(float(hi - lo), 1e-6)
+    return max(float(hi - lo), MIN_DEPTH_SPAN)
 
 
 def contact_score(obj: Box, region: np.ndarray, depth: np.ndarray | None = None) -> float:
@@ -344,39 +394,87 @@ def merge_parts(main: Box, parts: list[Box], depth: np.ndarray | None = None) ->
 
 
 def merge_parts_indices(main: Box, parts: list[Box], depth: np.ndarray | None = None) -> tuple[Box, list[int]]:
-    """merge_parts + gerçekten birleştirilen 'parts' indeksleri (artan sırada). Hiçbiri birleşmezse (main, []).
-    Düzlem surface_mask ile (maskenin üst dilimi) bulunur: bütün maskeye uydurulursa YOLOE'nin maskeye kattığı
-    halı/ayak pikselleri düzlemi kendine çeker ve _coplanar yanlış karar verir."""
-    merged = main
-    rest = list(range(len(parts)))
-    plane = surface_mask(main, depth)[1] if depth is not None and main.mask is not None else None
+    """Ana parçayı değiştirmeden birleştir. İndeksler yalnızca 'parts' içinde, artan sırada."""
+    boxes = [main, *parts]
+    _, merged, taken = _merge_candidates(boxes, list(range(len(boxes))), depth, reselect=False)
+    return merged, [i - 1 for i in taken]
+
+
+def select_anchor_parts(
+    boxes: list[Box], confidences: dict[int, float], depth: np.ndarray | None = None, *, shelf: bool = False,
+) -> tuple[int, Box, list[int]]:
+    """Tek kayıtlı çapa için ana tespiti seç ve örtüşen parçaları birleştir.
+    Güven sözlüğünün anahtarları, dönen ana indeks ve ek parçaların indeksleri 'boxes' içindedir."""
+    if not confidences:
+        raise ValueError("En az bir çapa adayı gerekli")
+    order = sorted(confidences, key=lambda i: (-confidences[i], i))
+    return _merge_candidates(boxes, order, depth, reselect=True, shelf=shelf)
+
+
+def _anchor_plane(mask: np.ndarray, depth: np.ndarray, span: float, shelf: bool) -> np.ndarray | None:
+    """Birleştirmede referans alınacak düzlem. Kitaplık dikey olabilir, önceki gibi üst dilimi kullan."""
+    ys, xs = np.nonzero(mask)
+    if shelf and ys.size:
+        top = ys <= ys[0] + TOP_SLICE * (ys[-1] - ys[0])
+        return _fit_points(depth, ys[top], xs[top])
+    return _surface_fit(depth, ys, xs, span)[0]
+
+
+def _merge_candidates(
+    boxes: list[Box], order: list[int], depth: np.ndarray | None, *, reselect: bool, shelf: bool = False,
+) -> tuple[int, Box, list[int]]:
+    main, *rest = order
+    if not rest:
+        return main, boxes[main], []
+    plane = span = None
+    candidates = order if reselect and not shelf else order[:1]
+    if depth is not None and any(boxes[i].mask is not None for i in candidates):
+        span = _depth_span(depth)
+        for pos, i in enumerate(candidates):
+            if boxes[i].mask is None:
+                continue
+            plane = _anchor_plane(boxes[i].mask, depth, span, shelf)
+            if plane is not None:
+                # Önceki adaylar geçersizdi. Onları yeniden masaya katma.
+                main, rest = i, order[pos + 1:]
+                break
+        if plane is None and not shelf:
+            # Konum ve VLM için kutuyu koru, düzlem kanıtı olmadan maskeyi büyütme.
+            return main, boxes[main], []
+    merged = boxes[main]
     taken: list[int] = []
     changed = True
     while changed:
         changed = False
         for j in list(rest):
-            p = parts[j]
-            if boxes_overlap(merged, p) and _coplanar(p, merged, plane, depth):
+            p = boxes[j]
+            if boxes_overlap(merged, p) and _coplanar(p, merged, plane, depth, span=span, shelf=shelf):
                 mask = merged.mask | p.mask if merged.mask is not None and p.mask is not None else merged.mask
                 merged = Box(min(merged.x1, p.x1), min(merged.y1, p.y1), max(merged.x2, p.x2), max(merged.y2, p.y2),
                              mask=mask)
                 rest.remove(j)
                 taken.append(j)
                 changed = True
-    return merged, sorted(taken)
+    return main, merged, sorted(taken)
 
 
-def _coplanar(part: Box, merged: Box, plane, depth) -> bool:
+def _coplanar(part: Box, merged: Box, plane, depth, *, span: float | None = None, shelf: bool = False) -> bool:
     """Parçanın yeni pikselleri ana parçanın düzlemine uyuyor mu? Aynı masanın iki yarısı aynı düzlemdedir;
     masanın arkasıyla birlikte sehpayı kapsayan bir 'desk' tespiti uymaz (oda2'de birleşip yüzeyi bozuyordu)."""
     if plane is None or part.mask is None or merged.mask is None:
         return True
     new = part.mask & ~merged.mask
     ys, xs = np.nonzero(new)
-    if ys.size < 50:
+    if ys.size < MIN_PLANE_POINTS:
         return True
+    if span is None:
+        span = _depth_span(depth)
     res = np.median(np.abs(depth[ys, xs] - (plane[0] * xs + plane[1] * ys + plane[2])))
-    return float(res) <= SUPPORT_DEPTH_TOL * _depth_span(depth)
+    if res > SUPPORT_DEPTH_TOL * span:
+        return False
+    # Tabla ile kesişen duvarın ortanca hatası küçük olabilir. Yeni bölgenin kendisinde de
+    # yatay bir yüzey ara, ortak pikseller duvara masa görünümü vermesin.
+    return shelf or _surface_fit(depth, ys, xs, span)[0] is not None
 
 
 def relation(

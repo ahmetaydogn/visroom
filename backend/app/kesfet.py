@@ -1,7 +1,7 @@
 """Keşif taraması: beklenen.json'u OLMAYAN büyük fotoğraf klasörlerini veritabanına yazmadan hızlıca tara.
 
 Her fotoğrafta degerlendir.py ile aynı adımlar: YOLOE tespit (eşyalar + çapalar, destek istemleri ayrı geçişte)
--> derinlik -> masa parçalarını birleştirme (merge_parts_indices) -> destek zinciri -> best_anchor -> vlm_candidate.
+-> derinlik -> masa seçimi ve birleştirme (select_anchor_parts) -> destek zinciri -> best_anchor -> vlm_candidate.
 
 Kullanım (worker konteynerinde, GPU ile; Git Bash'te başa MSYS_NO_PATHCONV=1):
     docker compose exec -w /root/.cache/weights worker python -m app.kesfet /data/daginik_masalar [--limit 10] [--vlm] [--ciz-hepsi]
@@ -32,7 +32,7 @@ PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
 # Araçların kendi çıktıları (degerlendir *_sonuc.jpg, kesfet *_kesif.jpg) yeniden taranmasın.
 OUTPUT_SUFFIXES = ("_sonuc", "_kesif")
 
-ANCHOR_PROMPTS = ["desk", "table"]  # en güvenlisi çapa olur
+ANCHOR_PROMPTS = ["desk", "table"]
 OTHER_ANCHORS = ["chair", "bed", "shelf", "bookshelf"]  # tespit edilsin ama zincire girmesin
 
 # Eşya anahtarı (beklenen.json'daki gibi İngilizce) -> Türkçe ad.
@@ -277,7 +277,7 @@ def scan_folder(folder: Path, limit: int = 10, use_vlm: bool = False, draw_all: 
     from .config import get_settings
     from .gpulock import unload_ollama_if_loaded
     from .models import Relation
-    from .spatial import best_anchor, merge_parts_indices, support_chain, vlm_candidate
+    from .spatial import best_anchor, select_anchor_parts, support_chain, vlm_candidate
     from .worker.vision import Vision, open_image, resize_for_inference, with_depth
 
     s = get_settings()
@@ -317,16 +317,13 @@ def scan_folder(folder: Path, limit: int = 10, use_vlm: bool = False, draw_all: 
             depth = v.depth_map(img) if dets else None
             boxes = [with_depth(d.box, depth) for d in dets]
 
-            anchor_idx = [i for i, d in enumerate(dets) if d.prompt in ANCHOR_PROMPTS]
-            desk_i = max(anchor_idx, key=lambda i: dets[i].conf) if anchor_idx else None
-            desk, n_parts = None, 0
-            if desk_i is not None:
-                desk = boxes[desk_i]
-                parts = [boxes[i] for i in anchor_idx if i != desk_i]
-                merged, taken = merge_parts_indices(desk, parts, depth)
+            candidates = {i: d.conf for i, d in enumerate(dets) if d.prompt in ANCHOR_PROMPTS}
+            desk_i = desk = None
+            if candidates:
+                desk_i, desk, taken = select_anchor_parts(boxes, candidates, depth)
                 n_parts = 1 + len(taken)
                 if taken:
-                    desk = with_depth(merged, depth)
+                    desk = with_depth(desk, depth)
                 if desk.mask is not None:
                     others = [boxes[i] for i, d in enumerate(dets) if d.prompt not in no_chain]
                     desk = replace(desk, support=support_chain(desk, others, depth))

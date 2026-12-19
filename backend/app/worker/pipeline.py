@@ -13,7 +13,7 @@ from ..db import SessionLocal
 from ..gpulock import gpu_lock, unload_ollama_if_loaded
 from ..models import Anchor, Item, ItemReference, Observation, Relation, Sighting, Stack
 from ..spatial import (
-    best_anchor, group_stacks, inside_shelf, merge_parts_indices, neighbors, shelf_level, support_chain,
+    best_anchor, group_stacks, inside_shelf, neighbors, select_anchor_parts, shelf_level, support_chain,
     vlm_candidate, x_overlap, y_overlap,
 )
 from ..textmatch import prompt_list
@@ -144,12 +144,13 @@ def _process(session, obs: Observation) -> None:
             # Tek çapa: örtüşen parçalarını birleştir (YOLOE büyük masayı parça parça verebilir).
             # Yalnızca gerçekten birleşen parçalar "kullanıldı" sayılır: örtüşüp düzlem şartından kalanlar
             # (masanın arkasıyla sehpayı kapsayan tespit) başka bir eşyaya/çapaya aday kalır.
-            parts = [boxes[i] for i in cand[1:]]
-            merged, taken = merge_parts_indices(boxes[cand[0]], parts, depth)
+            main, merged, taken = select_anchor_parts(
+                boxes, {i: dets[i].conf for i in cand}, depth, shelf=bool(group[0].shelf_levels),
+            )
             if taken:
-                boxes[cand[0]] = with_depth(merged, depth)
-                used.update(cand[1:][j] for j in taken)
-            pairs = {group[0].id: cand[0]}
+                boxes[main] = with_depth(merged, depth)
+                used.update(taken)
+            pairs = {group[0].id: main}
         elif any(a.embedding is None for a in group):
             pairs = dict(zip([a.id for a in group], cand))
         else:

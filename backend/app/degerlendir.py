@@ -24,11 +24,11 @@ from PIL import Image, ImageDraw, ImageFont
 from .config import get_settings
 from .models import Relation
 from .textmatch import prompt_list
-from .spatial import best_anchor, merge_parts_indices, support_chain, surface_mask, vlm_candidate
+from .spatial import best_anchor, select_anchor_parts, support_chain, surface_mask, vlm_candidate
 from .worker.vision import Vision, open_image, resize_for_inference, with_depth
 from .worker.vlm import ask_on
 
-ANCHOR_PROMPTS = ["desk", "table"]  # en güvenlisi çapa olur
+ANCHOR_PROMPTS = ["desk", "table"]
 OTHER_ANCHORS = ["chair", "bed", "shelf"]  # tespit edilsin ama zincire girmesin (pipeline'daki gibi)
 
 
@@ -72,18 +72,15 @@ def evaluate(folder: Path, use_vlm: bool = False) -> None:
         depth = v.depth_map(img) if dets else None
         boxes = [with_depth(d.box, depth) for d in dets]
 
-        anchor_idx = [i for i, d in enumerate(dets) if d.prompt in ANCHOR_PROMPTS]
-        desk_i = max(anchor_idx, key=lambda i: dets[i].conf) if anchor_idx else None
-        desk = None
+        candidates = {i: d.conf for i, d in enumerate(dets) if d.prompt in ANCHOR_PROMPTS}
+        desk_i = desk = None
         merged_note = ""
-        if desk_i is not None:
+        if candidates:
             others = [boxes[i] for i, d in enumerate(dets) if d.prompt not in no_chain]
             # (eşyalar da destek olabilir: kalemlik defterin, defter masanın üstünde)
-            desk = boxes[desk_i]
-            parts = [boxes[i] for i in anchor_idx if i != desk_i]
-            merged, taken = merge_parts_indices(desk, parts, depth)
+            desk_i, desk, taken = select_anchor_parts(boxes, candidates, depth)
             if taken:
-                desk = with_depth(merged, depth)
+                desk = with_depth(desk, depth)
                 merged_note = f"  ({1 + len(taken)} parçadan birleştirildi)"
             if desk.mask is not None:
                 desk = replace(desk, support=support_chain(desk, others, depth))

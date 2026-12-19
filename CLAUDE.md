@@ -21,15 +21,23 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   Şema henüz `create_all` ile kuruluyor; oturunca Alembic'e geçilecek.
 - `backend/app/spatial.py`: konum ilişkisi kuralları (numpy, testli). Geometri eşikleri dosyanın başında.
   "Üstünde" maskeyle bulunur, üç katman:
-  1. `surface_mask`: çapanın yüzeyi = maskenin, üst dilimine (TOP_SLICE) uydurulan düzleme (`d = a·x + b·y + c`,
-     Depth Anything disparity'si) uyan pikselleri. Ayaklar ve YOLOE'nin maskeye kattığı halı/zemin elenir.
+  1. `surface_mask` maskenin yüksekliğine göre %0–35, %30–70, %50–90 ve %60–100 bantlarını sırayla dener.
+     En az 50 pikselden hesaplanan ilk geçerli yatay düzlem seçilir. Ters derinlikte `by = b·H/span > 1e-9`
+     aranır. Eşik yalnızca yuvarlama payıdır. X eğimi sınırlanmaz. Sabit derinlikte yön aranmaz.
+     Üst bantta `by <= 1e-9` ve o bantta en az %50 uyum varsa duvar pikselleri sonraki bantlardan çıkarılır.
+     Normalde tüm maskenin en az %20'si düzleme uymalıdır (oda1'de tabla %21). Duvar çıkarıldıysa
+     hem kalan piksellerin en az %50'si hem tüm maskenin en az %12'si de yeterlidir.
+     Düzlem yoksa `None` döner. Maske yalnızca duvar doğrulandıysa boşaltılır, aksi halde korunur.
   2. `support_score`: eşyanın taban noktaları yüzeyin dış bükey zarfında mı + taban derinliği düzleme uyuyor mu.
      Zarf içi oranı düşük ama düzlem uyumu çok iyiyse de kabul (örtülü köşe).
   3. `support_chain` + `contact_score`: masada duran şeyler (config `support_prompts`: klavye, kitap, şişe...)
      destek bölgesine eklenir; eşya bu bölgeye kısa boşlukla değiyorsa ve aradaki derinlik yolunda sıçrama
      yoksa (aynı yüzey) "üstünde". Duvar dibindeki laptop: masa → klavye → laptop.
-  Çapa tek kayıtlıysa örtüşen ve AYNI DÜZLEMDEKİ tespit parçaları birleştirilir (`merge_parts`): YOLOE geniş
-  fotoğraflarda masayı 2-3 parça verir; düzlem şartı, masanın arkasıyla sehpayı kapsayan tespiti dışarıda tutar.
+  Tek kayıtlı çapa için worker, `app.degerlendir` ve `app.kesfet` aynı `select_anchor_parts` işlevini kullanır.
+  İlk aday maskesizse diğer maskeli adaylar da incelenir. Geçerli yatay düzlemi olan en güvenli aday seçilir.
+  Örtüşen parçaların yeni piksellerinde ana düzleme göre ortanca hata en çok derinlik aralığının %8'i
+  olmalı ve yeterli piksel varsa yatay yüzey bulunmalı. Böylece duvar ve ayrı sehpa masaya katılmaz.
+  Destek zinciri birleşik maskeden yüzeyi yeniden çıkarır. Kitaplıkta yataylık aranmaz.
   Destek istemleri eşyalarla AYNI geçişte tespit edilmez (YOLOE kutuya tek sınıf verir; "bottle" "water bottle"ı çalar).
   Maske yoksa eski kutu kuralları. Bilinen sınır: masanın ARKASINDA kalan nesne (görünen alt kenarı masanın
   arka kenarı) 2B'de masanın arka kenarında duran nesneden ayırt edilemez.
@@ -58,7 +66,7 @@ docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /da
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/test1     # DOKUNULMAMIŞ test seti
 # test2 (2. dokunulmamış set, 20 foto) için beklenen.json henüz yok; etiketlenince aynı komutla /data/test2
 # Kişisel eşya (DINOv2) mesafe ve eşik ölçümü; DB'ye yazmaz. Klasörde referans/ ve pozitif/ (isteğe bağlı negatif_zor/) olur.
-# Eşik AYARLAYAN araçtır: dokunulmamış setleri (test1, test2, test_coklu_aci) verme.
+# Eşik AYARLAYAN araçtır: dokunulmamış setleri (test1, test2, test_coklu_aci, test_odalar) verme.
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir_esya /data/benim_esyam/stanley_termos \
     --prompts "thermos, bottle, water bottle" --neg /data/daginik_masalar --neg /data/pc_setup [--no-draw]
 # Keşif: beklenen.json'u olmayan klasörü DB'ye yazmadan tara -> kesif_ozet.json, beklenen_taslak.json, kesif_gorsel/
@@ -88,6 +96,8 @@ docker compose exec -w /root/.cache/weights worker python -m app.kesfet /data/da
 - **`data/test_coklu_aci` de dokunulmamıştır** (3. set, aynı kural): 3 bütün masa (masa7, masa9, masa10), 9 foto.
   Masa bazında bölündü (`seed=42`): aynı masanın açıları ayar ile test arasında paylaşılmaz. Kesinlikle ayar için
   kullanılmaz (ayrıntı: `data/test_coklu_aci/_DOKUNMA.txt`).
+- **`data/test_odalar` da dokunulmamıştır** (4. set, aynı kural). Pinterest'ten 50 oda fotoğrafı
+  `seed=42` ile ayrıldı. Ayar için kullanılmaz. Ayrıntılar `data/test_odalar/_DOKUNMA.txt` dosyasında.
 - Kural değiştirirken önce gerçek fotoğrafta ölç (bkz. `data/ornek/maske_hata_ayikla.py`), sonra sentetik maskeyle test yaz.
 
 ## Yol haritası
