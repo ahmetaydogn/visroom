@@ -1,4 +1,4 @@
-"""Seçilen görsel modelle konum doğrulama ve katalogsuz kitap sırtı okuma."""
+"""Seçilen görsel modelle konum doğrulama, eksik eşya tarama ve katalogsuz kitap sırtı okuma."""
 
 from __future__ import annotations
 
@@ -127,6 +127,68 @@ def _chat(encoded: str, prompt: str, num_predict: int, *, repeat_penalty: float 
 def _ask_once(image: Image.Image, box: Box, item: str, anchor: str) -> bool | None:
     text = _chat(_encode(mark(image, box)), question(item, anchor), 5)
     return parse_answer(text) if text else None
+
+
+def missing_items_question(items: list[str], anchors: list[str]) -> str:
+    return (
+        f"Candidate items: {json.dumps(items, ensure_ascii=False)}. "
+        f"Allowed anchors (supporting surfaces): {json.dumps(anchors, ensure_ascii=False)}. "
+        "Look ONLY for the listed items. Include an item ONLY if it is clearly visible and you can "
+        "clearly see it resting on exactly one listed surface, either directly or on top of other "
+        "objects resting on that surface. Mere overlap in the image is not evidence of support. "
+        "Omit anything unseen, unclear, on the floor, hanging, held or worn by a person. "
+        "Never guess. If unsure about the item or its support, omit it. "
+        'Return ONLY a JSON object {"<item>": "<anchor>"} using the exact labels from the lists. '
+        "If nothing qualifies, return {}."
+    )
+
+
+def parse_missing_items(text: str, allowed_items: list[str], allowed_anchors: list[str]) -> dict[str, str] | None:
+    """Bozuk yanıtta None, geçerli ama eşleşmesiz yanıtta boş sözlük döndür."""
+    if not isinstance(text, str):
+        return None
+    text = strip_thinking(text)
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end < start or "<think>" in text.casefold() or "[" in text[:start] or text.startswith('"'):
+        return None
+    try:
+        pairs = json.loads(text[start:end + 1])
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(pairs, dict):
+        return None
+    items = {label.casefold(): label for label in allowed_items}
+    anchors = {label.casefold(): label for label in allowed_anchors}
+    result = {}
+    for key, value in pairs.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            return None
+        item = items.get(key.casefold())
+        anchor = anchors.get(value.casefold())
+        if item and anchor:
+            result[item] = anchor
+    return result
+
+
+def find_missing_items(
+    image: Image.Image, items: list[str], anchors: list[str], *, retries: int = 1,
+) -> dict[str, str]:
+    """Adayları tek istekte sor. Geçerli bir boş yanıtı yeniden deneme."""
+    if not items or not anchors:
+        return {}
+    try:
+        encoded = _encode(resize_for_inference(image, MAX_SIDE)[0])
+        prompt = missing_items_question(items, anchors)
+        for _ in range(retries + 1):
+            text = _chat(encoded, prompt, 256)
+            result = parse_missing_items(text, items, anchors) if text else None
+            if result is not None:
+                return result
+    except Exception as exc:
+        # İsteğe bağlı taramadaki bir hata diğer tespitlerin kaydını engellemesin.
+        log.warning("Eksik eşya taraması başarısız oldu (%s)", type(exc).__name__)
+    log.warning("Eksik eşya taramasında VLM'den geçerli yanıt alınamadı")
+    return {}
 
 
 def crop_region(image: Image.Image, box: Box, pad_frac: float = 0.08, max_side: int = MAX_SIDE) -> Image.Image:

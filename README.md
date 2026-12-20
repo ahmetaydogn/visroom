@@ -66,6 +66,18 @@ Veritabanını sıfırlarken `docker compose down -v` **kullanmayın**: model ö
 OpenRouter örneği için [`.env.example`](.env.example) dosyasına bak. `CLOUD_API_KEY` değerini yalnızca `.env`
 dosyasına yaz. Dış sunucularda HTTPS zorunludur. Ayarları uygulamak için `docker compose up -d api worker` çalıştır.
 
+### İsteğe bağlı eksik eşya taraması
+
+`VLM_MISSING_ITEMS_ENABLED=false` varsayılan ayardır. Bu durumda tarama ek çağrı yapmaz ve ek maliyet oluşturmaz.
+`.env` içinde `true` seçersen worker, YOLOE'nin hiç bulamadığı eşyaları fotoğraf başına tek bir JSON isteğinde
+seçilen görsel modele sorar. Geçersiz yanıtta bir kez daha dener. Yalnızca raf dışı bir çapanın üstünde
+açıkça görülen eşyaları kaydeder. Referans fotoğrafı olan eşyalar, kitaplar, yığın üyeleri ve ortak istemli
+adaylar taramaya girmez. Bu ayar, konum doğrulamasını ve kitap okumayı yöneten `VLM_ENABLED` ayarından bağımsızdır.
+
+`VIDEO_MAX_MISSING_VLM_FRAMES=5` taramayı video başına en net beş uygun kareyle sınırlar. `0` yalnızca videodaki
+eksik eşya taramasını kapatır. Bulut VLM seçtiysen tarama sırasında küçültülmüş tam fotoğraf veya video karesi
+ile aday eşya ve çapa istemleri sağlayıcıya gönderilir. Ayar değişince `docker compose up -d worker` çalıştır.
+
 ### Oda videosu tarama (Seçenek A+)
 
 Önce odayı seçin. Web arayüzünün 4. bölümünde MP4, MOV, WebM, MKV, AVI veya M4V dosyası seçip
@@ -160,7 +172,9 @@ curl -X POST localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 - [x] **Aşama 1, iskelet:** API, şema, elle konum bildirme, kitap yığını, soru cevap, fotoğraf işleme hattı.
 - [ ] **Aşama 1, gerçek fotoğraflarla ayar:** 30-50 oda fotoğrafıyla `spatial.py` eşiklerini ve `MATCH_THRESHOLD`'u ayarlamak.
-  Ölçüm aracı: `python -m app.degerlendir <klasör> [--vlm]` (etiketli fotoğraflar, DB'ye yazmaz).
+  Ölçüm aracı: `python -m app.degerlendir <klasör> [--vlm] [--vlm-missing]` (etiketli fotoğraflar, DB'ye yazmaz).
+  `--vlm-missing` worker ayarından bağımsız olarak eksik eşya taramasını çalıştırır. Etiketsiz adayları da
+  sorar, olası yanlış pozitifleri ve tespit edilemeyenler dahil tüm beklenen eşyalar üzerinden doğruluğu gösterir.
   Şu an: oda seti 13/13; 9 farklı masanın yakın çekimleri geometriyle %56, geometri + VLM ile %84 (27/32).
   Dokunulmamış test seti (`data/test1`, başka bir oda, 8 foto, ayar yapılmadan): konum 15/17 (%88); 2 hata da masanın
   hiç tespit edilmediği fotoğrafta (hutch'lı masa önden "shelf" görünüyor). Tespit: mikrofon 0/6 (hiçbir istemle).
@@ -181,5 +195,6 @@ curl -X POST localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 - [x] **Aşama 3 (Ses)** — Yerel Türkçe konuşma tanıma, mikrofon veya dosyayla soru sorma ve konum notu ekleme.
 - [x] **Aşama 4 (Video)** — Seçenek A+ ile akıllı anahtar kare seçimi, toplu GPU işleme ve çoklu kare konsensüsü.
 - [x] **Görev 4.4** — LLM ve VLM için ayrı ayrı seçilebilen OpenAI uyumlu bulut desteği.
+- [x] **Görev 4.5** — Fotoğraf ve videoda seçmeli VLM eksik eşya taraması.
 - [ ] **Aşama 5:** Toplanan fotoğraflarla kendi YOLO modelini ince ayar (fine-tune) etmek.
 - [ ] **Aşama 6:** Mobil uygulama (aynı API üzerine).

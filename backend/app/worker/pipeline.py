@@ -24,7 +24,7 @@ from .video import consolidate_video_sightings, extract_keyframes, sharpness_sco
 from .vision import (
     Detection, Vision, crop, open_image, resize_for_inference, scale_box, select_shelf_with_fallback, with_depth,
 )
-from .vlm import ask_on, read_book_spines
+from .vlm import ask_on, find_missing_items, read_book_spines
 
 log = logging.getLogger("visroom.worker")
 _vision: Vision | None = None
@@ -310,6 +310,43 @@ def _read_frame_books(frame: _Frame, obs: Observation, catalog: _Catalog, missin
     ))
 
 
+def _missing_items(frame: _Frame, catalog: _Catalog) -> list[tuple[Item, str]]:
+    """Konumu belirsiz olsa bile tespit edilmiş eşyayı tekrar sorma."""
+    seen = {sg.item_id for sg in frame.sightings}
+    missing = []
+    for it in catalog.no_ref:
+        # Gömme bekleyen referanslar henüz catalog.refs içinde değildir.
+        if it.id in seen or it.references:
+            continue
+        prompts = catalog.item_prompts[it.id]
+        if prompts and all(catalog.no_ref_owners[p] == 1 for p in prompts):
+            missing.append((it, prompt_list(it.detector_prompt)[0]))
+    return missing
+
+
+def _missing_item_anchors(frame: _Frame, catalog: _Catalog) -> dict[str, int]:
+    """Karede tek bir raf dışı çapayı belirten birincil istemleri seç."""
+    by_label = defaultdict(list)
+    for aid in frame.anchor_boxes:
+        anchor = catalog.anchor_by_id[aid]
+        if not anchor.shelf_levels and (labels := prompt_list(anchor.detector_prompt)):
+            by_label[labels[0]].append(aid)
+    return {label: ids[0] for label, ids in by_label.items() if len(ids) == 1}
+
+
+def _find_frame_missing_items(frame: _Frame, obs: Observation, catalog: _Catalog) -> None:
+    anchors = _missing_item_anchors(frame, catalog)
+    items = {label: it.id for it, label in _missing_items(frame, catalog)}
+    if not anchors or not items:
+        return
+    matches = find_missing_items(frame.work_img, list(items), list(anchors))
+    for item, anchor in matches.items():
+        frame.sightings.append(Sighting(
+            item_id=items[item], observation_id=obs.id, anchor_id=anchors[anchor], relation=Relation.on,
+            detail={"source": "vlm_missing"}, bbox=None, confidence=0.65,
+        ))
+
+
 def _process(session, obs: Observation) -> None:
     """Tek fotoğrafı GPU kilidi altında işle."""
     s = get_settings()
@@ -328,13 +365,17 @@ def _process(session, obs: Observation) -> None:
     v.unload_depth()
     _match_frame(v, frame, catalog, obs, s.match_threshold)
 
-    # Her iki VLM yolu aynı boşaltma sınırından geçer. Bundan sonra Vision çağrılmaz.
-    if s.vlm_enabled and frame.anchor_boxes and (frame.uncertain or catalog.books):
+    # Eksik eşya taraması tek başına açıkken de önce Vision boşaltılır.
+    check_locations = s.vlm_enabled and bool(frame.uncertain or catalog.books)
+    if frame.anchor_boxes and (check_locations or (s.vlm_missing_items_enabled and _missing_items(frame, catalog))):
         v.unload()
-        _ask_vlm(frame.work_img, frame.uncertain, frame.anchor_boxes, catalog.anchor_by_id)
-        missing = _missing_books(frame, catalog)
-        if missing:
-            _read_frame_books(frame, obs, catalog, missing)
+        if check_locations:
+            _ask_vlm(frame.work_img, frame.uncertain, frame.anchor_boxes, catalog.anchor_by_id)
+            missing = _missing_books(frame, catalog)
+            if missing:
+                _read_frame_books(frame, obs, catalog, missing)
+        if s.vlm_missing_items_enabled:
+            _find_frame_missing_items(frame, obs, catalog)
     # Konumu bulunamayan tespitler kaydedilmez: "son görüldü" bilgisini "konumu belirsiz" ile ezerlerdi.
     # (CLAUDE.md: yanlış konum, hiç konum olmamasından kötü; belirsiz kayıt da önceki doğru konumu gölgeler.)
     sightings = frame.sightings
@@ -357,10 +398,11 @@ def _book_coverage(frame: _Frame, catalog: _Catalog) -> int:
 
 
 def _video_vlm(frames: list[_Frame], obs: Observation, catalog: _Catalog) -> None:
-    """Belirsiz konumları doğrula, kitaplar için alanı geniş ve net en fazla üç kareyi oku."""
+    """Konum doğrulama ve kitap okumadan sonra en net uygun karelerde eksik eşyaları ara."""
+    s = get_settings()
     candidates = []
     for frame in frames:
-        if not frame.anchor_boxes:
+        if not s.vlm_enabled or not frame.anchor_boxes:
             continue
         if any(sg.relation not in (Relation.on, Relation.inside) for sg, _, _ in frame.uncertain):
             _ask_vlm(frame.work_img, frame.uncertain, frame.anchor_boxes, catalog.anchor_by_id)
@@ -373,6 +415,15 @@ def _video_vlm(frames: list[_Frame], obs: Observation, catalog: _Catalog) -> Non
     candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
     for _, _, frame, missing in candidates[:3]:
         _read_frame_books(frame, obs, catalog, missing)
+
+    if s.vlm_missing_items_enabled and s.video_max_missing_vlm_frames > 0:
+        eligible = [
+            frame for frame in frames
+            if _missing_item_anchors(frame, catalog) and _missing_items(frame, catalog)
+        ]
+        eligible.sort(key=lambda frame: sharpness_score(frame.image), reverse=True)
+        for frame in eligible[:s.video_max_missing_vlm_frames]:
+            _find_frame_missing_items(frame, obs, catalog)
 
 
 def _process_video(session, obs: Observation) -> None:
@@ -408,7 +459,7 @@ def _process_video(session, obs: Observation) -> None:
         # DINOv2 dahil tüm modelleri VLM'den önce ve hata durumunda da boşalt.
         v.unload()
 
-    if s.vlm_enabled:
+    if s.vlm_enabled or s.vlm_missing_items_enabled:
         _video_vlm(frames, obs, catalog)
     located = consolidate_video_sightings([frame.sightings for frame in frames])
     session.add_all(located)

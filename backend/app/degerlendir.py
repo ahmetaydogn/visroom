@@ -2,7 +2,7 @@
 tespit (YOLOE) -> derinlik -> çapa seçimi -> destek zinciri -> ilişki.
 
 Kullanım (worker konteynerinde, GPU ile):
-    docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar [--vlm]
+    docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar [--vlm] [--vlm-missing]
 
 Klasörde beklenen.json olmalı: {"foto.webp": {"tablet": "on", "shoe": "not_on", ...}, ...}
 Her eşya için en güvenli tespit değerlendirilir (pipeline da eşya başına tek tespit kaydeder).
@@ -26,7 +26,7 @@ from .models import Relation
 from .textmatch import prompt_list
 from .spatial import best_anchor, select_anchor_parts, support_chain, surface_mask, vlm_candidate
 from .worker.vision import Vision, open_image, resize_for_inference, with_depth
-from .worker.vlm import ask_on
+from .worker.vlm import ask_on, find_missing_items
 
 ANCHOR_PROMPTS = ["desk", "table"]
 OTHER_ANCHORS = ["chair", "bed", "shelf"]  # tespit edilsin ama zincire girmesin (pipeline'daki gibi)
@@ -39,7 +39,7 @@ def _font(size: int):
         return ImageFont.load_default()
 
 
-def evaluate(folder: Path, use_vlm: bool = False) -> None:
+def evaluate(folder: Path, use_vlm: bool = False, use_vlm_missing: bool = False) -> None:
     s = get_settings()
     labels = json.loads((folder / "beklenen.json").read_text(encoding="utf-8"))
     names = labels.get("_esyalar", {})
@@ -59,6 +59,7 @@ def evaluate(folder: Path, use_vlm: bool = False) -> None:
     rows_out = []
     all_prompts: list[str] = []  # tüm tespitlerin istemleri (çeldirici sayımı için)
     vlm_queue = []  # (satır indeksi ya da None, foto, kutu, eşya istemi): geometri "üstünde" demedi + masayla örtüşüyor
+    missing_queue: dict[str, list[str]] = {}  # fotoğraf -> tespit edilemeyen tüm adaylar
     images = {}
     for photo, expected in labels.items():
         if photo.startswith("_"):
@@ -92,6 +93,9 @@ def evaluate(folder: Path, use_vlm: bool = False) -> None:
             cand = [i for i, d in enumerate(dets) if d.prompt in syn.get(prompt, [prompt])]
             exp = expected.get(prompt)
             if not cand:
+                # Etiketsiz adayları da sor ki yanlış pozitifler ölçülebilsin.
+                if use_vlm_missing and desk is not None:
+                    missing_queue.setdefault(photo, []).append(prompt)
                 if exp:
                     missed += 1
                     print(f"  {names.get(prompt, prompt):16} bulunamadı                 beklenen {exp}")
@@ -123,8 +127,9 @@ def evaluate(folder: Path, use_vlm: bool = False) -> None:
     if distractors:
         found = Counter(d for d in all_prompts if d in distractors)
         print(f"    çeldirici tespitleri (eşya sayılmadı): {dict(found.most_common()) or 0}")
-    if use_vlm and vlm_queue:
+    if (use_vlm and vlm_queue) or use_vlm_missing:
         v.unload()  # pipeline'daki gibi: GPU modelleri boşalt, sonra VLM
+    if use_vlm and vlm_queue:
         print("\n--- VLM (geometri belirsiz) ---")
         t_total = 0.0
         for row, photo, box, item in vlm_queue:
@@ -142,6 +147,39 @@ def evaluate(folder: Path, use_vlm: bool = False) -> None:
         c2 = sum(r[4] for r in rows_out)
         print(f"\n### Konum doğruluğu (geometri + VLM): {c2}/{total} ({100 * c2 / max(total, 1):.0f}%)"
               f"  |  {len(vlm_queue)} VLM çağrısı, ortalama {t_total / len(vlm_queue):.1f} sn")
+    if use_vlm_missing:
+        print("\n--- VLM eksik eşya taraması ---")
+        recovered = wrong_on = vlm_unexpected = 0
+        for photo, missing in missing_queue.items():
+            by_label = {(syn.get(key) or [key])[0]: key for key in missing}
+            if len(by_label) != len(missing):
+                # Ortak birincil istem iki adayı birleştirmesin. Özgün eşya adlarıyla sor.
+                by_label = {key: key for key in missing}
+            matches = find_missing_items(images[photo], list(by_label), ["desk"])
+            for label in matches:
+                prompt = by_label[label]
+                exp = labels[photo].get(prompt)
+                if exp == "on":
+                    recovered += 1
+                    note = "kurtarıldı (on)"
+                elif exp == "not_on":
+                    wrong_on += 1
+                    note = "yanlış on (beklenen not_on)"
+                else:
+                    vlm_unexpected += 1
+                    note = "beklenmeyen on (etiketsiz, olası YP)"
+                if exp:
+                    rows_out.append([photo, prompt, exp, "on", exp == "on"])
+                print(f"  {photo}: {names.get(prompt, prompt)} — {note}")
+        covered = sum(r[4] for r in rows_out)
+        expected_count = total + missed
+        print(f"\n### Eksik eşya taraması ({len(missing_queue)} fotoğraf) | kurtarılan on: {recovered}"
+              f"  |  yanlış on: {wrong_on}  |  yeni beklenmeyen / olası YP: {vlm_unexpected}")
+        print(f"### Konum doğruluğu (tarama sonrası): {covered}/{len(rows_out)} "
+              f"({100 * covered / max(len(rows_out), 1):.0f}%)  |  tespit edilemeyen: {expected_count - len(rows_out)}"
+              f"  |  beklenmeyen / olası YP: {unexpected + vlm_unexpected}")
+        print(f"### Toplam kapsama doğruluğu (tüm beklenenler): {covered}/{expected_count} "
+              f"({100 * covered / max(expected_count, 1):.0f}%)")
     wrong = [r for r in rows_out if not r[4]]
     if wrong:
         print("Yanlışlar:")
@@ -174,4 +212,5 @@ def _draw(path, img, dets, boxes, desk, depth, verdicts, names) -> None:
 
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    evaluate(Path(args[0] if args else "/data/masalar"), use_vlm="--vlm" in sys.argv)
+    evaluate(Path(args[0] if args else "/data/masalar"), use_vlm="--vlm" in sys.argv,
+             use_vlm_missing="--vlm-missing" in sys.argv)

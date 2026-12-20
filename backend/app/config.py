@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     # Geometri belirsiz kaldığında "masanın üstünde mi?" diye sorulan yerel görsel model (Ollama).
     vlm_model: str = "qwen3-vl:4b-instruct"
     vlm_enabled: bool = True
+    vlm_missing_items_enabled: bool = False
     cloud_api_base_url: str = "https://openrouter.ai/api/v1"
     cloud_api_key: str = Field(default="", repr=False)
     cloud_llm_model: str = "deepseek/deepseek-v4.1-flash-1214"
@@ -56,6 +57,7 @@ class Settings(BaseSettings):
     video_sample_fps: float = 2.0
     video_max_candidates: int = 60
     video_max_frames: int = 10
+    video_max_missing_vlm_frames: int = 5
     video_min_frame_diff: float = 0.08
     video_min_sharpness_ratio: float = 0.35
     video_max_upload_bytes: int = 100 * 1024 * 1024  # 100 MB

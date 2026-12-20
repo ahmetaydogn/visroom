@@ -8,7 +8,8 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   Örneğin OpenRouter üzerinden `deepseek/deepseek-v4.1-flash-1214` kullanılabilir.
   Dış sunucularda HTTPS zorunludur. `CLOUD_API_KEY` yalnızca `.env` içinde tutulur.
   Bulut LLM'e soru metni ve konum olguları, bulut VLM'e işaretli fotoğraf, video karesi veya
-  kitap sırtı kırpımı gönderilir. Ses kaydı ve video dosyası yerelde kalır.
+  kitap sırtı kırpımı gönderilir. Eksik eşya taraması açıksa bulut VLM'e küçültülmüş tam görüntü
+  ile eşya ve çapa istemleri de gönderilir. Ses kaydı ve video dosyası yerelde kalır.
 - **GPU: RTX 4060, 8 GB VRAM.** Modeller aynı anda bellekte tutulmaz: tek GPU worker işleri sırayla yapar,
   aşama aşama boşaltır (tespit → `unload_detector`, derinlik → `unload_depth`, iş sonu `Vision.unload()`),
   Ollama `OLLAMA_KEEP_ALIVE=2m` ile modeli boşaltır. `backend/app/gpulock.py`: worker işleri ve yerel `/ask`
@@ -54,6 +55,10 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   örtüşüyorsa (`spatial.vlm_candidate`), seçilen görsel modele kırmızı kutulu fotoğrafla evet/hayır
   sorulur. Önce worker'ın GPU modelleri boşaltılır; Ollama `OLLAMA_MAX_LOADED_MODELS=1` ile tek model tutar.
   Geometri "üstünde" dediyse VLM'e sorulmaz (oda setinde geometri %100).
+- Eksik eşya taraması `VLM_MISSING_ITEMS_ENABLED=false` ile kapalıdır ve ek çağrı maliyeti yoktur.
+  `VLM_ENABLED` ayarından bağımsızdır. Açıldığında YOLOE'nin hiç bulamadığı adaylar fotoğraf başına
+  tek JSON isteğinde sorulur. Referanslı eşyalar, kitaplar, yığın üyeleri ve ortak istemli adaylar hariçtir.
+  `VIDEO_MAX_MISSING_VLM_FRAMES=5` taramayı en net beş uygun kareyle sınırlar. `0` yalnızca videoda taramayı kapatır.
 - Kitap sırtları için `worker/vlm.py` VLM'e katalog göndermeden açık OCR uygular
   (Ollama'da `num_predict=512`, `repeat_penalty=1.2`). Katalog boşsa çağrı yapılmaz. `textmatch.match_spine_titles`
   Türkçe harfleri katlar, tam metni ve kayan kelime pencerelerini ad ve takma adlarla karşılaştırır.
@@ -97,6 +102,7 @@ python scripts/sor.py "Cüzdanım nerede?"            # soru sor
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/ornek     # oda seti (ayar)
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar   # masa yakın çekim seti (ayar)
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar --vlm   # + VLM yedeği
+docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar --vlm-missing  # eksik eşyalar ve kapsama
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/test1     # DOKUNULMAMIŞ test seti
 # test2 (2. dokunulmamış set, 20 foto) için beklenen.json henüz yok; etiketlenince aynı komutla /data/test2
 # Kişisel eşya (DINOv2) mesafe ve eşik ölçümü; DB'ye yazmaz. Klasörde referans/ ve pozitif/ (isteğe bağlı negatif_zor/) olur.
@@ -146,3 +152,4 @@ README.md'deki "Yol haritası" bölümüne bak ve aşama bitince işaretle.
 - [x] **Aşama 3 (Ses)** — Görev 3.1 ve 3.2 tamamlandı. Yerel sesli soru ve konum notu destekleniyor.
 - [x] **Aşama 4 (Video)** — Seçenek A+ ile anahtar kare seçimi, toplu GPU işleme ve çoklu kare konsensüsü tamamlandı.
 - [x] **Görev 4.4** — LLM ve VLM için ayrı ayrı seçilebilen OpenAI uyumlu bulut desteği.
+- [x] **Görev 4.5** — Fotoğraf ve videoda seçmeli VLM eksik eşya taraması.
