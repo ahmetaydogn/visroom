@@ -47,7 +47,13 @@ def test_defaults_are_local():
     assert s.cloud_api_key == s.cloud_http_referer == ""
     assert s.cloud_api_base_url == BASE
     assert s.cloud_llm_model == s.cloud_vlm_model == MODEL
+    assert s.cloud_reasoning_effort == "none"
     assert s.cloud_app_title == "Visroom"
+
+
+def test_invalid_cloud_reasoning_effort():
+    with pytest.raises(ValueError, match="cloud_reasoning_effort"):
+        Settings(_env_file=None, cloud_reasoning_effort="invalid")
 
 
 def test_cloud_does_not_relax_ollama_url():
@@ -118,13 +124,26 @@ def test_chat_completion_headers_and_payload(post):
             "Authorization": f"Bearer {KEY}", "Content-Type": "application/json",
             "HTTP-Referer": "https://example.org", "X-Title": "Visroom",
         },
-        json={"model": "text", "messages": messages, "stream": False, "max_tokens": 128, "temperature": 0},
+        json={
+            "model": "text", "messages": messages, "stream": False, "reasoning_effort": "none",
+            "max_tokens": 128, "temperature": 0,
+        },
         timeout=30,
     )
 
 
+@pytest.mark.parametrize("effort", ["low", "medium", "high"])
+def test_chat_completion_forwards_reasoning_effort(post, effort):
+    s = Settings(_env_file=None, cloud_api_key=KEY, cloud_reasoning_effort=effort)
+    post.return_value = completion("evet")
+    cloud_ai.chat_completion([], model=MODEL, settings=s)
+    assert post.call_args.kwargs["json"]["reasoning_effort"] == effort
+
+
 def test_chat_completion_omits_unset_options(post, monkeypatch):
-    s = Settings(_env_file=None, cloud_api_key=KEY, cloud_http_referer=" ", cloud_app_title=" ")
+    s = Settings(
+        _env_file=None, cloud_api_key=KEY, cloud_reasoning_effort="", cloud_http_referer=" ", cloud_app_title=" ",
+    )
     monkeypatch.setattr(cloud_ai, "get_settings", lambda: s)
     post.return_value = completion("evet")
     assert cloud_ai.chat_completion([], model=MODEL) == "evet"
@@ -136,6 +155,7 @@ def test_chat_completion_omits_unset_options(post, monkeypatch):
 
 @pytest.mark.parametrize("body", [
     {}, {"choices": []}, {"choices": None}, {"choices": [{"message": {"content": None}}]},
+    {"choices": [{"message": {"content": ""}}]}, {"choices": [{"message": {"content": "   "}}]},
     {"choices": [{"message": {"content": [{"type": "image_url"}]}}]},
 ])
 def test_unexpected_completion_is_safe(post, body):
@@ -172,12 +192,18 @@ def test_cloud_answer_skips_gpu_and_strips_thinking(cloud_llm, session, post):
     assert result == {"answer": "Termosunu hiç görmedim.", "items": [1], "facts": "- termos: hiç görülmedi."}
     assert post.call_args.kwargs["timeout"] == 120
     assert post.call_args.kwargs["json"] == {
-        "model": "text", "max_tokens": 256, "stream": False,
+        "model": "text", "max_tokens": 256, "stream": False, "reasoning_effort": "none",
         "messages": [
             {"role": "system", "content": llm.SYSTEM},
             {"role": "user", "content": "Olgular:\n- termos: hiç görülmedi.\n\nSoru: Termosum nerede?"},
         ],
     }
+
+
+def test_cloud_answer_uses_facts_on_empty_content(cloud_llm, session, post):
+    post.return_value = completion("")
+    result = llm.answer(session, "Termosum nerede?")
+    assert result["answer"] == "(LLM'e ulaşılamadı: ValueError) - termos: hiç görülmedi."
 
 
 @pytest.mark.parametrize("error", [httpx.ConnectError, KeyError, TypeError, ValueError])
@@ -239,6 +265,7 @@ def check_vision_request(post, prompt, max_tokens, size):
     url = body["messages"][0]["content"][1]["image_url"]["url"]
     assert body == {
         "model": "vision", "stream": False, "temperature": 0, "max_tokens": max_tokens,
+        "reasoning_effort": "none",
         "messages": [{"role": "user", "content": [
             {"type": "text", "text": prompt},
             {"type": "image_url", "image_url": {"url": url}},
@@ -273,6 +300,21 @@ def test_cloud_vlm_token_limits(cloud_vlm, post, budget, expected):
     assert post.call_args.kwargs["json"]["max_tokens"] == expected
 
 
+@pytest.mark.parametrize("status", [401, 429])
+def test_cloud_vlm_logs_only_http_error_class_and_status(cloud_vlm, post, caplog, status):
+    post.return_value = httpx.Response(
+        status, json={"error": f"gizli yanıt {KEY}"},
+        request=httpx.Request("POST", BASE, headers={"Authorization": f"Bearer {KEY}"}),
+    )
+    assert vlm._chat("jpeg", "soru", 5) is None
+    assert any(
+        record.name == vlm.log.name and record.levelname == "WARNING"
+        and "HTTPStatusError" in record.message and str(status) in record.message
+        for record in caplog.records
+    )
+    assert KEY not in caplog.text and "gizli yanıt" not in caplog.text and BASE not in caplog.text
+
+
 def test_cloud_vlm_retry_and_safe_failure(cloud_vlm, post, caplog):
     image, box = cloud_vlm
     post.side_effect = [httpx.ReadTimeout(KEY), completion("Yes.")]
@@ -280,9 +322,10 @@ def test_cloud_vlm_retry_and_safe_failure(cloud_vlm, post, caplog):
     assert post.call_count == 2
 
     post.reset_mock()
-    post.side_effect = [completion(None), completion('["Nutuk"]')]
+    post.side_effect = [completion("   "), completion('["Nutuk"]')]
     assert vlm.read_book_spines(image, box, ["Nutuk"]) == ["Nutuk"]
     assert post.call_count == 2
+    assert "ValueError" in caplog.text
 
     post.reset_mock()
     post.side_effect = httpx.ConnectError(KEY)

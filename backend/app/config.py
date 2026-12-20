@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     cloud_api_key: str = Field(default="", repr=False)
     cloud_llm_model: str = "deepseek/deepseek-v4.1-flash-1214"
     cloud_vlm_model: str = "deepseek/deepseek-v4.1-flash-1214"
+    cloud_reasoning_effort: Literal["", "none", "low", "medium", "high"] = "none"
     cloud_http_referer: str = ""
     cloud_app_title: str = "Visroom"
     whisper_model: str = "medium"

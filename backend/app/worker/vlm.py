@@ -116,7 +116,11 @@ def _chat(encoded: str, prompt: str, num_predict: int, *, repeat_penalty: float 
         r.raise_for_status()
         content = r.json()["message"]["content"]
         return content if isinstance(content, str) else None
-    except (httpx.HTTPError, KeyError, TypeError, ValueError):
+    except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+        error = type(exc).__name__
+        if isinstance(exc, httpx.HTTPStatusError):
+            error = f"{error}, HTTP {exc.response.status_code}"
+        log.warning("VLM isteği başarısız oldu (%s)", error)
         return None
 
 

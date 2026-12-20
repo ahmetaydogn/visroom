@@ -36,6 +36,8 @@ def chat_completion(
         headers["X-Title"] = title
 
     payload = {"model": model, "messages": messages, "stream": False}
+    if s.cloud_reasoning_effort:
+        payload["reasoning_effort"] = s.cloud_reasoning_effort
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
     if temperature is not None:
@@ -55,6 +57,6 @@ def chat_completion(
         text = extract_text_content(data["choices"][0]["message"]["content"])
     except (KeyError, IndexError, TypeError):
         text = None
-    if text is None:
+    if text is None or not text.strip():
         raise ValueError("Bulut API boş veya beklenmeyen içerik döndürdü")
     return text
