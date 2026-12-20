@@ -3,7 +3,8 @@
 Oda fotoğraflarından ve videolarından önemli eşyaları tanıyıp **en son nerede** ve **en sık nerede** görüldüklerini kaydeden,
 sonra "termosum nerede?" sorusuna doğal Türkçe cevap veren yerel bir sistem.
 
-> Her şey senin bilgisayarında çalışır. Fotoğraflar, videolar ve ses kayıtları bulut servislerine gönderilmez.
+> Varsayılan ayarlarda her şey senin bilgisayarında çalışır. LLM ve VLM için Ollama kullanılır.
+> Bulut sağlayıcısını yalnızca paylaşmayı onayladığın veriler için açabilirsin.
 > Hedef donanım: RTX 4060 (8 GB VRAM).
 
 ## Nasıl çalışır
@@ -54,6 +55,17 @@ Veritabanını sıfırlarken `docker compose down -v` **kullanmayın**: model ö
 
 İlk fotoğrafta YOLOE-26 ağırlıkları ve metin kodlayıcısı, DINOv2 ve Depth Anything modelleri indirilir (bir kez).
 
+### İsteğe bağlı bulut sağlayıcısı
+
+`.env` içinde iki ayarı bağımsız seçebilirsin. İkisi de varsayılan olarak `ollama` değerindedir.
+
+- `LLM_PROVIDER=openai_compat` ile soru metni (sesli sorularda yazıya dökülen metin) ve ilgili eşya bilgileri gönderilir.
+- `VLM_PROVIDER=openai_compat` ile konum doğrulaması için işaretli fotoğraf veya video karesi, kitap okuma için
+  yalnızca kırpılan bölge gönderilir. Görüntü kabul eden bir model seç. Ses kaydı ve video dosyası yerelde kalır.
+
+OpenRouter örneği için [`.env.example`](.env.example) dosyasına bak. `CLOUD_API_KEY` değerini yalnızca `.env`
+dosyasına yaz. Dış sunucularda HTTPS zorunludur. Ayarları uygulamak için `docker compose up -d api worker` çalıştır.
+
 ### Oda videosu tarama (Seçenek A+)
 
 Önce odayı seçin. Web arayüzünün 4. bölümünde MP4, MOV, WebM, MKV, AVI veya M4V dosyası seçip
@@ -65,7 +77,7 @@ süresi videonun ilk 30 saniyesiyle sınırlı. Çekim sırasında kamerayı yav
    en fazla 10 anahtar kare seçilir. Geçici JPEG'ler hata durumunda da silinir.
 2. Worker 8 GB VRAM için her modeli tüm karelerde sırayla kullanır. Önce Ollama boşaltılır.
    YOLOE tüm kareleri tarayıp boşaltılır. Derinlik modeli yalnızca tespit olan kareleri işleyip boşaltılır.
-   Geometri ve DINOv2 eşleştirmesi bitince `Vision.unload()` çağrılır. Ardından gerekirse yerel VLM
+   Geometri ve DINOv2 eşleştirmesi bitince `Vision.unload()` çağrılır. Ardından gerekirse seçilen VLM
    belirsiz konumları doğrular. Kitap sırtları, kitaplık ve kitapların en geniş alanı kapladığı en fazla
    üç karede okunur. Alanlar eşitse daha net kareye öncelik verilir.
 3. Her eşya için en çok oy alan konumun en güvenilir tespiti kaydedilir. Konumu belirsiz tespitler
@@ -168,5 +180,6 @@ curl -X POST localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
   - [x] Emin olunmayan "üstünde" ilişkilerinde yerel VLM'e (Qwen3-VL 4B, Ollama) danışmak.
 - [x] **Aşama 3 (Ses)** — Yerel Türkçe konuşma tanıma, mikrofon veya dosyayla soru sorma ve konum notu ekleme.
 - [x] **Aşama 4 (Video)** — Seçenek A+ ile akıllı anahtar kare seçimi, toplu GPU işleme ve çoklu kare konsensüsü.
+- [x] **Görev 4.4** — LLM ve VLM için ayrı ayrı seçilebilen OpenAI uyumlu bulut desteği.
 - [ ] **Aşama 5:** Toplanan fotoğraflarla kendi YOLO modelini ince ayar (fine-tune) etmek.
 - [ ] **Aşama 6:** Mobil uygulama (aynı API üzerine).

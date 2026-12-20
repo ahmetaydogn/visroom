@@ -1,4 +1,4 @@
-"""Yerel Ollama ile konum doğrulama ve katalogsuz kitap sırtı okuma."""
+"""Seçilen görsel modelle konum doğrulama ve katalogsuz kitap sırtı okuma."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import httpx
 import numpy as np
 from PIL import Image, ImageDraw
 
+from .. import cloud_ai
 from ..config import get_settings
 from ..llm import strip_thinking
 from ..spatial import Box
@@ -79,10 +80,24 @@ def _encode(image: Image.Image) -> str:
 
 def _chat(encoded: str, prompt: str, num_predict: int, *, repeat_penalty: float | None = None) -> str | None:
     s = get_settings()
-    options: dict[str, int | float] = {"temperature": 0, "num_predict": num_predict}
-    if repeat_penalty is not None:
-        options["repeat_penalty"] = repeat_penalty
     try:
+        if s.vlm_provider == "openai_compat":
+            messages = [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}},
+                ],
+            }]
+            # Kısa yanıtta akıl yürütme, OCR'de uzun başlık listesi için pay bırak.
+            return cloud_ai.chat_completion(
+                messages, model=s.cloud_vlm_model, max_tokens=64 if num_predict <= 16 else max(num_predict, 1024),
+                temperature=0, timeout=180.0, settings=s,
+            )
+
+        options: dict[str, int | float] = {"temperature": 0, "num_predict": num_predict}
+        if repeat_penalty is not None:
+            options["repeat_penalty"] = repeat_penalty
         r = httpx.post(
             f"{s.ollama_url}/api/chat",
             json={
@@ -186,5 +201,5 @@ def read_book_spines(
         titles = _parse_spines(text) if text else None
         if titles is not None:
             return titles
-    log.warning("Kitap sırtı okumasında Ollama'dan geçerli yanıt alınamadı")
+    log.warning("Kitap sırtı okumasında VLM'den geçerli yanıt alınamadı")
     return []

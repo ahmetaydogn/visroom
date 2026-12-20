@@ -3,10 +3,15 @@
 Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük metinler Türkçe olsun. Kod tanımlayıcıları İngilizce.
 
 ## Kısıtlar (kullanıcının kararları)
-- **Her şey yerel.** Fotoğraflar, ses ve videolar bulut API'lerine gönderilmez. LLM de yerel (Ollama).
+- **Varsayılan %100 yerel (Ollama).** Yalnızca kullanıcının açık onayıyla `.env` içinde
+  `LLM_PROVIDER=openai_compat` ve/veya `VLM_PROVIDER=openai_compat` seçilebilir.
+  Örneğin OpenRouter üzerinden `deepseek/deepseek-v4.1-flash-1214` kullanılabilir.
+  Dış sunucularda HTTPS zorunludur. `CLOUD_API_KEY` yalnızca `.env` içinde tutulur.
+  Bulut LLM'e soru metni ve konum olguları, bulut VLM'e işaretli fotoğraf, video karesi veya
+  kitap sırtı kırpımı gönderilir. Ses kaydı ve video dosyası yerelde kalır.
 - **GPU: RTX 4060, 8 GB VRAM.** Modeller aynı anda bellekte tutulmaz: tek GPU worker işleri sırayla yapar,
   aşama aşama boşaltır (tespit → `unload_detector`, derinlik → `unload_depth`, iş sonu `Vision.unload()`),
-  Ollama `OLLAMA_KEEP_ALIVE=2m` ile modeli boşaltır. `backend/app/gpulock.py`: worker işleri ve `/ask` (LLM)
+  Ollama `OLLAMA_KEEP_ALIVE=2m` ile modeli boşaltır. `backend/app/gpulock.py`: worker işleri ve yerel `/ask`
   Redis kilidi `visroom:gpu_lock` altında çalışır; worker başlamadan Ollama'nın `/api/ps`'ine bakar, yalnızca
   yüklü model varsa `keep_alive: 0` ile boşaltır. Redis yoksa uyarıyla kilitsiz devam eder.
 - **Ağ:** docker-compose'daki yayımlanan portlar `127.0.0.1`'e bağlı (şifresiz Postgres yerel ağa açılmasın).
@@ -46,11 +51,11 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   Maske yoksa eski kutu kuralları. Bilinen sınır: masanın ARKASINDA kalan nesne (görünen alt kenarı masanın
   arka kenarı) 2B'de masanın arka kenarında duran nesneden ayırt edilemez.
 - VLM yedeği (`backend/app/worker/vlm.py`): geometri "üstünde" demediyse ve eşya çapanın kutusuyla 2B'de
-  örtüşüyorsa (`spatial.vlm_candidate`), Ollama'daki görsel modele (`VLM_MODEL`) kırmızı kutulu fotoğrafla evet/hayır
+  örtüşüyorsa (`spatial.vlm_candidate`), seçilen görsel modele kırmızı kutulu fotoğrafla evet/hayır
   sorulur. Önce worker'ın GPU modelleri boşaltılır; Ollama `OLLAMA_MAX_LOADED_MODELS=1` ile tek model tutar.
   Geometri "üstünde" dediyse VLM'e sorulmaz (oda setinde geometri %100).
-- Kitap sırtları için `worker/vlm.py` yerel VLM'e katalog göndermeden açık OCR uygular
-  (`num_predict=512`, `repeat_penalty=1.2`). Katalog boşsa çağrı yapılmaz. `textmatch.match_spine_titles`
+- Kitap sırtları için `worker/vlm.py` VLM'e katalog göndermeden açık OCR uygular
+  (Ollama'da `num_predict=512`, `repeat_penalty=1.2`). Katalog boşsa çağrı yapılmaz. `textmatch.match_spine_titles`
   Türkçe harfleri katlar, tam metni ve kayan kelime pencerelerini ad ve takma adlarla karşılaştırır.
   Eşiği geçen iki farklı kitabın puan farkı 0,05'ten küçükse eşleşme elenir.
   Dikey sırtlarda (`gx/gy >= 1.15`) yalnızca raf şeridi OCR öncesinde saat yönünün tersine 90° döndürülür.
@@ -58,7 +63,8 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   çok önemli: "water bottle" 3/6, "bottle" 6/6; "notebook" laptop ile karışıyor, "open notebook" daha iyi.
 - `backend/app/textmatch.py`: Türkçe ad eşleştirme (ekler, ünsüz yumuşaması) ve "üstünde / en alt rafta" ayrıştırma.
 - `backend/app/whereabouts.py`: son görüldü / en sık görüldü sorguları ve LLM'e giden olgu metni.
-- `backend/app/llm.py`: önce veritabanından olguları getir, sonra küçük yerel LLM'e cümle kurdur. LLM olguda olmayanı uydurmamalı.
+- `backend/app/llm.py`: önce veritabanından olguları getir, sonra seçilen LLM'e cümle kurdur. LLM olguda olmayanı uydurmamalı.
+  Bulut LLM çağrısı GPU kilidi almaz. LLM ve VLM için ortak bulut istemcisi `backend/app/cloud_ai.py` dosyasındadır.
 - `backend/app/worker/`: GPU işleri (`vision.py` modeller, `pipeline.py` akış, `matching.py` eşleştirme).
   DINOv2 gömmesinde uzun ince eşyaların uçları kesilmesin diye `vision.pad_square` kırpmaları gri dolguyla kareye tamamlar.
 - `backend/app/worker/speech.py` Türkçe sesi yerel `faster-whisper medium` ile yazıya döker.
@@ -75,7 +81,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   görüntü farkına göre en fazla 10 anahtar kare seçer. Geçici JPEG'ler hata durumunda da silinir.
   `pipeline._process_video` GPU kilidi altında Ollama'yı bir kez boşaltır. Tüm karelerde YOLOE
   ve kesik kitaplık yedeği → `unload_detector()` → tespitli karelerde derinlik → `unload_depth()`
-  → tüm karelerde geometri ve DINOv2 → `Vision.unload()` → gerekirse yerel VLM sırasını izler.
+  → tüm karelerde geometri ve DINOv2 → `Vision.unload()` → gerekirse seçilen VLM sırasını izler.
   Kitap sırtları için kapsama alanına, eşitlikte netliğe göre en fazla 3 kare okunur.
   `consolidate_video_sightings` konumu belirsiz tespitleri ve en çok oyu eşit alan çelişkili
   konumları eler. Her eşya için en fazla bir kayıt üretir (`video_frames`, `video_total_frames`).
@@ -139,3 +145,4 @@ README.md'deki "Yol haritası" bölümüne bak ve aşama bitince işaretle.
 
 - [x] **Aşama 3 (Ses)** — Görev 3.1 ve 3.2 tamamlandı. Yerel sesli soru ve konum notu destekleniyor.
 - [x] **Aşama 4 (Video)** — Seçenek A+ ile anahtar kare seçimi, toplu GPU işleme ve çoklu kare konsensüsü tamamlandı.
+- [x] **Görev 4.4** — LLM ve VLM için ayrı ayrı seçilebilen OpenAI uyumlu bulut desteği.

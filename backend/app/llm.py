@@ -1,13 +1,14 @@
-"""Soru cevaplama: önce veritabanından olguları çıkar, sonra yerel LLM (Ollama) ile cümleye çevir.
+"""Soru cevaplama: önce veritabanından olguları çıkar, sonra seçilen LLM ile cümleye çevir.
 
 Küçük (3-4B) bir model için tool-calling yerine "önce getir, sonra yaz" yaklaşımı daha güvenilir.
-Ollama çalışmıyorsa olguların kendisi döner.
+Sağlayıcıya ulaşılamazsa olguların kendisi döner.
 """
 
 import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from . import cloud_ai
 from .config import get_settings
 from .gpulock import gpu_lock
 from .models import Item
@@ -36,25 +37,27 @@ def answer(session: Session, question: str) -> dict:
     by_id = {i.id: i for i in items}
     facts = "\n".join(fact_sheet(session, by_id[i]) for i in ids)
     s = get_settings()
+    messages = [
+        {"role": "system", "content": SYSTEM},
+        {"role": "user", "content": f"Olgular:\n{facts}\n\nSoru: {question}"},
+    ]
     try:
-        # GPU kilidi: worker fotoğraf işlerken LLM yüklenip 8 GB'ı aşmasın. keep_alive gönderilmez:
-        # OLLAMA_KEEP_ALIVE=2m geçerli kalır, art arda sorular hızlı olur (worker gerekirse kendisi boşaltır).
-        with gpu_lock():
-            r = httpx.post(
-                f"{s.ollama_url}/api/chat",
-                json={
-                    "model": s.llm_model,
-                    "stream": False,
-                    "think": False,
-                    "messages": [
-                        {"role": "system", "content": SYSTEM},
-                        {"role": "user", "content": f"Olgular:\n{facts}\n\nSoru: {question}"},
-                    ],
-                },
-                timeout=120,
+        if s.llm_provider == "openai_compat":
+            content = cloud_ai.chat_completion(
+                messages, model=s.cloud_llm_model, max_tokens=256, timeout=120, settings=s,
             )
-        r.raise_for_status()
-        text = strip_thinking(r.json()["message"]["content"])
-    except (httpx.HTTPError, KeyError, ValueError) as e:  # ValueError: bozuk JSON
+        else:
+            # Worker fotoğraf işlerken yerel LLM yüklenip 8 GB'ı aşmasın.
+            # keep_alive gönderilmez, OLLAMA_KEEP_ALIVE=2m geçerli kalır.
+            with gpu_lock():
+                r = httpx.post(
+                    f"{s.ollama_url}/api/chat",
+                    json={"model": s.llm_model, "stream": False, "think": False, "messages": messages},
+                    timeout=120,
+                )
+            r.raise_for_status()
+            content = r.json()["message"]["content"]
+        text = strip_thinking(content)
+    except (httpx.HTTPError, KeyError, TypeError, ValueError) as e:
         text = f"(LLM'e ulaşılamadı: {e.__class__.__name__}) {facts}"
     return {"answer": text, "items": ids, "facts": facts}

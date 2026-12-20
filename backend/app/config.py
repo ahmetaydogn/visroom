@@ -1,24 +1,35 @@
 from functools import lru_cache
+from typing import Literal, Self
 from urllib.parse import urlparse
 
-from pydantic import field_validator
+from pydantic import AnyHttpUrl, Field, TypeAdapter, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# Fotoğraflar ve sorular yalnızca bu hostlardaki Ollama'ya gider (her şey yerel).
+# Ollama her zaman yerel kalır. "ollama" yalnızca Docker'daki Ollama hizmeti içindir.
 LOCAL_OLLAMA_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "ollama"})
+HTTP_URL = TypeAdapter(AnyHttpUrl)
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    # Model doğrulamasında tüm ayarlar (API anahtarı dahil) hata metnine girmesin.
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 
     database_url: str = "postgresql+psycopg://visroom:visroom@localhost:5432/visroom"
     redis_url: str = "redis://localhost:6379/0"
     media_dir: str = "./data/media"
     ollama_url: str = "http://localhost:11434"
+    llm_provider: Literal["ollama", "openai_compat"] = "ollama"
+    vlm_provider: Literal["ollama", "openai_compat"] = "ollama"
     llm_model: str = "qwen3:4b-instruct-2507-q4_K_M"
     # Geometri belirsiz kaldığında "masanın üstünde mi?" diye sorulan yerel görsel model (Ollama).
     vlm_model: str = "qwen3-vl:4b-instruct"
     vlm_enabled: bool = True
+    cloud_api_base_url: str = "https://openrouter.ai/api/v1"
+    cloud_api_key: str = Field(default="", repr=False)
+    cloud_llm_model: str = "deepseek/deepseek-v4.1-flash-1214"
+    cloud_vlm_model: str = "deepseek/deepseek-v4.1-flash-1214"
+    cloud_http_referer: str = ""
+    cloud_app_title: str = "Visroom"
     whisper_model: str = "medium"
     whisper_language: str = "tr"
     whisper_device: str = "auto"  # auto, cuda veya cpu
@@ -72,6 +83,32 @@ class Settings(BaseSettings):
         if parsed.scheme not in ("http", "https"):  # ftp://localhost:11434 gibi adresler httpx'te zaten çalışmaz
             raise ValueError(f"OLLAMA_URL http veya https olmalı; verilen şema: {parsed.scheme!r}")
         return v
+
+    @field_validator("cloud_api_base_url")
+    @classmethod
+    def _validate_cloud_url(cls, v: str) -> str:
+        try:
+            url = HTTP_URL.validate_python(v, strict=True)
+        except ValueError:
+            raise ValueError("CLOUD_API_BASE_URL geçerli bir HTTP veya HTTPS adresi olmalı") from None
+        if not url.host or not url.host.strip(".") or url.port == 0:
+            raise ValueError("CLOUD_API_BASE_URL geçerli bir sunucu ve port içermeli")
+        if url.username or url.password or url.query is not None or url.fragment is not None:
+            raise ValueError("CLOUD_API_BASE_URL kullanıcı bilgisi, sorgu veya parça içermemeli")
+        # Normalleştirme öncesi kontrol et. Örneğin Pydantic 127.1 adresini 127.0.0.1 yapar.
+        if url.scheme == "http" and urlparse(v).hostname not in {"localhost", "127.0.0.1", "::1"}:
+            raise ValueError("CLOUD_API_BASE_URL için dış sunucularda HTTPS zorunludur")
+        return v
+
+    @model_validator(mode="after")
+    def _validate_cloud_settings(self) -> Self:
+        if "openai_compat" in (self.llm_provider, self.vlm_provider) and not self.cloud_api_key.strip():
+            raise ValueError("Bulut sağlayıcısı seçildiğinde CLOUD_API_KEY boş olamaz")
+        if self.llm_provider == "openai_compat" and not self.cloud_llm_model.strip():
+            raise ValueError("LLM_PROVIDER=openai_compat iken CLOUD_LLM_MODEL boş olamaz")
+        if self.vlm_provider == "openai_compat" and not self.cloud_vlm_model.strip():
+            raise ValueError("VLM_PROVIDER=openai_compat iken CLOUD_VLM_MODEL boş olamaz")
+        return self
 
 
 @lru_cache
