@@ -22,7 +22,8 @@ from ..textmatch import match_spine_titles, prompt_list, tokens
 from .matching import assign_greedy, compatible_item_costs, cosine_distance
 from .video import consolidate_video_sightings, extract_keyframes, sharpness_score
 from .vision import (
-    Detection, Vision, crop, open_image, resize_for_inference, scale_box, select_shelf_with_fallback, with_depth,
+    Detection, Vision, crop, open_image, resize_for_inference, scale_box, select_reference_box,
+    select_shelf_with_fallback, with_depth,
 )
 from .vlm import ask_on, find_missing_items, read_book_spines
 
@@ -51,9 +52,13 @@ def embed_reference(reference_id: int) -> None:
                 unload_ollama_if_loaded(s.ollama_url)
                 # Tespit küçültülmüş görüntüde; DINOv2 kırpması orijinalden (küçük eşyada detay kaybolmasın).
                 work_img, scale = resize_for_inference(image, s.max_image_side)
-                dets = vision().detect(work_img, prompt_list(ref.item.detector_prompt))  # eşanlamlılar ayrı istem
+                prompts = prompt_list(ref.item.detector_prompt)
+                ref_imgsz = min(640, s.detect_imgsz)
+                dets = vision().detect(work_img, prompts, imgsz=ref_imgsz)
+                if not dets and s.detect_imgsz != ref_imgsz:
+                    dets = vision().detect(work_img, prompts, imgsz=s.detect_imgsz)
                 vision().unload_detector()
-                best = max(dets, key=lambda d: d.conf).box if dets else None
+                best = select_reference_box(dets, work_img.size)
                 target = crop(image, scale_box(best, 1.0 / scale)) if best is not None else image
                 ref.embedding = vision().embed([target])[0]
                 session.commit()

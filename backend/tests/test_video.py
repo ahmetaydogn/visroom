@@ -59,6 +59,22 @@ def test_select_keyframes_rejects_blur_and_prefers_sharp_duplicate():
     assert video.select_keyframes([sharp], min_sharpness_ratio=2) == [0]
 
 
+@pytest.mark.parametrize("count, expected", [(4, [2]), (5, [1, 2, 4])])
+def test_select_keyframes_limits_sharp_outlier_from_five_frames(monkeypatch, count, expected):
+    # Tek ayrıntılı kare en yüksek puana göre eşiği 362'ye çıkarır.
+    scores = [13.8, 351.1, 1034.3, 165.1, 345.0]
+    frames = [Image.new("L", (32, 32), i * 50) for i in range(count)]
+    monkeypatch.setattr(video, "sharpness_score", Mock(side_effect=scores))
+    assert video.select_keyframes(frames) == expected
+
+
+@pytest.mark.parametrize("flat_count", [9, 10])
+def test_select_keyframes_single_sharp_frame(flat_count):
+    # Doğrusal ara değerleme nedeniyle 90. yüzdelik 9 düz karede pozitif, 10'da sıfırdır.
+    frames = [Image.new("L", (32, 32)) for _ in range(flat_count)] + [_pattern()]
+    assert video.select_keyframes(frames) == [flat_count]
+
+
 def test_select_keyframes_limit_chronology_and_nonadjacent_duplicates():
     images = [_pattern(100), _pattern(200), _pattern(255), _pattern(200)]
     assert video.select_keyframes(images, min_sharpness_ratio=0) == [0, 1, 2]

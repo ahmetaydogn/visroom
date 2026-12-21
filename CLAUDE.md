@@ -71,6 +71,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
 - `backend/app/llm.py`: önce veritabanından olguları getir, sonra seçilen LLM'e cümle kurdur. LLM olguda olmayanı uydurmamalı.
   Bulut LLM çağrısı GPU kilidi almaz. LLM ve VLM için ortak bulut istemcisi `backend/app/cloud_ai.py` dosyasındadır.
 - `backend/app/worker/`: GPU işleri (`vision.py` modeller, `pipeline.py` akış, `matching.py` eşleştirme).
+  `embed_reference` önce `imgsz=640` veya ayar daha düşükse o değeri dener ve kutuları güven, alan ve merkeze yakınlığa göre puanlar.
   DINOv2 gömmesinde uzun ince eşyaların uçları kesilmesin diye `vision.pad_square` kırpmaları gri dolguyla kareye tamamlar.
 - `backend/app/worker/speech.py` Türkçe sesi yerel `faster-whisper medium` ile yazıya döker.
   Yalnızca worker `EXTRAS="[vision,speech]"` ile kurulur. Model `visroom:gpu_lock` altında çalışır.
@@ -84,6 +85,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
 - `POST /observations/video` seçili odanın videosunu yerel diske kaydeder (varsayılan 100 MB).
   Seçenek A+ için `worker/video.py` FFmpeg ile saniyede 2 kare örnekler. İlk 60 adaydan netlik ve
   görüntü farkına göre en fazla 10 anahtar kare seçer. Geçici JPEG'ler hata durumunda da silinir.
+  `select_keyframes` netlik eşiği için en az 5 karede 90. yüzdeliği, daha az karede veya yüzdelik sıfırsa en yüksek puanı kullanır.
   `pipeline._process_video` GPU kilidi altında Ollama'yı bir kez boşaltır. Tüm karelerde YOLOE
   ve kesik kitaplık yedeği → `unload_detector()` → tespitli karelerde derinlik → `unload_depth()`
   → tüm karelerde geometri ve DINOv2 → `Vision.unload()` → gerekirse seçilen VLM sırasını izler.

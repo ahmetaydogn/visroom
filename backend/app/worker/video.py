@@ -46,8 +46,11 @@ def select_keyframes(
         return []
     scores = [sharpness_score(image) for image in images]
     signatures = [frame_signature(image) for image in images]
-    peak = max(scores)
-    cutoff = min(peak, peak * min_sharpness_ratio) if peak > 0 else 0.0
+    # Aşırı ayrıntılı tek bir kare diğer net sahnelerin elenmesine yol açmasın.
+    ref_peak = float(np.percentile(scores, 90)) if len(scores) >= 5 else max(scores)
+    if ref_peak <= 0:
+        ref_peak = max(scores)
+    cutoff = min(ref_peak, ref_peak * min_sharpness_ratio) if ref_peak > 0 else 0.0
     candidates = [i for i, score in enumerate(scores) if score >= cutoff]
     selected: list[int] = []
     for i in sorted(candidates, key=lambda i: (-scores[i], i)):

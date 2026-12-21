@@ -357,8 +357,10 @@ def test_embed_reference_unloads_even_on_error(fake_pipeline):
     v.unload.assert_called_once()
 
 
-def test_embed_reference_stages(fake_pipeline, tmp_path):
+@pytest.mark.parametrize("imgsz, sizes", [(512, [512]), (1280, [640, 1280])])
+def test_embed_reference_stages(fake_pipeline, tmp_path, imgsz, sizes):
     v, unload_ollama, mp = fake_pipeline
+    mp.setattr(get_settings(), "detect_imgsz", imgsz)
     path = tmp_path / "ref.png"
     Image.new("RGB", (40, 30)).save(path)
     ref = mock.Mock(image_path=str(path))
@@ -368,9 +370,10 @@ def test_embed_reference_stages(fake_pipeline, tmp_path):
     mp.setattr(pipeline, "SessionLocal", lambda: _fake_session(ref))
     pipeline.embed_reference(1)
     unload_ollama.assert_called_once()
-    v.detect.assert_called_once()
-    assert v.detect.call_args.args[1] == ["thermos", "bottle"]
+    assert [call.kwargs["imgsz"] for call in v.detect.call_args_list] == sizes
+    assert all(call.args[1] == ["thermos", "bottle"] for call in v.detect.call_args_list)
     v.unload_detector.assert_called_once()
+    assert v.embed.call_args.args[0][0].size == (40, 30)
     assert ref.embedding == [0.1, 0.2]
     v.unload.assert_called_once()
 

@@ -4,6 +4,7 @@ iş bitince unload() ile VRAM boşaltılır (8 GB için)."""
 from __future__ import annotations
 
 import gc
+import math
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
@@ -47,6 +48,24 @@ class Detection:
     prompt: str
     box: Box
     conf: float
+
+
+def select_reference_box(dets: list[Detection], image_size: tuple[int, int]) -> Box | None:
+    """Referans fotoğrafındaki ana eşyayı güven, merkeze yakınlık ve alana göre seç."""
+    if not dets:
+        return None
+    w, h = image_size
+    img_area = max(float(w * h), 1.0)
+
+    def score(d: Detection) -> float:
+        b = d.box
+        area_frac = max(0.0, min(1.0, (b.w * b.h) / img_area))
+        cx = b.cx / max(float(w), 1.0)
+        cy = b.cy / max(float(h), 1.0)
+        cdist = math.hypot(cx - 0.5, cy - 0.5)
+        return d.conf * max(0.2, 1.0 - cdist) * (max(area_frac, 1e-6) ** 0.35)
+
+    return max(dets, key=score).box
 
 
 class Vision:

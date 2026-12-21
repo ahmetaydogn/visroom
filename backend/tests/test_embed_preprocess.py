@@ -3,13 +3,52 @@
 import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import numpy as np
 import pytest
 from PIL import Image
 
-from app.worker.vision import Vision, pad_square
+from app.config import Settings
+from app.spatial import Box
+from app.worker import pipeline
+from app.worker.vision import Detection, Vision, pad_square, select_reference_box
+
+
+def test_select_reference_box_prefers_large_centered_item():
+    corner = Detection("wallet", Box(0, 0, 20, 20), 0.75)
+    main = Detection("wallet", Box(10, 10, 90, 90), 0.54)
+    assert select_reference_box([corner, main], (100, 100)) is main.box
+    assert select_reference_box([], (100, 100)) is None
+
+
+@pytest.mark.parametrize("first_hit, sizes", [(True, [640]), (False, [640, 1280])])
+def test_embed_reference_detection_order_and_crop(monkeypatch, first_hit, sizes):
+    settings = Settings(_env_file=None, detect_imgsz=1280)
+    image = Image.new("RGB", (100, 100))
+    ref = Mock(image_path="ref.jpg")
+    ref.item.detector_prompt = "wallet"
+    session = Mock()
+    session.get.return_value = ref
+    hits = [Detection("wallet", Box(0, 0, 20, 20), 0.75), Detection("wallet", Box(10, 10, 90, 90), 0.54)]
+    v = Mock()
+    v.detect.side_effect = [hits] if first_hit else [[], hits]
+    v.embed.return_value = [[0.1, 0.2]]
+    monkeypatch.setattr(pipeline, "get_settings", lambda: settings)
+    monkeypatch.setattr(pipeline, "SessionLocal", lambda: nullcontext(session))
+    monkeypatch.setattr(pipeline, "gpu_lock", nullcontext)
+    monkeypatch.setattr(pipeline, "unload_ollama_if_loaded", Mock())
+    monkeypatch.setattr(pipeline, "open_image", Mock(return_value=image))
+    monkeypatch.setattr(pipeline, "_vision", v)
+
+    pipeline.embed_reference(1)
+
+    assert v.method_calls == [
+        *(call.detect(image, ["wallet"], imgsz=size) for size in sizes),
+        call.unload_detector(),
+        call.embed([image.crop((10, 10, 90, 90))]),
+        call.unload(),
+    ]
 
 
 @pytest.mark.parametrize("size, offset", [((3, 9), (3, 0)), ((9, 3), (0, 3))])
