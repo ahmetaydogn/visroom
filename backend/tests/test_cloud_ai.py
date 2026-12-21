@@ -189,7 +189,9 @@ def cloud_llm(monkeypatch):
 def test_cloud_answer_skips_gpu_and_strips_thinking(cloud_llm, session, post):
     post.return_value = completion("<think>gizli</think> Termosunu hiç görmedim.")
     result = llm.answer(session, "Termosum nerede?")
-    assert result == {"answer": "Termosunu hiç görmedim.", "items": [1], "facts": "- termos: hiç görülmedi."}
+    assert result == {
+        "answer": "Termosunu hiç görmedim.", "items": [1], "facts": "- termos: hiç görülmedi.", "evidences": [],
+    }
     assert post.call_args.kwargs["timeout"] == 120
     assert post.call_args.kwargs["json"] == {
         "model": "text", "max_tokens": 256, "stream": False, "reasoning_effort": "none",

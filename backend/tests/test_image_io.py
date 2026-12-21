@@ -6,7 +6,7 @@ import pytest
 from PIL import Image
 
 from app.kesfet import list_photos
-from app.worker import vision
+from app import media
 from app.worker.vision import open_image
 
 RED, GREEN, BLUE, YELLOW = (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)
@@ -78,12 +78,12 @@ def test_other_formats_work_without_pillow_heif(tmp_path, monkeypatch):
     path = tmp_path / "a.png"
     _quadrants().save(path)
     monkeypatch.setitem(sys.modules, "pillow_heif", None)  # import pillow_heif -> ImportError
-    vision._register_heif.cache_clear()
+    media._register_heif.cache_clear()
     try:
-        assert vision._register_heif() is False
+        assert media._register_heif() is False
         assert open_image(path).size == (400, 200)
     finally:
-        vision._register_heif.cache_clear()
+        media._register_heif.cache_clear()
 
 
 def test_list_photos_includes_heic(tmp_path):
@@ -107,7 +107,7 @@ def test_heic_opens(tmp_path, suffix):
 def test_heic_orientation_applied_exactly_once(tmp_path):
     """pillow-heif yönü kendisi çözebilir; exif_transpose ile birlikte çift döndürme olmamalı."""
     pytest.importorskip("pillow_heif")
-    vision._register_heif()
+    media._register_heif()
     path = tmp_path / "dikey.heic"
     # Image.save telefon gibi yazar: yatay piksel + döndürme bilgisi (from_pillow yönü farklı işler).
     _quadrants().save(path, format="HEIF", quality=95, exif=_exif(6).tobytes())

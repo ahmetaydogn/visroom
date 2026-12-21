@@ -104,6 +104,13 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   Kitap sırtları için kapsama alanına, eşitlikte netliğe göre en fazla 3 kare okunur.
   `consolidate_video_sightings` konumu belirsiz tespitleri ve en çok oyu eşit alan çelişkili
   konumları eler. Her eşya için en fazla bir kayıt üretir (`video_frames`, `video_total_frames`).
+- `0002_sighting_evidence` göçü `sightings.evidence_path` sütununu ekler. Eski kayıtlar `NULL` kalır.
+  Worker VLM ve video oylamasından sonra her eşyanın kendi karesini PIL ile `MEDIA_DIR/evidence/` altına çizer.
+  Eşya kutusu orijinal ölçektedir. Yalnızca çapa kutusunu `frame.to_orig` ile ölçekle.
+  Çizim hatasında konumu koru. İşlem geri alınırsa yalnızca yeni JPEG'leri sil.
+- `backend/app/media.py` EXIF ve HEIC okumayı, JPEG önizlemeyi ve medya dizini denetimini paylaşır.
+  API yalnızca yerel görsel adreslerini döndürür. `/ask` ve `/voice/ask` için `evidences` son konumla aynı
+  kayda aittir. Görseller ve adresleri LLM istemine eklenmez.
 - `web/index.html`: tek dosyalık arayüz, FastAPI `/` adresinden sunar.
 
 ## Komutlar
@@ -170,3 +177,4 @@ README.md'deki "Yol haritası" bölümüne bak ve aşama bitince işaretle.
 - [x] **Görev 4.5** — Fotoğraf ve videoda seçmeli VLM eksik eşya taraması.
 - [x] **Aşama 5 (Görev 5.5)** — Fotoğraf, video ve değerlendirme akışlarında H2+ hibrit zayıf sınıf takviyesi.
 - [x] **Görev 6.1** — Alembic ile sürümlü şema kurulumu ve mevcut kayıtları koruyan geçiş.
+- [x] **Görev 6.2 (D10)** — Tarama ve soru yanıtlarında kanıt karesi, HEIC dahil JPEG referans önizlemeleri.

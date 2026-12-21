@@ -7,13 +7,13 @@ import gc
 import logging
 import math
 from dataclasses import dataclass, replace
-from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageOps
 
 from ..config import get_settings
+from ..media import open_media_image as open_image
 from ..spatial import Box, prefer_wider_shelf, select_anchor_parts, shelf_looks_cropped
 
 log = logging.getLogger("visroom.worker.vision")
@@ -23,24 +23,6 @@ WEAK_OPENVOCAB_GROUPS: dict[str, frozenset[str]] = {
     "microphone": frozenset({"microphone", "studio microphone", "condenser microphone", "desk microphone", "boom mic"}),
     "earbuds case": frozenset({"earbuds case", "earphone case", "airpods case", "charging case"}),
 }
-
-
-@lru_cache(maxsize=1)
-def _register_heif() -> bool:
-    """Pillow'a .heic/.heif desteğini bir kez ekle. pillow-heif kurulu değilse diğer biçimler yine açılır."""
-    try:
-        import pillow_heif
-    except ImportError:
-        return False
-    pillow_heif.register_heif_opener()
-    return True
-
-
-def open_image(path: str | Path) -> Image.Image:
-    """Fotoğrafı RGB aç, EXIF yönünü piksellere uygula (dikey telefon fotoğrafı yan yatmasın), dosyayı kapat."""
-    _register_heif()
-    with Image.open(path) as img:
-        return ImageOps.exif_transpose(img).convert("RGB")
 
 
 def pad_square(image: Image.Image, color: tuple[int, int, int] = (128, 128, 128)) -> Image.Image:

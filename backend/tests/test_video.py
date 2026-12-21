@@ -495,8 +495,9 @@ class TestVideoAPI:
 def test_video_web_controls():
     html = (main.WEB_DIR / "index.html").read_text(encoding="utf-8")
     assert "innerHTML" not in html
-    assert "for (let i = 0; i < 450; i++)" in html
-    assert "Video taraması zaman aşımına uğradı; worker durumunu kontrol edin." in html
+    assert 'uploadScan("video", "Video", "/observations/video", "video", 450)' in html
+    assert "i < attempts" in html
+    assert "taraması zaman aşımına uğradı" in html
     for part in ('id="video"', 'id="uploadVideoBtn"', 'id="videoStatus"', 'onclick="uploadVideo()"',
                  '"/observations/video"', "`/observations/${obs.id}`", "`/observations/${obs.id}/sightings`"):
         assert part in html

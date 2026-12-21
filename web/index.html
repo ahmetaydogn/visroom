@@ -15,13 +15,26 @@
   pre { background: #f6f6f6; padding: .6rem; border-radius: 6px; white-space: pre-wrap; }
   h3 { font-size: .95rem; margin: .6rem 0 .3rem }
   #itemRefs { list-style: none; padding: 0; margin: .4rem 0 }
-  #itemRefs button { margin-left: .6rem }
+  #itemRefs li, .references { display: flex; gap: .65rem; align-items: center; flex-wrap: wrap; margin: .5rem 0 }
+  #itemRefs button { margin-left: auto }
+  .thumbnail, .frame { display: block; border-radius: 7px; overflow: hidden; background: #f0f3f5 }
+  .thumbnail { width: 60px; height: 60px }
+  .frame { aspect-ratio: 4 / 3; background: #13242c }
+  .thumbnail img, .frame img { display: block; width: 100%; height: 100%; object-fit: contain }
+  .thumbnail:hover, .frame:hover { outline: 2px solid #06736a }
+  .cards:not(:empty) { display: grid; gap: .85rem; margin: .8rem 0;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); }
+  .cards article { border-radius: 10px; border: 1px solid #d9e2e4; padding: .65rem; overflow-wrap: anywhere }
+  .cards h3, .cards p { margin: .35rem 0 }
+  .cards p { color: #384b55; font-size: .95rem }
+  .cards small { color: #54656d }
+  .references { border-top: 1px solid #e1e7ea; padding-top: .6rem; margin-bottom: 0 }
   .answer { font-size: 1.15rem; }
   #voice { border-top: 1px solid #ddd; margin-top: .8rem; padding-top: .3rem }
   #voice p { margin: .4rem 0; font-size: .95rem; color: #555 }
-  #voiceFile, #video { box-sizing: border-box; max-width: 100%; padding-left: 0 }
-  #videoStatus { white-space: pre-line; overflow-wrap: anywhere; margin: .5rem 0 0 }
-  #videoStatus:empty { display: none }
+  input[type=file] { box-sizing: border-box; max-width: 100%; padding-left: 0 }
+  #photoStatus, #videoStatus { white-space: pre-line; overflow-wrap: anywhere; margin: .5rem 0 0 }
+  #photoStatus:empty, #videoStatus:empty { display: none }
   #voice button[aria-pressed=true] { background: #a02323; color: white; border-color: #a02323 }
   #voice button:disabled { cursor: default }
   #transcript, #answer { overflow-wrap: anywhere }
@@ -70,13 +83,16 @@
 <section>
   <h2>4. Oda fotoğrafı veya videosu yükle</h2>
   <input id="photo" type="file" accept="image/*,.heic,.heif">
-  <button onclick="uploadPhoto()">Yükle ve tara</button>
+  <button id="uploadPhotoBtn" onclick="uploadPhoto()">Yükle ve tara</button>
+  <p id="photoStatus" role="status"></p>
+  <div class="cards" id="photoEvidences"></div>
   <hr>
   <h3><label for="video">Oda videosu</label></h3>
   <p class="sub">Varsayılan ayarlarda en fazla 100 MB yükleyebilirsiniz. Videonun ilk 30 saniyesi taranır.</p>
   <input id="video" type="file" accept="video/*,.mp4,.mov,.webm,.mkv">
   <button id="uploadVideoBtn" onclick="uploadVideo()">Videoyu yükle ve tara</button>
   <p id="videoStatus" role="status"></p>
+  <div class="cards" id="videoEvidences"></div>
 </section>
 
 <section>
@@ -98,6 +114,7 @@
   </div>
   <p id="transcript"></p>
   <p class="answer" id="answer" aria-live="polite"></p>
+  <div id="evidences" class="cards"></div>
   <details><summary>Veritabanından gelen olgular</summary><pre id="facts"></pre></details>
 </section>
 
@@ -151,6 +168,58 @@ async function createItem() {
   await loadItems(item.id);
 }
 
+function imageLink(url, alt, className = "thumbnail") {
+  if (!/^\/(?:items\/\d+\/references\/\d+\/image|sightings\/\d+\/evidence)$/.test(url)) {
+    return document.createTextNode(alt + " açılamadı.");
+  }
+  const link = document.createElement("a");
+  link.className = className;
+  link.href = url;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  link.title = "Yeni sekmede aç";
+  const img = document.createElement("img");
+  img.alt = alt;
+  img.loading = "lazy";
+  img.onerror = () => {
+    const message = document.createElement("small");
+    message.textContent = alt + " yüklenemedi.";
+    link.replaceWith(message);
+  };
+  img.src = url;
+  link.append(img);
+  return link;
+}
+
+function evidenceCard(row) {
+  const card = document.createElement("article");
+  const name = row.item_name ?? row.item;
+  if (row.evidence_url) card.append(imageLink(row.evidence_url, name + " için kanıt karesi", "frame"));
+  const title = document.createElement("h3");
+  title.textContent = name;
+  const place = document.createElement("p");
+  place.textContent = row.text;
+  card.append(title, place);
+  if (row.detail?.video_frames) {
+    const count = document.createElement("small");
+    count.textContent = `${row.detail.video_frames}/${row.detail.video_total_frames} karede görüldü`;
+    card.append(count);
+  }
+  if (row.reference_urls?.length) {
+    const refs = document.createElement("div");
+    refs.className = "references";
+    const label = document.createElement("small");
+    label.textContent = "Referanslar";
+    refs.append(label, ...row.reference_urls.map((url, i) => imageLink(url, `${name} referansı ${i + 1}`)));
+    card.append(refs);
+  }
+  return card;
+}
+
+function showEvidences(rows = []) {
+  $("evidences").replaceChildren(...rows.map(evidenceCard));
+}
+
 // --- eşyanın referans fotoğrafları ---
 const itemId = () => Number($("itemSelect").value);
 let refTimer = null;
@@ -187,7 +256,7 @@ async function loadReferences(triesLeft = 40) {
     del.textContent = "Sil";
     del.setAttribute("aria-label", `Fotoğraf ${i + 1}: sil`);
     del.onclick = () => deleteReference(id, ref.id);
-    li.append(label, del);
+    li.append(imageLink(ref.image_url, `Referans fotoğrafı ${i + 1}`), label, del);
     return li;
   }));
   clearTimeout(refTimer);
@@ -215,57 +284,50 @@ async function createStack() {
   log(await api("/stacks", json({ name: "yığın", titles, room_id: roomId(), where: $("stackWhere").value || null })));
   await loadItems();  // yığındaki yeni kitaplar da eşya olarak kaydedilir
 }
-async function uploadPhoto() {
-  const f = new FormData(); f.append("room_id", roomId()); f.append("image", $("photo").files[0]);
-  const obs = await api("/observations", { method: "POST", body: f });
-  log("İşleniyor...");
-  for (let i = 0; i < 60; i++) {
-    await new Promise(r => setTimeout(r, 2000));
-    const o = await api(`/observations/${obs.id}`);
-    if (o.status !== "queued") { log(o); return; }
-  }
-}
-async function uploadVideo() {
-  const button = $("uploadVideoBtn"), status = $("videoStatus");
+function uploadPhoto() { return uploadScan("photo", "Fotoğraf", "/observations", "image", 60); }
+function uploadVideo() { return uploadScan("video", "Video", "/observations/video", "video", 450); }
+
+async function uploadScan(kind, title, path, field, attempts) {
+  const input = $(kind), status = $(kind + "Status"), cards = $(kind + "Evidences");
+  const button = $(kind === "video" ? "uploadVideoBtn" : "uploadPhotoBtn");
   if (button.disabled) return;
-  const room = roomId(), file = $("video").files[0];
+  const room = roomId(), file = input.files[0];
   if (!room) { status.textContent = "Önce bir oda seçin."; return; }
-  if (!file) { status.textContent = "Önce bir video seçin."; return; }
+  if (!file) { status.textContent = `Önce bir ${title.toLowerCase()} seçin.`; return; }
   const form = new FormData();
   form.append("room_id", room);
-  form.append("video", file);
-  button.disabled = $("video").disabled = true;
-  status.textContent = "Video yükleniyor…";
+  form.append(field, file);
+  cards.replaceChildren();
+  button.disabled = input.disabled = true;
+  status.textContent = `${title} yükleniyor…`;
   try {
-    const obs = await api("/observations/video", { method: "POST", body: form });
-    status.textContent = "Video bu bilgisayarda taranıyor…";
+    const obs = await api(path, { method: "POST", body: form });
+    status.textContent = `${title} bu bilgisayarda taranıyor…`;
     let current = obs;
-    for (let i = 0; i < 450; i++) {
+    for (let i = 0; i < attempts && current.status === "queued"; i++) {
       await new Promise(resolve => setTimeout(resolve, 2000));
       current = await api(`/observations/${obs.id}`);
-      if (current.status === "failed") throw new Error(current.error || "Video taranamadı.");
-      if (current.status === "done") break;
     }
+    if (current.status === "failed") throw new Error(current.error || `${title} taranamadı.`);
     if (current.status !== "done") {
-      throw new Error("Video taraması zaman aşımına uğradı; worker durumunu kontrol edin.");
+      throw new Error(`${title} taraması zaman aşımına uğradı. İşleyici durumunu kontrol edin.`);
     }
     const rows = await api(`/observations/${obs.id}/sightings`);
-    const results = rows.map(row =>
-      `${row.item} — ${row.text} (${row.detail.video_frames}/${row.detail.video_total_frames} kare)`
-    );
-    status.textContent = results.length
-      ? "Tarama tamamlandı.\n" + results.join("\n")
+    cards.replaceChildren(...rows.map(evidenceCard));
+    status.textContent = rows.length
+      ? `Tarama tamamlandı. ${rows.length} eşyanın konumu doğrulandı.`
       : "Tarama tamamlandı. Konumu doğrulanan eşya bulunamadı.";
   } catch (error) {
-    status.textContent = error instanceof TypeError ? "Video servisine bağlanılamadı." : error.message;
+    status.textContent = error instanceof TypeError ? "Tarama servisine bağlanılamadı." : error.message;
   } finally {
-    button.disabled = $("video").disabled = false;
+    button.disabled = input.disabled = false;
   }
 }
 
 async function ask() {
   if ($("askText").disabled) return;
   setBusy(true);
+  showEvidences();
   if (canRecord) voiceStatus.textContent = "";
   $("transcript").textContent = $("facts").textContent = "";
   $("answer").textContent = "Yanıt hazırlanıyor…";
@@ -273,6 +335,7 @@ async function ask() {
     const r = await api("/ask", json({ question: $("question").value }));
     $("answer").textContent = r.answer;
     $("facts").textContent = r.facts;
+    showEvidences(r.evidences);
   } catch (error) {
     $("answer").textContent = error.message;
   } finally {
@@ -328,6 +391,7 @@ async function sendVoice(path, button = null) {
   const room = roomId();
   const note = path === "/voice/note";
   setBusy(true);
+  showEvidences();
   $("transcript").textContent = $("answer").textContent = $("facts").textContent = "";
   try {
     let audio = file;
@@ -349,6 +413,7 @@ async function sendVoice(path, button = null) {
     $("transcript").textContent = "Algılanan metin: " + r.transcript;
     $("answer").textContent = note ? r.item_name + " — " + r.text : r.answer;
     $("facts").textContent = r.facts || "";
+    if (!note) showEvidences(r.evidences);
     voiceStatus.textContent = note ? "Konum notu kaydedildi." : "Yanıt hazır.";
   } catch (error) {
     voiceStatus.textContent = error instanceof TypeError ? "Ses servisine bağlanılamadı." : error.message;

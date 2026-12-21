@@ -7,11 +7,12 @@ import pytest  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def isolate_settings(monkeypatch):
+def isolate_settings(monkeypatch, tmp_path):
     """Testleri yerel .env dosyasından ve önceki testlerin ayarlarından yalıt."""
     from app.config import Settings, get_settings
 
     monkeypatch.setitem(Settings.model_config, "env_file", None)
+    monkeypatch.setenv("MEDIA_DIR", str(tmp_path / "media"))
     get_settings.cache_clear()
     try:
         yield

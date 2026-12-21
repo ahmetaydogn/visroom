@@ -330,7 +330,7 @@ class TestVoiceAPI:
         monkeypatch.setattr(main.llm, "answer", answer)
         r = await client.post("/voice/ask", files=_audio(name, mime))
         assert r.status_code == 200
-        assert r.json() == {"transcript": "Termosum nerede?", **result}
+        assert r.json() == {"transcript": "Termosum nerede?", **result, "evidences": []}
 
     async def test_ask_unknown_item_uses_existing_answer(self, client, transcribe):
         transcribe.return_value = "Anahtar nerede?"

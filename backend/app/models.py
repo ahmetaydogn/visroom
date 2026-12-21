@@ -118,6 +118,7 @@ class Sighting(Base):
     bbox: Mapped[list[float] | None] = mapped_column(JSON)
     confidence: Mapped[float] = mapped_column(Float, default=1.0)
     seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    evidence_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
     item: Mapped[Item] = relationship()
     anchor: Mapped[Anchor | None] = relationship()

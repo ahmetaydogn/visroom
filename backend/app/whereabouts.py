@@ -20,6 +20,14 @@ class Place:
     anchor_id: int | None
     seen_at: datetime | None = None
     count: int | None = None
+    sighting_id: int | None = None
+    evidence_path: str | None = None
+
+    @property
+    def evidence_url(self) -> str | None:
+        if self.sighting_id is None or not self.evidence_path:
+            return None
+        return f"/sightings/{self.sighting_id}/evidence"
 
 
 def last_seen(session: Session, item_id: int) -> Place | None:
@@ -33,7 +41,10 @@ def last_seen(session: Session, item_id: int) -> Place | None:
     if not s:
         return None
     anchor_name = s.anchor.name if s.anchor else None
-    return Place(describe(s.relation, anchor_name, s.detail), s.anchor_id, seen_at=s.seen_at)
+    return Place(
+        describe(s.relation, anchor_name, s.detail), s.anchor_id, seen_at=s.seen_at,
+        sighting_id=s.id, evidence_path=s.evidence_path,
+    )
 
 
 def _shelf_of(detail: dict | None) -> int | None:
@@ -88,9 +99,8 @@ def local_time(dt: datetime, tz: str | None = None, now: datetime | None = None)
     return f"{local:%d.%m.%Y %H:%M}"
 
 
-def fact_sheet(session: Session, item: Item) -> str:
-    """LLM'e verilecek olgular. LLM sadece bunlara dayanarak cevap verir."""
-    last = last_seen(session, item.id)
+def fact_sheet(session: Session, item: Item, last: Place | None) -> str:
+    """LLM'e verilecek olgular için kanıtla aynı son kaydı kullan."""
     if not last:
         return f"- {item.name}: hiç görülmedi."
     lines = [f"- {item.name}: en son {local_time(last.seen_at)} görüldü: {last.text}."]

@@ -11,6 +11,7 @@ Visroom, oda fotoğraflarından ve videolarından eşyaları tanır, konumların
 - Kitap sırtlarını okur, raf katını ve kitapların yığındaki sırasını belirler.
 - Videodan net ve birbirinden farklı kareler seçer, aynı eşyaya ait konumları tek kayıtta birleştirir.
 - Web arayüzünden yazılı veya sesli soru sormayı, elle ya da sesli notla konum eklemeyi destekler.
+- Tarama sonuçlarında ve soru yanıtlarında işaretli kanıt karesini gösterir. HEIC ve HEIF dahil referans fotoğraflarını tarayıcıda JPEG olarak açar.
 
 ## Teknoloji Yığını ve 8 GB VRAM Bütçesi
 
@@ -40,6 +41,15 @@ Worker ile yerel `/ask` istekleri GPU'yu sırayla kullanmak için Redis'teki `vi
 4. **Konum.** `spatial.py`, “üstünde” ilişkisini nesne maskeleri, yüzey düzlemi ve destek zinciriyle değerlendirir. Örneğin klavye masanın arka kenarını örtüyorsa masa → klavye → dizüstü bilgisayar zincirini kullanabilir. “Altında”, “yanında” ve raf konumlarını da değerlendirir.
 5. **Görsel doğrulama.** Geometri “üstünde” ilişkisini doğrulayamazsa ve eşya raf dışı bir çapayla görüntüde örtüşüyorsa VLM, işaretli görüntü üzerinden evet/hayır sorusunu yanıtlar. Geometrinin doğruladığı ilişki için tekrar soru sorulmaz.
 6. **Kayıt ve yanıt.** Sistem konumu belirlenen eşyaları PostgreSQL'deki `sightings` tablosuna kaydeder. Soru geldiğinde `textmatch.py` eşya adını bulur, `whereabouts.py` son ve en sık görülen konumları getirir. `llm.py` bu bilgileri Türkçe bir yanıta dönüştürür. Dil modeline ulaşılamazsa kayıt bilgileri doğrudan gösterilir.
+
+### Görsel kanıt ve referanslar
+
+Tarama sonuçlarında yeşil çerçeve eşyayı, turkuaz çerçeve çapayı gösterir. Eksik eşya taraması kutu vermediyse yalnızca çapa ve eşya adı işaretlenir. Videoda her eşya için en çok oy alan konumun en güvenilir karesi kullanılır. Görsele tıklayarak yeni sekmede açabilirsiniz.
+
+`/ask` ve `/voice/ask` yanıtlarındaki `evidences` listesi, son konumu bilinen her eşya için `evidence_url` ve `reference_urls` içerir. Son kayıt elle veya sesle girildiyse ya da kanıtı yoksa `evidence_url` boştur. Bu görseller ve adresleri LLM'e gönderilmez.
+
+- `GET /sightings/{sighting_id}/evidence` yerelde saklanan işaretli JPEG'i sunar. Uzun kenar en fazla 960 pikseldir.
+- `GET /items/{item_id}/references/{ref_id}/image` EXIF yönü düzeltilmiş, en fazla 480 piksellik JPEG önizlemesi sunar. Referans listesindeki `image_url` bu adrese gider.
 
 ### Kitaplık ve kitap sırtı okuma
 
@@ -82,6 +92,8 @@ Compose yalnızca `127.0.0.1` üzerinden port yayımlar. Redis'e API ve worker, 
 API her açılışta `init_db()` ile Alembic göçlerini en son sürüme (`head`) kadar uygular. Boş veritabanında ilk göç pgvector eklentisini etkinleştirir, sekiz tabloyu ve iki indeksi oluşturur.
 
 Eski `create_all` kurulumundan geçerken API ve worker imajlarını `docker compose up -d --build api worker` ile yenileyin. API, `rooms` tablosu bulunan ve `alembic_version` tablosu bulunmayan veritabanını `0001_initial` olarak işaretler. Böylece mevcut tabloları yeniden oluşturmadan sonraki göçleri uygular. İlk geçişte elle damgalama veya veritabanını sıfırlama gerekmez.
+
+`0002_sighting_evidence` göçü `sightings.evidence_path` sütununu ekler. Eski kayıtlar korunur ve bu sütun `NULL` kalır. Worker yeni taramalarda kanıt karelerini `MEDIA_DIR/evidence/` dizinine yazar.
 
 Geçerli sürümü `docker compose exec api alembic current` ile kontrol edebilirsiniz. Bağlantı adresi uygulamanın `DATABASE_URL` ayarından gelir. `backend/alembic.ini` içindeki `sqlalchemy.url` boş kalır.
 
@@ -207,7 +219,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API ve göç testlerinin `pytest -W error` ile alınan sonucu **`639 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API ve göç testlerini `pytest -W error` ile çalıştırabilirsiniz. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### 3B konum ve H2 defter uzmanı
 
@@ -277,6 +289,7 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 │   │   ├── main.py           # FastAPI uç noktaları
 │   │   ├── models.py         # Veritabanı modelleri
 │   │   ├── spatial.py        # Konum ve destek ilişkileri
+│   │   ├── media.py          # JPEG önizlemeleri ve işaretli kanıt kareleri
 │   │   ├── textmatch.py      # Türkçe ad ve kitap başlığı eşleştirme
 │   │   ├── whereabouts.py    # Son ve en sık görülen konumlar
 │   │   ├── llm.py            # Kayıtlara dayalı yanıtlar
@@ -300,4 +313,5 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev 4.5** — Fotoğraf ve videoda isteğe bağlı VLM eksik eşya taraması.
 - [x] **Aşama 5, görev 5.5** — Fotoğraf, video ve değerlendirme akışlarında H2+ hibrit zayıf sınıf takviyesi.
 - [x] **Görev 6.1** — Alembic ile sürümlü şema kurulumu ve mevcut kayıtları koruyan geçiş.
+- [x] **Görev 6.2 (D10)** — Tarama ve soru yanıtlarında kanıt karesi, HEIC dahil JPEG referans önizlemeleri.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

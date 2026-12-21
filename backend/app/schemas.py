@@ -34,10 +34,14 @@ class ItemOut(BaseModel):
     aliases: list[str]
 
 
+def reference_image_url(item_id: int, ref_id: int) -> str:
+    return f"/items/{item_id}/references/{ref_id}/image"
+
+
 class ItemReferenceOut(BaseModel):
     id: int
     item_id: int
-    image_path: str
+    image_url: str
     has_embedding: bool              # False: worker gömmeyi henüz hesaplamadı
 
 
@@ -72,10 +76,13 @@ class ObservationOut(BaseModel):
 
 
 class PlaceOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     text: str
     anchor_id: int | None
     seen_at: datetime | None
     count: int | None = None
+    sighting_id: int | None = None
+    evidence_url: str | None = None
 
 
 class WhereaboutsOut(BaseModel):
@@ -88,10 +95,21 @@ class AskIn(BaseModel):
     question: str
 
 
+class EvidenceOut(BaseModel):
+    item_id: int
+    item_name: str
+    sighting_id: int
+    text: str
+    seen_at: datetime | None = None
+    evidence_url: str | None = None
+    reference_urls: list[str] = []
+
+
 class AskOut(BaseModel):
     answer: str
     items: list[int]
     facts: str
+    evidences: list[EvidenceOut] = []
 
 
 class VoiceAskOut(AskOut):

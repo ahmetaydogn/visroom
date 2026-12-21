@@ -384,7 +384,8 @@ def test_llm_answer_broken_json_falls_back(monkeypatch):
     item = types.SimpleNamespace(id=1, name="termos", aliases=[])
     session = mock.Mock()
     session.scalars.return_value.all.return_value = [item]
-    monkeypatch.setattr(llm, "fact_sheet", lambda s, i: "termos: masanın üstünde")
+    monkeypatch.setattr(llm, "last_seen", lambda s, i: None)
+    monkeypatch.setattr(llm, "fact_sheet", lambda s, i, last: "termos: masanın üstünde")
     monkeypatch.setattr(llm, "gpu_lock", lambda *a, **k: nullcontext())
 
     def broken_post(url, **kw):
@@ -401,7 +402,8 @@ def test_llm_answer_holds_gpu_lock_without_keep_alive(monkeypatch):
     item = types.SimpleNamespace(id=1, name="termos", aliases=[])
     session = mock.Mock()
     session.scalars.return_value.all.return_value = [item]
-    monkeypatch.setattr(llm, "fact_sheet", lambda s, i: "olgu")
+    monkeypatch.setattr(llm, "last_seen", lambda s, i: None)
+    monkeypatch.setattr(llm, "fact_sheet", lambda s, i, last: "olgu")
     events = []
 
     @contextmanager

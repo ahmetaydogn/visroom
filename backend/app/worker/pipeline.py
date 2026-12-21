@@ -5,14 +5,17 @@ from __future__ import annotations
 import logging
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 import numpy as np
 from PIL import Image
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
 from ..config import Settings, get_settings
 from ..db import SessionLocal
 from ..gpulock import gpu_lock, unload_ollama_if_loaded
+from ..media import save_evidence_image
 from ..models import Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Sighting, Stack
 from ..spatial import (
     Box, best_anchor, group_stacks, inside_shelf, merge_book_regions, neighbors, select_anchor_parts,
@@ -79,19 +82,31 @@ def process_observation(observation_id: int) -> None:
             return
         # Kilit: api'deki /ask (Ollama LLM) ile aynı anda GPU kullanılmasın.
         is_video = obs.source == ObservationSource.video
+        created: list[str] = []
         with (gpu_lock(timeout=900) if is_video else gpu_lock()):
             try:
                 if is_video:
-                    _process_video(session, obs)
+                    _process_video(session, obs, created)
                 else:
-                    _process_photo(session, obs)
+                    _process_photo(session, obs, created)
                 obs.status = "done"
+                session.commit()
             except Exception as e:  # iş düşse bile kaydı işaretle
-                session.rollback()
-                obs.status, obs.error = "failed", repr(e)[:1000]
+                for path in created:
+                    try:
+                        Path(path).unlink(missing_ok=True)
+                    except OSError:
+                        log.warning("gözlem %s: kanıt dosyası silinemedi", observation_id, exc_info=True)
+                try:
+                    session.rollback()
+                    obs.status = "failed"
+                    # SQL hata metnindeki parametreler yerel dosya yollarını içerebilir.
+                    obs.error = "Gözlem kaydedilemedi." if isinstance(e, SQLAlchemyError) else repr(e)[:1000]
+                    session.commit()
+                except Exception:
+                    log.exception("gözlem %s: hata durumu kaydedilemedi", observation_id)
                 raise
             finally:
-                session.commit()
                 if not is_video and s.unload_models_after_job:
                     vision().unload()
 
@@ -107,6 +122,7 @@ class _Catalog:
     main_prompts: list[str]
     support_only: list[str]
     no_chain: set[str]
+    item_names: dict[int, str]
     item_prompts: dict[int, set[str]]
     refs: dict[int, list[list[float]]]
     no_ref: list[Item]
@@ -166,7 +182,8 @@ def _prepare_catalog(session, obs: Observation, s: Settings) -> _Catalog:
     return _Catalog(
         anchor_by_id={a.id: a for a in anchors}, anchors_by_prompt=anchors_by_prompt, stacks=stacks, books=books,
         prompt_owners=prompt_owners, main_prompts=sorted(prompts | extra_distractors), support_only=support_only,
-        no_chain=anchor_prompts | extra_distractors, item_prompts=item_prompts, refs=refs, no_ref=no_ref,
+        no_chain=anchor_prompts | extra_distractors, item_names={it.id: it.name for it in items},
+        item_prompts=item_prompts, refs=refs, no_ref=no_ref,
         no_ref_owners=Counter(p for it in no_ref for p in item_prompts[it.id]),
     )
 
@@ -352,7 +369,28 @@ def _find_frame_missing_items(frame: _Frame, obs: Observation, catalog: _Catalog
         ))
 
 
-def _process_photo(session, obs: Observation) -> None:
+def _save_evidence(
+    sg: Sighting, frame: _Frame, catalog: _Catalog, media_dir: str, created: list[str] | None,
+) -> None:
+    """Yalnızca seçilen kaydı çiz. Çizim hatası doğrulanmış konumu kaybettirmesin."""
+    try:
+        anchor = frame.anchor_boxes.get(sg.anchor_id)
+        anchor_bbox = None
+        if anchor is not None:
+            box = scale_box(anchor, frame.to_orig)
+            anchor_bbox = [box.x1, box.y1, box.x2, box.y2]
+        path = save_evidence_image(
+            frame.image, sg.bbox, media_dir=media_dir, obs_id=sg.observation_id, item_id=sg.item_id,
+            anchor_bbox=anchor_bbox, label=catalog.item_names[sg.item_id],
+        )
+        if created is not None:
+            created.append(path)
+        sg.evidence_path = path
+    except Exception:
+        log.warning("gözlem %s: eşya %s için kanıt kaydedilemedi", sg.observation_id, sg.item_id, exc_info=True)
+
+
+def _process_photo(session, obs: Observation, created: list[str] | None = None) -> None:
     """Tek fotoğrafı GPU kilidi altında işle."""
     s = get_settings()
     v = vision()
@@ -389,6 +427,8 @@ def _process_photo(session, obs: Observation) -> None:
     located = [sg for sg in sightings if sg.relation is not None]
     if len(located) < len(sightings):
         log.warning("gözlem %s: konumu belirsiz %d tespit kaydedilmedi", obs.id, len(sightings) - len(located))
+    for sg in located:
+        _save_evidence(sg, frame, catalog, s.media_dir, created)
     session.add_all(located)
 
 
@@ -437,7 +477,7 @@ def _video_vlm(frames: list[_Frame], obs: Observation, catalog: _Catalog) -> Non
             _find_frame_missing_items(frame, obs, catalog)
 
 
-def _process_video(session, obs: Observation) -> None:
+def _process_video(session, obs: Observation, created: list[str] | None = None) -> None:
     """8 GB VRAM için her modeli tüm karelerde kullanıp sonraki aşamadan önce boşalt."""
     s = get_settings()
     images = extract_keyframes(
@@ -474,7 +514,11 @@ def _process_video(session, obs: Observation) -> None:
 
     if s.vlm_enabled or s.vlm_missing_items_enabled:
         _video_vlm(frames, obs, catalog)
+    # VLM'in sonradan eklediği kutusuz tespitler de kendi karelerini korur.
+    source_frames = {id(sg): frame for frame in frames for sg in frame.sightings}
     located = consolidate_video_sightings([frame.sightings for frame in frames])
+    for sg in located:
+        _save_evidence(sg, source_frames[id(sg)], catalog, s.media_dir, created)
     session.add_all(located)
 
 

@@ -57,9 +57,12 @@ def test_reference_full_flow(api):
     second = client.post(url, files=_files("yandan.png"))
     assert first.status_code == second.status_code == 200
     first, second = first.json(), second.json()
-    assert set(first) == {"id", "item_id", "image_path", "has_embedding"}
+    assert set(first) == {"id", "item_id", "image_url", "has_embedding"}
+    assert first["image_url"] == f"{url}/{first['id']}/image"
     assert first["item_id"] == item_id and first["has_embedding"] is False
-    assert Path(first["image_path"]).is_file() and Path(second["image_path"]).is_file()
+    first_path = Path(db.get(ItemReference, first["id"]).image_path)
+    second_path = Path(db.get(ItemReference, second["id"]).image_path)
+    assert first_path.is_file() and second_path.is_file()
     assert enqueue.call_args_list == [mock.call(first["id"]), mock.call(second["id"])]
     assert committed == [True, True]  # kuyruğa atıldığı anda kayıt kalıcı
 
@@ -74,9 +77,9 @@ def test_reference_full_flow(api):
     assert r.status_code == 200 and r.json() == {"deleted": first["id"]}
     db.expire_all()
     assert db.get(ItemReference, first["id"]) is None
-    assert not Path(first["image_path"]).exists()
+    assert not first_path.exists()
     assert client.get(url).json() == [second]
-    assert _photos(tmp_path) == [Path(second["image_path"])]
+    assert _photos(tmp_path) == [second_path]
 
 
 def test_references_listed_per_item(api):
@@ -109,14 +112,14 @@ def test_delete_other_items_reference_404_keeps_it(api):
     ref = client.post(f"/items/{owner}/references", files=_files()).json()
     assert client.delete(f"/items/{other}/references/{ref['id']}").status_code == 404
     assert db.query(ItemReference).count() == 1
-    assert Path(ref["image_path"]).is_file()
+    assert Path(db.get(ItemReference, ref["id"]).image_path).is_file()
 
 
 def test_delete_when_file_already_missing(api):
     client, db, *_ = api
     url = f"/items/{_item(db)}/references"
     ref = client.post(url, files=_files()).json()
-    Path(ref["image_path"]).unlink()
+    Path(db.get(ItemReference, ref["id"]).image_path).unlink()
     assert client.delete(f"{url}/{ref['id']}").status_code == 200
     assert db.query(ItemReference).count() == 0
 
@@ -154,4 +157,4 @@ def test_delete_commit_failure_keeps_photo(api, monkeypatch):
     _break_commit(db, monkeypatch)
     with pytest.raises(OperationalError):
         client.delete(f"{url}/{ref['id']}")
-    assert Path(ref["image_path"]).is_file()
+    assert Path(db.get(ItemReference, ref["id"]).image_path).is_file()

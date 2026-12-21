@@ -3,11 +3,10 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
-from dataclasses import asdict
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -16,12 +15,13 @@ from sqlalchemy.orm import Session
 from . import jobs, llm
 from .config import get_settings
 from .db import get_session, init_db
+from .media import render_jpeg_thumbnail, resolve_media_path
 from .models import (
     Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Room, Sighting, Stack, StackMember,
 )
 from .schemas import (
     AnchorIn, AnchorOut, AskIn, AskOut, ItemOut, ItemReferenceOut, ManualSightingIn, ObservationOut, PlaceOut, RoomIn,
-    RoomOut, StackIn, StackOut, VoiceAskOut, VoiceNoteOut, WhereaboutsOut,
+    RoomOut, StackIn, StackOut, VoiceAskOut, VoiceNoteOut, WhereaboutsOut, reference_image_url,
 )
 from .spatial import describe
 from .textmatch import find_items, first_mention, normalize, parse_relation, parse_shelf_level, tokens
@@ -72,6 +72,7 @@ AUDIO_CONTENT_TYPES = {
     "audio/opus": ".opus",
 }
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+IMAGE_HEADERS = {"Cache-Control": "private, max-age=300"}
 _UPLOAD_CHUNK = 1024 * 1024
 
 
@@ -226,7 +227,8 @@ def list_items(db: Session = Depends(get_session)):
 # --- eşyanın referans fotoğrafları ---
 def _reference_out(ref: ItemReference) -> ItemReferenceOut:
     return ItemReferenceOut(
-        id=ref.id, item_id=ref.item_id, image_path=ref.image_path, has_embedding=ref.embedding is not None,
+        id=ref.id, item_id=ref.item_id, image_url=reference_image_url(ref.item_id, ref.id),
+        has_embedding=ref.embedding is not None,
     )
 
 
@@ -236,6 +238,21 @@ def list_references(item_id: int, db: Session = Depends(get_session)):
         raise HTTPException(404, "eşya yok")
     refs = db.scalars(select(ItemReference).where(ItemReference.item_id == item_id).order_by(ItemReference.id))
     return [_reference_out(r) for r in refs]
+
+
+@app.get("/items/{item_id}/references/{ref_id}/image")
+def reference_image(item_id: int, ref_id: int, db: Session = Depends(get_session)) -> Response:
+    ref = db.get(ItemReference, ref_id)
+    if ref is None or ref.item_id != item_id or db.get(Item, item_id) is None:
+        raise HTTPException(404, "referans yok")
+    path = resolve_media_path(ref.image_path, get_settings().media_dir)
+    if path is None:
+        raise HTTPException(404, "referans fotoğrafı yok")
+    try:
+        data = render_jpeg_thumbnail(path, max_side=480)
+    except (OSError, ValueError):
+        raise HTTPException(404, "referans fotoğrafı okunamadı") from None
+    return Response(data, media_type="image/jpeg", headers=IMAGE_HEADERS)
 
 
 @app.post("/items/{item_id}/references", response_model=ItemReferenceOut)
@@ -332,8 +349,8 @@ def whereabouts(item_id: int, db: Session = Depends(get_session)):
     last = last_seen(db, item_id)
     return WhereaboutsOut(
         item=ItemOut.model_validate(item),
-        last_seen=PlaceOut(**asdict(last)) if last else None,
-        most_frequent=[PlaceOut(**asdict(p)) for p in most_frequent(db, item_id)],
+        last_seen=PlaceOut.model_validate(last) if last else None,
+        most_frequent=[PlaceOut.model_validate(p) for p in most_frequent(db, item_id)],
     )
 
 
@@ -413,12 +430,23 @@ def get_observation(obs_id: int, db: Session = Depends(get_session)):
     return obs
 
 
+@app.get("/sightings/{sighting_id}/evidence")
+def sighting_evidence(sighting_id: int, db: Session = Depends(get_session)) -> FileResponse:
+    sighting = db.get(Sighting, sighting_id)
+    path = resolve_media_path(sighting.evidence_path, get_settings().media_dir) if sighting else None
+    if path is None:
+        raise HTTPException(404, "kanıt karesi yok")
+    return FileResponse(path, media_type="image/jpeg", headers=IMAGE_HEADERS)
+
+
 @app.get("/observations/{obs_id}/sightings")
 def observation_sightings(obs_id: int, db: Session = Depends(get_session)):
     """Bu gözlemde hangi eşyanın nerede bulunduğunu göster."""
     rows = db.scalars(select(Sighting).where(Sighting.observation_id == obs_id)).all()
     return [
         {
+            "sighting_id": s.id,
+            "evidence_url": f"/sightings/{s.id}/evidence" if s.evidence_path else None,
             "item": s.item.name,
             "anchor": s.anchor.name if s.anchor else None,
             "relation": s.relation,
@@ -441,7 +469,9 @@ def ask(body: AskIn, db: Session = Depends(get_session)):
 def voice_ask(audio: UploadFile = File(...), db: Session = Depends(get_session)):
     transcript = _transcribe_upload(audio, db)
     res = AskOut.model_validate(llm.answer(db, transcript), from_attributes=True)
-    return VoiceAskOut(transcript=transcript, answer=res.answer, items=res.items, facts=res.facts)
+    return VoiceAskOut(
+        transcript=transcript, answer=res.answer, items=res.items, facts=res.facts, evidences=res.evidences,
+    )
 
 
 def _infer_voice_room(db: Session, transcript: str) -> int:

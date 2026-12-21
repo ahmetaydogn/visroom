@@ -204,19 +204,8 @@ Sıra bilinçli seçildi: önce **Alembic** kurulur ki hemen ardından gelen `Si
 ### ~~Görev 6.1~~ — Alembic Veritabanı Göç Altyapısı (Veri Kayıpsız Geçiş) *(TAMAMLANDI — Codex `gpt-6.3-astra xhigh`)*
 - **Durum:** `alembic>=1.14`, `backend/alembic.ini` (parolasız), `backend/alembic/env.py` (SQLite `render_as_batch`, `compare_type=True`, tek bağlantı + log koruma), `0001_initial_schema.py`, `db.py` (`alembic_config`, eski `create_all` DB otomatik `0001_initial` damga + `upgrade head`), `Dockerfile`/`docker-compose.yml` ve `tests/test_migrations.py` (+6 test) tamamlandı (**`639 passed, -W error`**). Canlı PostgreSQL sıfır veri kaybıyla (43 gözlem, 90 görülme, 10 referans) `0001_initial (head)` sürümüne geçirildi; `api` ve `worker` konteynerleri doğrulandı.
 
-### Görev 6.2 — Yanıtta Görsel Kanıt Karesi + Referans Önizleme (`D10`)
-- **Amaç:** `/ask` ve `/voice/ask` yanıtlarının yanında eşyanın tespit edildiği işaretli fotoğraf/video karesini ve kayıtlı referans fotoğraflarının tarayıcı-uyumlu küçük resimlerini (`.heic` dahil!) göstermek.
-- **Dokunulacak dosyalar:**
-  - `backend/alembic/versions/0002_sighting_evidence_path.py` (YENİ — `sightings.evidence_path` `String(500), nullable=True`)
-  - `backend/app/models.py` (`Sighting.evidence_path`), `backend/app/schemas.py` (`ItemReferenceOut.image_url`, `PlaceOut.sighting_id/evidence_url`, `EvidenceOut`, `AskOut.evidences`)
-  - `backend/app/media.py` (YENİ — güvenli `media_dir` sınır kontrolü, `.heic`/EXIF uyumlu JPEG küçük resim üretimi, saf PIL `render_evidence_image(image, bbox, anchor_box, label)` çizici)
-  - `backend/app/worker/video.py` & `backend/app/worker/pipeline.py` (fotoğrafta ve videoda kazanan kare için işaretli JPEG kanıtı `<media_dir>/evidence/` altına kaydet; commit hatasında temizle; 8 GB VRAM sırası değişmez)
-  - `backend/app/whereabouts.py`, `backend/app/llm.py`, `backend/app/main.py` (`GET /sightings/{sighting_id}/evidence`, `GET /items/{item_id}/references/{ref_id}/image`, `/ask` + `/voice/ask` + `/observations/{id}/sightings` içinde `evidence_url` / `evidences`)
-  - `web/index.html` (XSS-güvenli DOM: Bölüm 2'de referans küçük resimleri, Bölüm 4'te tarama kanıt kartları, Bölüm 5'te soru yanıtının altında görsel kanıt kartı + tıklayınca büyütme)
-  - `backend/tests/test_evidence_and_media.py` (YENİ — yol dışına çıkma/traversal koruması, `.heic` → JPEG küçük resim, kanıt çizimi, video kazanan kare eşleşmesi, `/ask` `evidences` dönüşü, rollback dosya temizliği)
-- **"Bitti" ölçütü:**
-  - `pytest -W error` yeşil, canlı DB'de `0002` göçü sıfır veri kaybıyla uygulanır.
-  - Gerçek fotoğraf/video taramasından sonra web arayüzünde `"Termosum nerede?"` yanıtının altında işaretli kanıt karesi ve Bölüm 2'de `.heic` referans küçük resimleri sorunsuz açılır.
+### ~~Görev 6.2~~ — Yanıtta Görsel Kanıt Karesi + Referans Önizleme (`D10`) *(TAMAMLANDI — Codex `gpt-6.3-astra xhigh`)*
+- **Durum:** `0002_sighting_evidence` göçü (`sightings.evidence_path`), güvenli `backend/app/media.py` (EXIF+HEIC okuma, `resolve_media_path` dizin/bağlantı sınırı, JPEG önizleme ve saf PIL kanıt çizimi), `pipeline.py` (fotoğraf ve video kazanan kare kanıtları, rollback dosya temizliği, 8 GB VRAM sırası korundu), `whereabouts.py`/`schemas.py`/`llm.py`/`main.py` (`GET /items/{id}/references/{ref_id}/image`, `GET /sightings/{id}/evidence`, `/ask` & `/voice/ask` `evidences`, ham dosya yolu gizleme), XSS-güvenli `web/index.html` (0 `innerHTML`) ve `tests/test_evidence_and_media.py` (+22 test, **`661 passed, -W error`**) tamamlandı. Canlı Docker PostgreSQL otomatik `0002_sighting_evidence (head)` sürümüne sıfır veri kaybıyla geçti (90 görülme, 10 referans); canlı 48 MP `.heic` referans küçük resmi (`360×480` JPEG, `24 KB`) ve `/ask` `evidences` yanıtı doğrulandı.
 
 ### Görev 6.3 — Otomatik Ham Video Temizliği ve Medya Saklama Politikası
 - **Amaç:** 50–100 MB'lık ham oda videoları işlenip kanıt kareleri kaydedildikten sonra diski doldurmasın; isteğe bağlı saklama süresi (`MEDIA_RETENTION_DAYS`) ile eski dosyalar güvenle temizlensin.
