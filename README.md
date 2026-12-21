@@ -235,7 +235,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API ve göç testlerini `pytest -W error` ile çalıştırabilirsiniz. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API ve göç testlerinde `pytest -W error` sonucu **`682 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### 3B konum ve H2 defter uzmanı
 
@@ -265,6 +265,16 @@ Beş dokunulmamış test seti yalnızca genellemeyi ölçmek için kullanıldı.
 - `data/test1` setinde DeepSeek-V4.1-Flash ile konum doğrulama ve eksik eşya taraması (`--vlm --vlm-missing`) birlikte kullanıldığında konum doğruluğu **18/20 (%90)** oldu. Toplam kapsama **%60’tan %72’ye** yükseldi.
 
 > **Görsel kutu denetimi** sırasında `visroom-weak-ov-seg.pt` bazı kutuları yanlış konumlandırdı. Bu nedenle model varsayılan olarak kapalıdır. H2+ için yalnızca kutuları gözle doğrulanan defter uzmanı `NOTEBOOK_SPECIALIST_CONF=0.30` ayarıyla önerilir.
+
+### Görsel ÖNCE / SONRA Örnekleri (0 VLM, Saf 3B Geometri)
+
+![Dağınık çalışma masasında H2 defter uzmanı ÖNCE/SONRA (daginik21)](docs/images/h2_once_sonra_daginik21.jpg)
+
+**Solda** taban `yoloe-26s-seg` (3/4 tespit, 2/4 3B “üstünde”) · **Sağda** canlı `H2 @ 0.30` (4/4 tespit, 3/4 3B “üstünde”). Mor maske, `0,54` güven puanıyla tespit edilen spiralli açık defteri gösteriyor.
+
+![Yoğun çalışma masasında H2 defter uzmanı ÖNCE/SONRA (daginik13)](docs/images/h2_once_sonra_daginik13.jpg)
+
+**Solda** taban `yoloe-26s-seg` (3/5 tespit, 1/5 3B “üstünde”) · **Sağda** canlı `H2 @ 0.30` (4/5 tespit, 2/5 3B “üstünde”). H2, arka plandaki açık defteri `0,44` güven puanıyla tespit etti.
 
 ### Kişisel eşya eşleştirme
 
@@ -313,6 +323,7 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 │   │   └── worker/           # Görüntü, video ve ses işleme
 │   └── tests/                # Birim ve API testleri
 ├── web/index.html            # Web arayüzü
+├── docs/images/              # H2 defter uzmanının ÖNCE/SONRA görselleri
 ├── scripts/                  # Deneme ve soru betikleri
 ├── docker-compose.yml        # Yerel servisler
 ├── PLAN.md                   # Proje planı
@@ -332,4 +343,5 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev 6.1** — Alembic ile sürümlü şema kurulumu ve mevcut kayıtları koruyan geçiş.
 - [x] **Görev 6.2 (D10)** — Tarama ve soru yanıtlarında kanıt karesi, HEIC dahil JPEG referans önizlemeleri.
 - [x] **Görev 6.3** — İsteğe bağlı ham video temizliği ve süreye göre güvenli medya saklama.
+- [x] **Görev 6.4** — README.md görsel ÖNCE/SONRA vitrini.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

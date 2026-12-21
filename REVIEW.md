@@ -14,8 +14,10 @@
 - **Görev 6.2 (`c2f169b` — Görsel kanıt karesi ve `.heic` uyumlu referans önizleme `D10`, 23 dosya, Codex `gpt-6.3-astra xhigh`):**
   - `0002_sighting_evidence` Alembic göçü (`sightings.evidence_path`), GPU'suz `backend/app/media.py` (`open_media_image`, `resolve_media_path` dizin/sembolik bağ sınırı, `render_jpeg_thumbnail`, saf PIL `render_evidence_image`/`save_evidence_image`), `pipeline.py` (fotoğraf & video kazanan kare kanıtları, rollback dosya temizliği, 8 GB VRAM sırası korundu), `whereabouts.py`/`schemas.py`/`llm.py`/`main.py` (`GET /items/{id}/references/{ref_id}/image`, `GET /sightings/{id}/evidence`, `/ask` & `/voice/ask` `evidences`, API'den ham dosya yolları gizlendi), XSS-güvenli `web/index.html` (0 `innerHTML`) ve `tests/test_evidence_and_media.py` (+22 test, **`661 passed, -W error`**).
   - Canlı doğrulama: `api` açılışta `0002_sighting_evidence (head)` göçünü sıfır veri kaybıyla uyguladı; canlı 48 MP `.heic` referans küçük resmi (`200 image/jpeg`, `360×480`, `24 KB`) ve `/ask` `evidences` yanıtı doğrulandı (`D10` KAPANDI).
-- **Görev 6.3 (Ham video temizliği ve güvenli medya saklama politikası, 8 dosya, Codex `gpt-6.3-astra xhigh`):**
-  - `config.py` & `.env.example` (`VIDEO_DELETE_RAW_AFTER_PROCESS=false`, `MEDIA_RETENTION_DAYS=0`), `pipeline.py` (`_delete_raw_video`: yalnızca başarılı `done` commit sonrası, `media_dir` sınır + `evidence`/`references` + paylaşılan dosya kontrolü), `backend/app/medya_temizle.py` (`cleanup_old_media` + CLI `--days`/`--dry-run`; referansları, her eşyanın son konum kanıtını, kuyruktaki dosyaları ve `most_frequent` geçmişini korur) ve `tests/test_media_retention.py` (+21 test, **`682 passed, -W error`**). Canlı DB'de `app.medya_temizle --days 30 --dry-run` doğrulandı.
+- **Görev 6.3 (`e379f73` — Ham video temizliği ve güvenli medya saklama politikası, 10 dosya, Codex `gpt-6.3-astra xhigh`):**
+  - `config.py` & `.env.example` (`VIDEO_DELETE_RAW_AFTER_PROCESS=false`, `MEDIA_RETENTION_DAYS=0`), `pipeline.py` (`_delete_raw_video`: yalnızca başarılı `done` commit sonrası, `media_dir` sınır + `evidence`/`references` + paylaşılan dosya kontrolü), `backend/app/medya_temizle.py` (`cleanup_old_media` + CLI `--days`/`--dry-run`; referansları, her eşyanın son konum kanıtını, kuyruktaki dosyaları ve `most_frequent` geçmişini korur) ve `tests/test_media_retention.py` (+21 test, **`682 passed, -W error`**). Canlı DB'de `app.medya_temizle --days 30 --dry-run` doğrulandı; kullanıcı onayıyla yerel `.env`'de `VIDEO_DELETE_RAW_AFTER_PROCESS=true` açılıp `worker` yenilendi.
+- **Görev 6.4 (GitHub `README.md` görsel ÖNCE/SONRA vitrini, Codex `gpt-6.3-astra high`):**
+  - Kişisel oda içermeyen 2 genel çalışma masası ÖNCE/SONRA görseli (`docs/images/h2_once_sonra_daginik21.jpg`, `docs/images/h2_once_sonra_daginik13.jpg`) `README.md`'ye eklendi, test sayısı `682 passed` olarak güncellendi ve Görev 6.1–6.4 topluca GitHub'a (`origin/main`) pushlandı.
 
 - **Aşama 5 — Görev 5.5 (`48af706` — "Aşama 5 (Görev 5.5): Fotoğraf, video ve değerlendirmede H2+ hibrit zayıf sınıf takviyesi", 9 dosya, Codex `gpt-6.3-astra xhigh`):**
   - **`backend/app/config.py`:** Varsayılan kapalı 5 yeni ayar eklendi (`notebook_specialist_weights=""`, `notebook_specialist_conf=0.25`, `weak_openvocab_weights=""`, `weak_openvocab_conf=0.50`, `weak_openvocab_imgsz=640`). Boş yol ilgili takviyeyi tamamen kapatır, ağırlık dosyası yoksa uyarı verip sessizce atlar.
@@ -173,7 +175,7 @@
 - **D16 *(KAPANDI)*:** `web/index.html:242-251` `uploadVideo()` polling döngüsü 450 deneme (15 dk) ile sınırlandı ve zaman aşımı hata mesajı eklendi.
 - **D17 *(KAPANDI — `7796df6`)*:** `vlm._chat` hatalarında anahtar/yanıt gövdesi sızdırmadan yalnızca hata sınıfı ve varsa HTTP durum kodu `log.warning` ile yazılır.
 - **D4, D9:** Önceki küçük notlar geçerli (`kesfet`/`degerlendir_esya` `gpu_lock` almıyor; `ItemReference` hata durumu alanı yok). **`D10` (`c2f169b`) KAPANDI.**
-- **Depo notu:** `main` `https://github.com/ahmetaydogn/visroom.git` (`origin/main`) ile bağlı; Görev 6.1–6.3 yerel commit'leri push'a hazır.
+- **Depo notu:** `main` `https://github.com/ahmetaydogn/visroom.git` (`origin/main`) ile senkron; Görev 6.1–6.4 pushlandı. Yalnızca 2 kamuya açık örnek görsel (`docs/images/`) repoda; `.env`, `CLOUD_API_KEY`, `data/` ve kişisel fotoğraflar kesinlikle Git dışında.
 
 ---
 
