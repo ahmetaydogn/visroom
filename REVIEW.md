@@ -1,12 +1,21 @@
 # Visroom Teknik İnceleme Raporu (REVIEW.md)
 
-**İnceleme tarihi:** 21.12.2026 (28. inceleme — Aşama 5 / Görev 5.5 Kapanışı, Görsel Kutu Denetimi ve 5 Dokunulmamış Test Seti Final Genelleme Karnesi)  
-**İncelenen dal / commit:** `main` (`48af706`, `origin/main` önünden 30 commit)  
+**İnceleme tarihi:** 21.12.2026 (29. inceleme — Faz 6 Ürünleştirme: Görev 6.1 Alembic, Görev 6.2 Görsel Kanıt + Referans Önizleme `D10`, Görev 6.3 Video/Medya Temizliği)  
+**İncelenen dal / commit:** `main` (Görev 6.1 `978f235`, Görev 6.2 `c2f169b`, Görev 6.3 işlendi)  
 **Rol:** Teknik denetçi (salt okunur kod denetimi; kod dosyalarına yalnızca Codex CLI dokundu)
 
 ---
 
 ## 1. Son Committen Beri Ne Değişti?
+
+- **Görev 6.1 (`978f235` — Alembic göç altyapısı, 13 dosya, Codex `gpt-6.3-astra xhigh`):**
+  - `backend/pyproject.toml` (`alembic>=1.14`), parolasız `backend/alembic.ini`, `backend/alembic/env.py` (tek bağlantı, SQLite `render_as_batch`, `compare_type=True`, log koruma), `0001_initial_schema.py`, `backend/app/db.py` (`alembic_config`, eski `create_all` DB için otomatik `0001_initial` damga + `upgrade head`), `Dockerfile`/`docker-compose.yml` ve `tests/test_migrations.py` (+6 test, **`639 passed, -W error`**).
+  - Canlı Docker PostgreSQL 17.12 sıfır veri kaybıyla (43 gözlem, 90 görülme, 10 referans) `0001_initial (head)` sürümüne geçirildi; `api` ve `worker` güncellendi.
+- **Görev 6.2 (`c2f169b` — Görsel kanıt karesi ve `.heic` uyumlu referans önizleme `D10`, 23 dosya, Codex `gpt-6.3-astra xhigh`):**
+  - `0002_sighting_evidence` Alembic göçü (`sightings.evidence_path`), GPU'suz `backend/app/media.py` (`open_media_image`, `resolve_media_path` dizin/sembolik bağ sınırı, `render_jpeg_thumbnail`, saf PIL `render_evidence_image`/`save_evidence_image`), `pipeline.py` (fotoğraf & video kazanan kare kanıtları, rollback dosya temizliği, 8 GB VRAM sırası korundu), `whereabouts.py`/`schemas.py`/`llm.py`/`main.py` (`GET /items/{id}/references/{ref_id}/image`, `GET /sightings/{id}/evidence`, `/ask` & `/voice/ask` `evidences`, API'den ham dosya yolları gizlendi), XSS-güvenli `web/index.html` (0 `innerHTML`) ve `tests/test_evidence_and_media.py` (+22 test, **`661 passed, -W error`**).
+  - Canlı doğrulama: `api` açılışta `0002_sighting_evidence (head)` göçünü sıfır veri kaybıyla uyguladı; canlı 48 MP `.heic` referans küçük resmi (`200 image/jpeg`, `360×480`, `24 KB`) ve `/ask` `evidences` yanıtı doğrulandı (`D10` KAPANDI).
+- **Görev 6.3 (Ham video temizliği ve güvenli medya saklama politikası, 8 dosya, Codex `gpt-6.3-astra xhigh`):**
+  - `config.py` & `.env.example` (`VIDEO_DELETE_RAW_AFTER_PROCESS=false`, `MEDIA_RETENTION_DAYS=0`), `pipeline.py` (`_delete_raw_video`: yalnızca başarılı `done` commit sonrası, `media_dir` sınır + `evidence`/`references` + paylaşılan dosya kontrolü), `backend/app/medya_temizle.py` (`cleanup_old_media` + CLI `--days`/`--dry-run`; referansları, her eşyanın son konum kanıtını, kuyruktaki dosyaları ve `most_frequent` geçmişini korur) ve `tests/test_media_retention.py` (+21 test, **`682 passed, -W error`**). Canlı DB'de `app.medya_temizle --days 30 --dry-run` doğrulandı.
 
 - **Aşama 5 — Görev 5.5 (`48af706` — "Aşama 5 (Görev 5.5): Fotoğraf, video ve değerlendirmede H2+ hibrit zayıf sınıf takviyesi", 9 dosya, Codex `gpt-6.3-astra xhigh`):**
   - **`backend/app/config.py`:** Varsayılan kapalı 5 yeni ayar eklendi (`notebook_specialist_weights=""`, `notebook_specialist_conf=0.25`, `weak_openvocab_weights=""`, `weak_openvocab_conf=0.50`, `weak_openvocab_imgsz=640`). Boş yol ilgili takviyeyi tamamen kapatır, ağırlık dosyası yoksa uyarı verip sessizce atlar.
@@ -163,21 +172,22 @@
 - **D13 *(Gözlem)*:** Aynı odada hem çalışma masası hem komodin ayrı takip edilecekse `Anchor.embedding` (çapa referans fotoğrafı) desteği faydalı olur.
 - **D16 *(KAPANDI)*:** `web/index.html:242-251` `uploadVideo()` polling döngüsü 450 deneme (15 dk) ile sınırlandı ve zaman aşımı hata mesajı eklendi.
 - **D17 *(KAPANDI — `7796df6`)*:** `vlm._chat` hatalarında anahtar/yanıt gövdesi sızdırmadan yalnızca hata sınıfı ve varsa HTTP durum kodu `log.warning` ile yazılır.
-- **D4, D9, D10:** Önceki küçük notlar geçerli (`kesfet`/`degerlendir_esya` `gpu_lock` almıyor; `ItemReference` hata durumu alanı yok; referans küçük resim ucu yok).
-- **Depo notu:** İzlenmeyen `PLAN.md` ve `REVIEW.md` çalışma klasöründe duruyor (`AGENTS.md` `0773a86` ile takip altına alındı). `main` yerel olarak `origin/main` önünden 30 commit ileride.
+- **D4, D9:** Önceki küçük notlar geçerli (`kesfet`/`degerlendir_esya` `gpu_lock` almıyor; `ItemReference` hata durumu alanı yok). **`D10` (`c2f169b`) KAPANDI.**
+- **Depo notu:** `main` `https://github.com/ahmetaydogn/visroom.git` (`origin/main`) ile bağlı; Görev 6.1–6.3 yerel commit'leri push'a hazır.
 
 ---
 
 ## 3. Mimari ve Belge Uyum Kontrolü
 
-- `README.md`, `CLAUDE.md`, `AGENTS.md`, `.env.example`, `backend/Dockerfile`, `docker-compose.yml`, `web/index.html` ve backend kodu (`48af706`) tamamen uyumlu (`AGENTS.md`/`CLAUDE.md` gövde eşitliği `PARITY_OK`).
-- Tüm güvenlik (HTTPS zorunluluğu, API anahtarı gizleme, `OLLAMA_URL` yerel kilidi), dokunulmamış 5 test seti (`test1`, `test2`, `test_coklu_aci`, `test_odalar`, `test_kitaplik`) ve 8 GB VRAM ardışık yükleme kuralları korundu.
+- `README.md`, `CLAUDE.md`, `AGENTS.md`, `.env.example`, `backend/alembic/`, `backend/Dockerfile`, `docker-compose.yml`, `web/index.html` ve backend kodu tamamen uyumlu (`AGENTS.md`/`CLAUDE.md` gövde eşitliği `PARITY_OK`, `web/index.html` 0 `innerHTML`).
+- Tüm güvenlik (HTTPS zorunluluğu, API anahtarı gizleme, `OLLAMA_URL` yerel kilidi, `resolve_media_path` dizin/bağlantı sınırı, ham dosya yollarını API'de gizleme), dokunulmamış 5 test seti (`test1..test_kitaplik`) ve 8 GB VRAM ardışık yükleme kuralları korundu.
 
 ---
 
-## 4. Test ve Ölçüm Sonuçları (`48af706`)
+## 4. Test ve Ölçüm Sonuçları (Görev 6.3 sonrası)
 
-- **Birim / API testleri (`backend/.venv/Scripts/python.exe -m pytest -q -W error`):** **`633 passed` (+24 yeni `test_weak_specialist.py` testi, 0 hata, 0 atlanan, 0 uyarı, `25,66 sn`).**
+- **Birim / API testleri (`backend/.venv/Scripts/python.exe -m pytest -q -W error`):** **`682 passed` (+6 göç, +22 görsel kanıt/medya, +21 medya saklama testi; 0 hata, 0 atlanan, 0 uyarı, `28,35 sn`).**
+- **Canlı Docker doğrulaması:** `0001_initial → 0002_sighting_evidence (head)` sıfır veri kaybı (43 gözlem, 90 görülme, 10 referans), `.heic` referans önizleme `200 image/jpeg` (`360×480`), `/ask` `evidences`, `app.medya_temizle --days 30 --dry-run` temiz.
 - **Aşama 5 — Görev 5.5 Resmi `app.degerlendir` Ölçümü (`48af706`, 0 VLM, saf 3B geometri, Taban `--no-specialist` vs Canlı `H2 @ 0.30`):**
   - **`data/ornek`** *(4 foto, 13 eşya)*: **`13/13 (%100)` → `13/13 (%100)`** (`0` VLM, `10,5 sn`, 0 regresyon).
   - **`data/daginik_masalar`** *(10 foto, 50 eşya)*: Tespit `30/50 (%60)` → **`37/50 (%74, +7 defter)`** · 3B geometri `19/30 (%63)` → **`24/37 (%65, +5 doğru 3B 'on')`** · toplam 3B kapsama `19/50 (%38)` → **`24/50 (%48, +10 yüzde puan)`** · olası YP `39 → 40` (yalnız `+1`) · süre `22,1 → 22,8 sn` (`+70 ms/foto`).

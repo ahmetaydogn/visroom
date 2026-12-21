@@ -145,6 +145,22 @@ Odayı seçin. Web arayüzünün 4. bölümünde MP4, MOV, WebM, MKV, AVI veya M
 
 Arayüz, işi `GET /observations/{obs_id}` ile izler ve sonuçları `GET /observations/{obs_id}/sightings` ile alır. **3/5 kare**, taranan beş anahtar karenin üçünde aynı konumun bulunduğunu gösterir. Bu sayılar sırasıyla `detail.video_frames` ve `detail.video_total_frames` alanlarında saklanır.
 
+### Medya saklama ve temizleme
+
+İki seçenek de varsayılan olarak kapalıdır. `.env` değişikliklerini `docker compose up -d api worker` ile uygulayın.
+
+- `VIDEO_DELETE_RAW_AFTER_PROCESS=true` ise worker, video taramasını başarıyla kaydettikten sonra ham videoyu siler. Fotoğraflar, başarısız taramaların videoları ve JPEG kanıtları bu adımdan etkilenmez.
+- `MEDIA_RETENTION_DAYS=0` elle çalıştırılan temizlik komutunun varsayılan gün sayısıdır. Sıfırda temizlik yapılmaz. `--days` o çalıştırma için ayarı geçersiz kılar.
+
+Önce silinecek dosya sayısını ve toplam boyutu kontrol edin. İkinci komut 30 günden eski, tamamlanmış veya hatalı gözlemlerin dosyalarını ve artık güncel olmayan eski kanıtları kalıcı olarak siler.
+
+```bash
+docker compose exec api python -m app.medya_temizle --days 30 --dry-run
+docker compose exec api python -m app.medya_temizle --days 30
+```
+
+Komut yalnızca `MEDIA_DIR` içindeki dosyaları temizler. Referanslar, `references/` dizini, kuyruktaki dosyalar ve her eşyanın son bilinen konumuna ait kanıt yaşı ne olursa olsun korunur. Aynı dosyayı kullanan tek bir korumalı kayıt bile silmeyi engeller. Gözlem ve konum geçmişi saklandığı için en sık görülen yerlerin sayıları değişmez.
+
 ### Sesli soru ve konum notu
 
 Web arayüzünün 5. bölümünde **Mikrofonla sor** veya **Sesli konum notu** düğmesine basın. Konuşmanız bitince aynı düğmeye tekrar basın. Mikrofon kapanır ve algılanan metin sonuçla birlikte görünür. Mikrofon yerine en fazla **20 MB** boyutunda WAV, MP3, M4A, OGG, WebM, FLAC, Opus, AAC veya MP4 dosyası seçebilirsiniz.
@@ -290,6 +306,7 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 │   │   ├── models.py         # Veritabanı modelleri
 │   │   ├── spatial.py        # Konum ve destek ilişkileri
 │   │   ├── media.py          # JPEG önizlemeleri ve işaretli kanıt kareleri
+│   │   ├── medya_temizle.py  # Süresi dolan gözlem dosyaları ve eski kanıtların temizliği
 │   │   ├── textmatch.py      # Türkçe ad ve kitap başlığı eşleştirme
 │   │   ├── whereabouts.py    # Son ve en sık görülen konumlar
 │   │   ├── llm.py            # Kayıtlara dayalı yanıtlar
@@ -314,4 +331,5 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Aşama 5, görev 5.5** — Fotoğraf, video ve değerlendirme akışlarında H2+ hibrit zayıf sınıf takviyesi.
 - [x] **Görev 6.1** — Alembic ile sürümlü şema kurulumu ve mevcut kayıtları koruyan geçiş.
 - [x] **Görev 6.2 (D10)** — Tarama ve soru yanıtlarında kanıt karesi, HEIC dahil JPEG referans önizlemeleri.
+- [x] **Görev 6.3** — İsteğe bağlı ham video temizliği ve süreye göre güvenli medya saklama.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

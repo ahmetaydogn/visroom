@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg://visroom:visroom@localhost:5432/visroom"
     redis_url: str = "redis://localhost:6379/0"
     media_dir: str = "./data/media"
+    media_retention_days: int = Field(default=0, ge=0)
     ollama_url: str = "http://localhost:11434"
     llm_provider: Literal["ollama", "openai_compat"] = "ollama"
     vlm_provider: Literal["ollama", "openai_compat"] = "ollama"
@@ -67,6 +68,7 @@ class Settings(BaseSettings):
     video_min_frame_diff: float = 0.08
     video_min_sharpness_ratio: float = 0.35
     video_max_upload_bytes: int = 100 * 1024 * 1024  # 100 MB
+    video_delete_raw_after_process: bool = False
     # Eşya olarak kaydedilmez; sadece "destek zinciri" için tespit edilir: masanın arka kenarı bunlarla
     # örtülüyse (laptop duvar dibinde, önünde klavye) masa → klavye → laptop zinciri kurulur.
     support_prompts: list[str] = ["keyboard", "book", "paper", "bottle", "box", "computer mouse", "notebook", "tablet"]

@@ -111,6 +111,11 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
 - `backend/app/media.py` EXIF ve HEIC okumayı, JPEG önizlemeyi ve medya dizini denetimini paylaşır.
   API yalnızca yerel görsel adreslerini döndürür. `/ask` ve `/voice/ask` için `evidences` son konumla aynı
   kayda aittir. Görseller ve adresleri LLM istemine eklenmez.
+- `VIDEO_DELETE_RAW_AFTER_PROCESS=false` varsayılandır. Açılırsa worker yalnızca `done` kaydı
+  başarıyla tamamlandıktan sonra ham videoyu siler. Temizlik hatası durumu ve kanıtları değiştirmez.
+- `app.medya_temizle` elle çalıştırılır. `--days` verilmezse `MEDIA_RETENTION_DAYS` kullanılır (0 kapalı).
+  Yolları `resolve_media_path` ile denetle. Referansları, kuyruktaki dosyaları, her eşyanın son bilinen
+  konum kanıtını ve bunlarla paylaşılan dosyaları koru. Satırları silmeden yalnızca dosya yollarını boşalt.
 - `web/index.html`: tek dosyalık arayüz, FastAPI `/` adresinden sunar.
 
 ## Komutlar
@@ -119,6 +124,7 @@ cd backend && pip install -e ".[dev]" && pytest     # GPU'suz testler
 docker compose up -d --build                        # tüm sistem
 python scripts/deneme.py data/ornek/*.webp          # uçtan uca: kayıt + foto yükle + sonuçları yazdır
 python scripts/sor.py "Cüzdanım nerede?"            # soru sor
+docker compose exec api python -m app.medya_temizle --days 30 --dry-run  # silmeden önce özet
 # Konum doğruluğunu ölç (DB'ye yazmaz; klasörde beklenen.json gerekir). Git Bash'te başa MSYS_NO_PATHCONV=1 ekle.
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/ornek     # oda seti (ayar)
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar   # masa yakın çekim seti (ayar)
@@ -178,3 +184,4 @@ README.md'deki "Yol haritası" bölümüne bak ve aşama bitince işaretle.
 - [x] **Aşama 5 (Görev 5.5)** — Fotoğraf, video ve değerlendirme akışlarında H2+ hibrit zayıf sınıf takviyesi.
 - [x] **Görev 6.1** — Alembic ile sürümlü şema kurulumu ve mevcut kayıtları koruyan geçiş.
 - [x] **Görev 6.2 (D10)** — Tarama ve soru yanıtlarında kanıt karesi, HEIC dahil JPEG referans önizlemeleri.
+- [x] **Görev 6.3** — İsteğe bağlı ham video temizliği ve süreye göre güvenli medya saklama.

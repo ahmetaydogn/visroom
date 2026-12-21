@@ -9,13 +9,14 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
-from sqlalchemy import select
+from sqlalchemy import select, union_all
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from ..config import Settings, get_settings
 from ..db import SessionLocal
 from ..gpulock import gpu_lock, unload_ollama_if_loaded
-from ..media import save_evidence_image
+from ..media import resolve_media_path, save_evidence_image
 from ..models import Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Sighting, Stack
 from ..spatial import (
     Box, best_anchor, group_stacks, inside_shelf, merge_book_regions, neighbors, select_anchor_parts,
@@ -109,6 +110,36 @@ def process_observation(observation_id: int) -> None:
             finally:
                 if not is_video and s.unload_models_after_job:
                     vision().unload()
+
+        # Başarılı kaydın hata yoluna bir daha girme. Kanıtlar artık kalıcıdır.
+        try:
+            if is_video and s.video_delete_raw_after_process and obs.image_path:
+                _delete_raw_video(session, obs, s.media_dir)
+        except Exception:
+            log.warning("gözlem %s: ham video temizliği tamamlanamadı", observation_id, exc_info=True)
+            session.rollback()
+
+
+def _delete_raw_video(session: Session, obs: Observation, media_dir: str) -> None:
+    path = resolve_media_path(obs.image_path, media_dir)
+    if path is None:
+        log.warning("gözlem %s: ham video yolu doğrulanamadı", obs.id)
+        return
+    if any(path.is_relative_to((Path(media_dir) / folder).resolve()) for folder in ("evidence", "references")):
+        return
+
+    # Hatalı veya ortak bir yol başka bir kaydın dosyasını silmesin.
+    paths = (obs.image_path, str(path))
+    shared = union_all(
+        select(Sighting.id).where(Sighting.evidence_path.in_(paths)),
+        select(ItemReference.id).where(ItemReference.image_path.in_(paths)),
+        select(Observation.id).where(Observation.id != obs.id, Observation.image_path.in_(paths)),
+    )
+    if session.scalar(shared.limit(1)) is not None or resolve_media_path(obs.image_path, media_dir) != path:
+        return
+    path.unlink(missing_ok=True)
+    obs.image_path = None
+    session.commit()
 
 
 @dataclass

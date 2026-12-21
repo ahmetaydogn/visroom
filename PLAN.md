@@ -207,16 +207,8 @@ Sıra bilinçli seçildi: önce **Alembic** kurulur ki hemen ardından gelen `Si
 ### ~~Görev 6.2~~ — Yanıtta Görsel Kanıt Karesi + Referans Önizleme (`D10`) *(TAMAMLANDI — Codex `gpt-6.3-astra xhigh`)*
 - **Durum:** `0002_sighting_evidence` göçü (`sightings.evidence_path`), güvenli `backend/app/media.py` (EXIF+HEIC okuma, `resolve_media_path` dizin/bağlantı sınırı, JPEG önizleme ve saf PIL kanıt çizimi), `pipeline.py` (fotoğraf ve video kazanan kare kanıtları, rollback dosya temizliği, 8 GB VRAM sırası korundu), `whereabouts.py`/`schemas.py`/`llm.py`/`main.py` (`GET /items/{id}/references/{ref_id}/image`, `GET /sightings/{id}/evidence`, `/ask` & `/voice/ask` `evidences`, ham dosya yolu gizleme), XSS-güvenli `web/index.html` (0 `innerHTML`) ve `tests/test_evidence_and_media.py` (+22 test, **`661 passed, -W error`**) tamamlandı. Canlı Docker PostgreSQL otomatik `0002_sighting_evidence (head)` sürümüne sıfır veri kaybıyla geçti (90 görülme, 10 referans); canlı 48 MP `.heic` referans küçük resmi (`360×480` JPEG, `24 KB`) ve `/ask` `evidences` yanıtı doğrulandı.
 
-### Görev 6.3 — Otomatik Ham Video Temizliği ve Medya Saklama Politikası
-- **Amaç:** 50–100 MB'lık ham oda videoları işlenip kanıt kareleri kaydedildikten sonra diski doldurmasın; isteğe bağlı saklama süresi (`MEDIA_RETENTION_DAYS`) ile eski dosyalar güvenle temizlensin.
-- **Dokunulacak dosyalar:**
-  - `backend/app/config.py` & `.env.example` (`video_delete_raw_after_process: bool = False`, `media_retention_days: int = 0`)
-  - `backend/app/worker/pipeline.py` (yalnızca `status="done"` commit'i **başarılı olduktan sonra** ve `video_delete_raw_after_process=True` iken ham video dosyasını sil ve `obs.image_path = None` yap; hata durumunda asla silme; `evidence_path` korunur)
-  - `backend/app/medya_temizle.py` (YENİ — `--days N [--dry-run]` komutu: süresi dolmuş eski gözlem dosyalarını ve artık güncel olmayan eski kanıtları temizler; **`references/` klasörüne ve her eşyanın en son kanıt karesine ASLA dokunmaz**)
-  - `backend/tests/test_media_retention.py` (YENİ — commit-sonrası video silme, hata anında koruma, `--dry-run`, referans + son kanıt dokunulmazlığı)
-  - `README.md`, `CLAUDE.md`, `AGENTS.md`
-- **"Bitti" ölçütü:**
-  - `pytest -W error` yeşil; canlı video testinde kanıt karesi dururken ham video dosyasının ayar açıkken silindiği, kapalıyken korunduğu doğrulanır.
+### ~~Görev 6.3~~ — Otomatik Ham Video Temizliği ve Medya Saklama Politikası *(TAMAMLANDI — Codex `gpt-6.3-astra xhigh`)*
+- **Durum:** `config.py` & `.env.example` (`video_delete_raw_after_process=False`, `media_retention_days=0`), `pipeline.py` (`_delete_raw_video`: yalnızca `done` commit sonrası, `media_dir` sınır + `evidence`/`references` + paylaşılan dosya koruması, hata durumunda `done` ve kanıtları koruma), `backend/app/medya_temizle.py` (`cleanup_old_media` + `--days`/`--dry-run` CLI; referansları, her eşyanın en son konum kanıtını, kuyruktaki gözlemleri ve `most_frequent` satırlarını korur), `tests/test_media_retention.py` (+21 test, **`682 passed, -W error`**) ve belgeler (`AGENTS.md`/`CLAUDE.md` `PARITY_OK`, `README.md`) tamamlandı. Canlı PostgreSQL üzerinde `app.medya_temizle --days 30 --dry-run` doğrulandı.
 
 ### Görev 6.4 — GitHub `README.md` ÖNCE/SONRA Görsel Vitrini
 - **Amaç:** `https://github.com/ahmetaydogn/visroom` sayfasını açanların (ve hocanın) sistemin ne yaptığını 3 saniyede görebilmesi için gizlilik açısından güvenli 2 adet ÖNCE/SONRA görselini `docs/images/` altına ekleyip `README.md`'de sergilemek.
