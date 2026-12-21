@@ -36,6 +36,8 @@ services:
     ports: ["127.0.0.1:8000:8000"]
     volumes:
       - ./backend/app:/srv/app
+      - ./backend/alembic.ini:/srv/alembic.ini
+      - ./backend/alembic:/srv/alembic
       - ./web:/srv/web
       - ./data:/data
     depends_on:
@@ -61,6 +63,8 @@ services:
       YOLO_VERBOSE: "false"
     volumes:
       - ./backend/app:/srv/app
+      - ./backend/alembic.ini:/srv/alembic.ini
+      - ./backend/alembic:/srv/alembic
       - ./data:/data
       - models:/root/.cache
     depends_on:

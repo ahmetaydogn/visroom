@@ -18,6 +18,7 @@ Visroom, oda fotoğraflarından ve videolarından eşyaları tanır, konumların
 | --- | --- |
 | Web ve API | FastAPI, tek sayfalık web arayüzü |
 | Kayıt ve vektör depolama | PostgreSQL + pgvector |
+| Veritabanı göçleri | SQLAlchemy + Alembic |
 | İş kuyruğu ve GPU erişimi | Redis/RQ, tek GPU worker |
 | Nesne tespiti ve maskeleme | YOLOE-26s-seg, isteğe bağlı H2 defter uzmanı |
 | Göreli derinlik | Depth Anything V2 Small |
@@ -75,6 +76,16 @@ Compose yalnızca `127.0.0.1` üzerinden port yayımlar. Redis'e API ve worker, 
 
 > [!WARNING]
 > Veritabanını sıfırlamak için `docker compose down -v` kullanmayın. Bu komut yaklaşık 10 GB'lık model önbelleğini de siler. Yalnızca veritabanını sıfırlamak için [`scripts/deneme.py`](scripts/deneme.py) dosyasının başındaki adımları izleyin.
+
+### Veritabanı göçleri
+
+API her açılışta `init_db()` ile Alembic göçlerini en son sürüme (`head`) kadar uygular. Boş veritabanında ilk göç pgvector eklentisini etkinleştirir, sekiz tabloyu ve iki indeksi oluşturur.
+
+Eski `create_all` kurulumundan geçerken API ve worker imajlarını `docker compose up -d --build api worker` ile yenileyin. API, `rooms` tablosu bulunan ve `alembic_version` tablosu bulunmayan veritabanını `0001_initial` olarak işaretler. Böylece mevcut tabloları yeniden oluşturmadan sonraki göçleri uygular. İlk geçişte elle damgalama veya veritabanını sıfırlama gerekmez.
+
+Geçerli sürümü `docker compose exec api alembic current` ile kontrol edebilirsiniz. Bağlantı adresi uygulamanın `DATABASE_URL` ayarından gelir. `backend/alembic.ini` içindeki `sqlalchemy.url` boş kalır.
+
+Yeni şema değişikliklerinde modelleri güncelledikten sonra `docker compose exec api alembic revision --autogenerate -m "değişikliğin açıklaması"` ile bir göç taslağı oluşturun. Uygulamadan önce `backend/alembic/versions/` altındaki dosyanın her iki yönünü inceleyin. **`downgrade base` uygulama tablolarını ve içlerindeki verileri siler.**
 
 ### İsteğe bağlı bulut sağlayıcısı
 
@@ -196,7 +207,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim ve API testlerinin `pytest -W error` ile alınan sonucu **`633 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API ve göç testlerinin `pytest -W error` ile alınan sonucu **`639 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### 3B konum ve H2 defter uzmanı
 
@@ -260,6 +271,8 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 ```text
 .
 ├── backend/
+│   ├── alembic/              # Göç ortamı ve sürüm dosyaları
+│   ├── alembic.ini           # Alembic yapılandırması
 │   ├── app/
 │   │   ├── main.py           # FastAPI uç noktaları
 │   │   ├── models.py         # Veritabanı modelleri
@@ -286,4 +299,5 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev 4.4** — LLM ve VLM için bağımsız seçilebilen OpenAI uyumlu bulut desteği.
 - [x] **Görev 4.5** — Fotoğraf ve videoda isteğe bağlı VLM eksik eşya taraması.
 - [x] **Aşama 5, görev 5.5** — Fotoğraf, video ve değerlendirme akışlarında H2+ hibrit zayıf sınıf takviyesi.
+- [x] **Görev 6.1** — Alembic ile sürümlü şema kurulumu ve mevcut kayıtları koruyan geçiş.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

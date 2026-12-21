@@ -193,11 +193,53 @@ Kullanıcıyla netleştirilen teknik ve bakım kararları:
     - **Resmi Geliştirme (`app.degerlendir`, 0 VLM):** `ornek` **`13/13 (%100)`**, `daginik_masalar` tespit **`30/50 → 37/50 (%74)`** & 3B kapsama **`%38 → %48 (+10p, +1 YP)`**, `masalar` tespit **`30/37 → 32/37 (%86,5)`**.
     - **5 Dokunulmamış Test Seti Final Genelleme (yalnızca rapor, sıfır ayar):** `test1` **`15/17 (%88), +0 YP`** (%0 regresyon); `test2` defterli foto **`1/20 → 7/20 (%35, 7×)`**; `test_coklu_aci` **`0/9 → 6/9 (%67)`**; `test_odalar` **`0/50 → 3/50`**; `test_kitaplik` **`20/20, 67→67`** (%0 etki).
 
-*(Yol haritasındaki 5 ana aşamanın tamamı tamamlandı! İsteğe bağlı sonraki adımlar: uzak repoya `git push`, daha fazla gerçek boom-mic/earbuds-case verisi toplanınca 2. uzmanı yeniden eğitip açmak, veya **Aşama 6 — Mobil uygulama**.)*
+*(Yol haritasındaki 5 ana aşamanın tamamı tamamlandı!)*
 
 ---
 
-## Sonraki Aşamalar (Özet Yol Haritası)
+## Faz 6: Ürünleştirme — Alembic Göçleri, Görsel Kanıt + Referans Önizleme (`D10`), Video Medya Temizliği ve GitHub Vitrini
+
+Sıra bilinçli seçildi: önce **Alembic** kurulur ki hemen ardından gelen `Sighting.evidence_path` sütunu ilk gerçek göçle veri kaybetmeden eklensin; sonra görsel kanıt kareleri oluştuğu için ham 50–100 MB videolar güvenle temizlenebilsin; en son gizlilik onaylı ÖNCE/SONRA görselleri `README.md`'ye eklensin.
+
+### ~~Görev 6.1~~ — Alembic Veritabanı Göç Altyapısı (Veri Kayıpsız Geçiş) *(TAMAMLANDI — Codex `gpt-6.3-astra xhigh`)*
+- **Durum:** `alembic>=1.14`, `backend/alembic.ini` (parolasız), `backend/alembic/env.py` (SQLite `render_as_batch`, `compare_type=True`, tek bağlantı + log koruma), `0001_initial_schema.py`, `db.py` (`alembic_config`, eski `create_all` DB otomatik `0001_initial` damga + `upgrade head`), `Dockerfile`/`docker-compose.yml` ve `tests/test_migrations.py` (+6 test) tamamlandı (**`639 passed, -W error`**). Canlı PostgreSQL sıfır veri kaybıyla (43 gözlem, 90 görülme, 10 referans) `0001_initial (head)` sürümüne geçirildi; `api` ve `worker` konteynerleri doğrulandı.
+
+### Görev 6.2 — Yanıtta Görsel Kanıt Karesi + Referans Önizleme (`D10`)
+- **Amaç:** `/ask` ve `/voice/ask` yanıtlarının yanında eşyanın tespit edildiği işaretli fotoğraf/video karesini ve kayıtlı referans fotoğraflarının tarayıcı-uyumlu küçük resimlerini (`.heic` dahil!) göstermek.
+- **Dokunulacak dosyalar:**
+  - `backend/alembic/versions/0002_sighting_evidence_path.py` (YENİ — `sightings.evidence_path` `String(500), nullable=True`)
+  - `backend/app/models.py` (`Sighting.evidence_path`), `backend/app/schemas.py` (`ItemReferenceOut.image_url`, `PlaceOut.sighting_id/evidence_url`, `EvidenceOut`, `AskOut.evidences`)
+  - `backend/app/media.py` (YENİ — güvenli `media_dir` sınır kontrolü, `.heic`/EXIF uyumlu JPEG küçük resim üretimi, saf PIL `render_evidence_image(image, bbox, anchor_box, label)` çizici)
+  - `backend/app/worker/video.py` & `backend/app/worker/pipeline.py` (fotoğrafta ve videoda kazanan kare için işaretli JPEG kanıtı `<media_dir>/evidence/` altına kaydet; commit hatasında temizle; 8 GB VRAM sırası değişmez)
+  - `backend/app/whereabouts.py`, `backend/app/llm.py`, `backend/app/main.py` (`GET /sightings/{sighting_id}/evidence`, `GET /items/{item_id}/references/{ref_id}/image`, `/ask` + `/voice/ask` + `/observations/{id}/sightings` içinde `evidence_url` / `evidences`)
+  - `web/index.html` (XSS-güvenli DOM: Bölüm 2'de referans küçük resimleri, Bölüm 4'te tarama kanıt kartları, Bölüm 5'te soru yanıtının altında görsel kanıt kartı + tıklayınca büyütme)
+  - `backend/tests/test_evidence_and_media.py` (YENİ — yol dışına çıkma/traversal koruması, `.heic` → JPEG küçük resim, kanıt çizimi, video kazanan kare eşleşmesi, `/ask` `evidences` dönüşü, rollback dosya temizliği)
+- **"Bitti" ölçütü:**
+  - `pytest -W error` yeşil, canlı DB'de `0002` göçü sıfır veri kaybıyla uygulanır.
+  - Gerçek fotoğraf/video taramasından sonra web arayüzünde `"Termosum nerede?"` yanıtının altında işaretli kanıt karesi ve Bölüm 2'de `.heic` referans küçük resimleri sorunsuz açılır.
+
+### Görev 6.3 — Otomatik Ham Video Temizliği ve Medya Saklama Politikası
+- **Amaç:** 50–100 MB'lık ham oda videoları işlenip kanıt kareleri kaydedildikten sonra diski doldurmasın; isteğe bağlı saklama süresi (`MEDIA_RETENTION_DAYS`) ile eski dosyalar güvenle temizlensin.
+- **Dokunulacak dosyalar:**
+  - `backend/app/config.py` & `.env.example` (`video_delete_raw_after_process: bool = False`, `media_retention_days: int = 0`)
+  - `backend/app/worker/pipeline.py` (yalnızca `status="done"` commit'i **başarılı olduktan sonra** ve `video_delete_raw_after_process=True` iken ham video dosyasını sil ve `obs.image_path = None` yap; hata durumunda asla silme; `evidence_path` korunur)
+  - `backend/app/medya_temizle.py` (YENİ — `--days N [--dry-run]` komutu: süresi dolmuş eski gözlem dosyalarını ve artık güncel olmayan eski kanıtları temizler; **`references/` klasörüne ve her eşyanın en son kanıt karesine ASLA dokunmaz**)
+  - `backend/tests/test_media_retention.py` (YENİ — commit-sonrası video silme, hata anında koruma, `--dry-run`, referans + son kanıt dokunulmazlığı)
+  - `README.md`, `CLAUDE.md`, `AGENTS.md`
+- **"Bitti" ölçütü:**
+  - `pytest -W error` yeşil; canlı video testinde kanıt karesi dururken ham video dosyasının ayar açıkken silindiği, kapalıyken korunduğu doğrulanır.
+
+### Görev 6.4 — GitHub `README.md` ÖNCE/SONRA Görsel Vitrini
+- **Amaç:** `https://github.com/ahmetaydogn/visroom` sayfasını açanların (ve hocanın) sistemin ne yaptığını 3 saniyede görebilmesi için gizlilik açısından güvenli 2 adet ÖNCE/SONRA görselini `docs/images/` altına ekleyip `README.md`'de sergilemek.
+- **Dokunulacak dosyalar:**
+  - `docs/images/h2_once_sonra_daginik21.jpg`, `docs/images/h2_once_sonra_daginik13.jpg` (kullanıcı onaylı, kişisel oda içermeyen genel Pinterest çalışma masası örnekleri, ~150–250 KB/dosya)
+  - `README.md` (`## Doğrulanmış Ölçümler` bölümüne görsel tablo ekleme)
+- **"Bitti" ölçütü:**
+  - Hiçbir kişisel oda/eşya fotoğrafı içermediği doğrulanıp commit + GitHub push tamamlanır.
+
+---
+
+## Sonraki Aşamalar (İleri Yol Haritası)
 
 - **Aşama 3 — Ses (faster-whisper):**
   - `POST /voice/ask` ve `POST /voice/note` uçları (mikrofondan web arayüzüyle kayıt → yerel `faster-whisper` medium/small → mevcut `/ask` veya `_manual_sighting` akışına bağlama).

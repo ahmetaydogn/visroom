@@ -23,4 +23,6 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 #    only-if-needed: kurulu sürüm pyproject'in koşulunu karşılıyorsa pip ona dokunmaz (torch yükseltilmez).
 COPY pyproject.toml .
 COPY app ./app
+COPY alembic.ini .
+COPY alembic ./alembic
 RUN --mount=type=cache,target=/root/.cache/pip pip install --upgrade-strategy only-if-needed ".${EXTRAS}"

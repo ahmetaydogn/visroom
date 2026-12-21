@@ -24,8 +24,12 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
 
 ## Yapı
 - `backend/app/main.py`: FastAPI uç noktaları.
-- `backend/app/models.py`: SQLAlchemy şeması (Room, Anchor, Item, ItemReference, Stack, Observation, Sighting).
-  Şema henüz `create_all` ile kuruluyor; oturunca Alembic'e geçilecek.
+- `backend/app/models.py` sekiz tablonun SQLAlchemy modellerini tanımlar. API açılışında
+  `backend/app/db.py` içindeki `init_db()` Alembic göçlerini tek bağlantıda uygular.
+  Eski `create_all` veritabanında `rooms` varsa ve `alembic_version` yoksa mevcut şemayı
+  `0001_initial` olarak damgalar. Ardından hem yeni hem mevcut veritabanlarında `upgrade head` çalıştırır.
+  Şema değişiklikleri için `backend/alembic/versions/` altında yeni göç ekle. Bağlantı adresini
+  uygulama ayarlarından al ve `alembic.ini` içindeki `sqlalchemy.url` alanını boş bırak.
 - `backend/app/spatial.py`: konum ilişkisi kuralları (numpy, testli). Geometri eşikleri dosyanın başında.
   "Üstünde" maskeyle bulunur, üç katman:
   1. `surface_mask` maskenin yüksekliğine göre %0–35, %30–70, %50–90 ve %60–100 bantlarını sırayla dener.
@@ -165,3 +169,4 @@ README.md'deki "Yol haritası" bölümüne bak ve aşama bitince işaretle.
 - [x] **Görev 4.4** — LLM ve VLM için ayrı ayrı seçilebilen OpenAI uyumlu bulut desteği.
 - [x] **Görev 4.5** — Fotoğraf ve videoda seçmeli VLM eksik eşya taraması.
 - [x] **Aşama 5 (Görev 5.5)** — Fotoğraf, video ve değerlendirme akışlarında H2+ hibrit zayıf sınıf takviyesi.
+- [x] **Görev 6.1** — Alembic ile sürümlü şema kurulumu ve mevcut kayıtları koruyan geçiş.
