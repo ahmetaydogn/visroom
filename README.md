@@ -12,6 +12,7 @@ sonra "termosum nerede?" sorusuna doğal Türkçe cevap veren yerel bir sistem.
 ```
 fotoğraf ─► API (FastAPI) ─► kuyruk (Redis/RQ) ─► GPU worker
                                                    │ 1. YOLOE-26: çapalar (masa, koltuk, kitaplık) + eşyalar
+                                                   │    İsteğe bağlı H2+ takviyesi (defter, mikrofon, kulaklık kutusu)
                                                    │ 2. Depth Anything V2: göreli derinlik (önde/arkada)
                                                    │ 3. DINOv2: "benim termosum" eşleştirmesi (pgvector)
                                                    │ 4. spatial.py: üstünde (maske + masa düzlemi + destek zinciri)
@@ -66,6 +67,22 @@ Veritabanını sıfırlarken `docker compose down -v` **kullanmayın**: model ö
 OpenRouter örneği için [`.env.example`](.env.example) dosyasına bak. `CLOUD_API_KEY` değerini yalnızca `.env`
 dosyasına yaz. Dış sunucularda HTTPS zorunludur. Ayarları uygulamak için `docker compose up -d api worker` çalıştır.
 
+### H2+ hibrit zayıf sınıf takviyesi
+
+Fotoğraf ve video karelerinde taban YOLOE-26s-seg bir gruptan hiç tespit yapamazsa H2+ o grubu
+yerel bir modelle tekrar arar. İki model de varsayılan olarak kapalıdır. Etkinleştirmek için
+`.env` dosyasına worker'ın erişebildiği ağırlık dosyasının yolunu yazıp `docker compose up -d worker` çalıştır.
+
+- `NOTEBOOK_SPECIALIST_WEIGHTS` defter uzmanını açar. Modelin `notebook` çıktısı istenen ilk defter
+  adıyla eşleşir (`notebook`, `open notebook`, `spiral notebook`). Varsayılan güven eşiği `0.25`.
+- `WEAK_OPENVOCAB_WEIGHTS` mikrofon ve kulaklık kutusu için açık sözlüklü modeli açar.
+  `earbuds` istemi `earbuds case` aramasını tetiklemez. Varsayılan güven eşiği `0.50`.
+
+Dosya bulunamazsa worker uyarı verip ilgili modeli atlar. Taban dedektör boşaltıldıktan sonra
+önce defter uzmanı, ardından açık sözlüklü model yalnızca gereken kareleri işler. Her model bir
+sonraki yüklenmeden önce boşaltılır. `app.degerlendir` aynı sırayı izler. Karşılaştırma için
+`--no-specialist` ile iki takviyeyi de o ölçümde kapatabilirsin.
+
 ### İsteğe bağlı eksik eşya taraması
 
 `VLM_MISSING_ITEMS_ENABLED=false` varsayılan ayardır. Bu durumda tarama ek çağrı yapmaz ve ek maliyet oluşturmaz.
@@ -88,7 +105,8 @@ süresi videonun ilk 30 saniyesiyle sınırlı. Çekim sırasında kamerayı yav
    FFmpeg saniyede 2 kare örnekler. İlk 60 adaydan bulanık ve birbirine çok benzeyenler elenir,
    en fazla 10 anahtar kare seçilir. Geçici JPEG'ler hata durumunda da silinir.
 2. Worker 8 GB VRAM için her modeli tüm karelerde sırayla kullanır. Önce Ollama boşaltılır.
-   YOLOE tüm kareleri tarayıp boşaltılır. Derinlik modeli yalnızca tespit olan kareleri işleyip boşaltılır.
+   YOLOE tüm kareleri tarayıp boşaltılır. Gerekirse H2+ takviyeleri sırayla çalışıp boşaltılır.
+   Derinlik modeli yalnızca tespit olan kareleri işleyip boşaltılır.
    Geometri ve DINOv2 eşleştirmesi bitince `Vision.unload()` çağrılır. Ardından gerekirse seçilen VLM
    belirsiz konumları doğrular. Kitap sırtları, kitaplık ve kitapların en geniş alanı kapladığı en fazla
    üç karede okunur. Alanlar eşitse daha net kareye öncelik verilir.
@@ -172,7 +190,7 @@ curl -X POST localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 - [x] **Aşama 1, iskelet:** API, şema, elle konum bildirme, kitap yığını, soru cevap, fotoğraf işleme hattı.
 - [ ] **Aşama 1, gerçek fotoğraflarla ayar:** 30-50 oda fotoğrafıyla `spatial.py` eşiklerini ve `MATCH_THRESHOLD`'u ayarlamak.
-  Ölçüm aracı: `python -m app.degerlendir <klasör> [--vlm] [--vlm-missing]` (etiketli fotoğraflar, DB'ye yazmaz).
+  Ölçüm aracı: `python -m app.degerlendir <klasör> [--no-specialist] [--vlm] [--vlm-missing]` (etiketli fotoğraflar, DB'ye yazmaz).
   `--vlm-missing` worker ayarından bağımsız olarak eksik eşya taramasını çalıştırır. Etiketsiz adayları da
   sorar, olası yanlış pozitifleri ve tespit edilemeyenler dahil tüm beklenen eşyalar üzerinden doğruluğu gösterir.
   Şu an: oda seti 13/13; 9 farklı masanın yakın çekimleri geometriyle %56, geometri + VLM ile %84 (27/32).
@@ -196,5 +214,5 @@ curl -X POST localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 - [x] **Aşama 4 (Video)** — Seçenek A+ ile akıllı anahtar kare seçimi, toplu GPU işleme ve çoklu kare konsensüsü.
 - [x] **Görev 4.4** — LLM ve VLM için ayrı ayrı seçilebilen OpenAI uyumlu bulut desteği.
 - [x] **Görev 4.5** — Fotoğraf ve videoda seçmeli VLM eksik eşya taraması.
-- [ ] **Aşama 5:** Toplanan fotoğraflarla kendi YOLO modelini ince ayar (fine-tune) etmek.
+- [x] **Aşama 5 (Görev 5.5)** — Fotoğraf, video ve değerlendirme akışlarında H2+ hibrit zayıf sınıf takviyesi.
 - [ ] **Aşama 6:** Mobil uygulama (aynı API üzerine).

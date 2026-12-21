@@ -40,6 +40,12 @@ class Settings(BaseSettings):
     whisper_beam_size: int = 5
     whisper_timeout: float = 120.0  # API'nin ses sonucunu bekleme süresi (saniye).
     detector_weights: str = "yoloe-26s-seg.pt"
+    # H2+ takviyeleri bağımsızdır. Boş ağırlık yolu ilgili dedektörü kapatır.
+    notebook_specialist_weights: str = ""
+    notebook_specialist_conf: float = Field(default=0.25, gt=0.0, le=1.0)
+    weak_openvocab_weights: str = ""
+    weak_openvocab_conf: float = Field(default=0.50, gt=0.0, le=1.0)
+    weak_openvocab_context_prompts: list[str] = ["desk", "laptop", "bottle", "cup", "computer mouse", "pen", "book"]
     embed_model: str = "facebook/dinov2-small"
     embed_dim: int = 384
     depth_model: str = "depth-anything/Depth-Anything-V2-Small-hf"
@@ -72,6 +78,10 @@ class Settings(BaseSettings):
     unload_models_after_job: bool = True
     # Kayıtlar UTC saklanır; kullanıcıya bu saat diliminde gösterilir.
     timezone: str = "Europe/Istanbul"
+
+    @property
+    def specialists_enabled(self) -> bool:
+        return bool(self.notebook_specialist_weights or self.weak_openvocab_weights)
 
     @field_validator("ollama_url")
     @classmethod

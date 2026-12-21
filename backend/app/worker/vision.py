@@ -4,6 +4,7 @@ iş bitince unload() ile VRAM boşaltılır (8 GB için)."""
 from __future__ import annotations
 
 import gc
+import logging
 import math
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -14,6 +15,14 @@ from PIL import Image, ImageOps
 
 from ..config import get_settings
 from ..spatial import Box, prefer_wider_shelf, select_anchor_parts, shelf_looks_cropped
+
+log = logging.getLogger("visroom.worker.vision")
+
+NOTEBOOK_SPECIALIST_PROMPTS: frozenset[str] = frozenset({"notebook", "open notebook", "spiral notebook"})
+WEAK_OPENVOCAB_GROUPS: dict[str, frozenset[str]] = {
+    "microphone": frozenset({"microphone", "studio microphone", "condenser microphone", "desk microphone", "boom mic"}),
+    "earbuds case": frozenset({"earbuds case", "earphone case", "airpods case", "charging case"}),
+}
 
 
 @lru_cache(maxsize=1)
@@ -50,6 +59,60 @@ class Detection:
     conf: float
 
 
+def needed_specialist_prompts(
+    requested_prompts: list[str], existing_dets: list[Detection],
+) -> tuple[str | None, list[str]]:
+    """Karede hiç bulunmayan grupları seç. Tam eşleşme 'earbuds' ile 'earbuds case'i ayrı tutar."""
+    found = {d.prompt for d in existing_dets}
+    requested = dict.fromkeys(requested_prompts)
+    notebook_prompt = None
+    if NOTEBOOK_SPECIALIST_PROMPTS.isdisjoint(found):
+        notebook_prompt = next((p for p in requested if p in NOTEBOOK_SPECIALIST_PROMPTS), None)
+    weak_ov_prompts = []
+    for group in WEAK_OPENVOCAB_GROUPS.values():
+        if group.isdisjoint(found):
+            weak_ov_prompts.extend(p for p in requested if p in group)
+    return notebook_prompt, weak_ov_prompts
+
+
+def _load_detector(weights: str):
+    from ultralytics import YOLOE, settings as yolo_settings
+
+    yolo_settings.update({"sync": False})  # Ultralytics'in anonim kullanım telemetrisini kapat.
+    return YOLOE(weights)
+
+
+def _weights_available(weights: str) -> bool:
+    if Path(weights).is_file():
+        return True
+    log.warning("Takviye ağırlık dosyası bulunamadı, bu dedektör atlanıyor: %s", weights)
+    return False
+
+
+def _set_classes(model, classes: tuple[str, ...], pe_cache: dict[tuple[str, ...], object]) -> None:
+    """Metin gömmelerini yalnızca aynı modelde kullan. Eski sürümlerde gömmesiz çağrıyı koru."""
+    get_text_pe = getattr(model, "get_text_pe", None)
+    if get_text_pe is None:
+        model.set_classes(list(classes))
+        return
+    if classes not in pe_cache:
+        pe_cache[classes] = get_text_pe(list(classes))
+    model.set_classes(list(classes), pe_cache[classes])
+
+
+def _predict_detections(model, image: Image.Image, conf: float, imgsz: int) -> list[Detection]:
+    """Sonuç tensörlerini burada bırak, aşamalar arasında yalnızca CPU verisi taşı."""
+    result = model.predict(image, conf=conf, imgsz=imgsz, retina_masks=True, verbose=False)[0]
+    # retina_masks ile maskeler orijinal görüntü boyutunda (H, W) gelir.
+    masks = (result.masks.data.cpu().numpy() > 0.5) if result.masks is not None else [None] * len(result.boxes)
+    return [
+        Detection(result.names[cls], Box(*xyxy, mask=mask), float(score))
+        for xyxy, cls, score, mask in zip(
+            result.boxes.xyxy.tolist(), result.boxes.cls.int().tolist(), result.boxes.conf.tolist(), masks
+        )
+    ]
+
+
 def select_reference_box(dets: list[Detection], image_size: tuple[int, int]) -> Box | None:
     """Referans fotoğrafındaki ana eşyayı güven, merkeze yakınlık ve alana göre seç."""
     if not dets:
@@ -84,42 +147,65 @@ class Vision:
     def detect(self, image: Image.Image, prompts: list[str], *, imgsz: int | None = None) -> list[Detection]:
         if not prompts:
             return []
-        from ultralytics import YOLOE
-
         if self._detector is None:
-            # Ultralytics'in anonim kullanım telemetrisini kapat (her şey yerel kalmalı).
-            from ultralytics import settings as yolo_settings
-
-            yolo_settings.update({"sync": False})
-            self._detector = YOLOE(self.s.detector_weights)
+            self._detector = _load_detector(self.s.detector_weights)
         classes = tuple(sorted(set(prompts)))
         if classes != self._detector_classes:
-            self._set_classes(classes)
+            _set_classes(self._detector, classes, self._text_pe_cache)
             self._detector_classes = classes
-        result = self._detector.predict(
-            image, conf=self.s.detect_conf, imgsz=self.s.detect_imgsz if imgsz is None else imgsz,
-            retina_masks=True, verbose=False,
-        )[0]
-        # retina_masks: maskeler orijinal görüntü boyutunda (H, W) gelir.
-        masks = (result.masks.data.cpu().numpy() > 0.5) if result.masks is not None else [None] * len(result.boxes)
-        out = []
-        for xyxy, cls, conf, mask in zip(
-            result.boxes.xyxy.tolist(), result.boxes.cls.int().tolist(), result.boxes.conf.tolist(), masks
-        ):
-            out.append(Detection(result.names[cls], Box(*xyxy, mask=mask), float(conf)))
-        return out
+        return _predict_detections(
+            self._detector, image, self.s.detect_conf, self.s.detect_imgsz if imgsz is None else imgsz,
+        )
 
-    def _set_classes(self, classes: tuple[str, ...]) -> None:
-        """Sınıfları metin gömmesi önbelleğiyle ayarla. get_text_pe yoksa (eski sürüm/sahte nesne) eski yol."""
-        get_text_pe = getattr(self._detector, "get_text_pe", None)
-        if get_text_pe is None:
-            self._detector.set_classes(list(classes))
+    def supplement_weak_frames(
+        self, frames: list[tuple[Image.Image, list[str], list[Detection]]], *, imgsz: int | None = None,
+    ) -> None:
+        """Eksik sınıfları karelerin kendi listelerine ekle. Her dedektörü tüm kareler için bir kez yükle."""
+        if not self.s.specialists_enabled:
             return
-        pe = self._text_pe_cache.get(classes)
-        if pe is None:
-            pe = get_text_pe(list(classes))
-            self._text_pe_cache[classes] = pe
-        self._detector.set_classes(list(classes), pe)
+        notebook_frames = []
+        weak_frames = []
+        for image, prompts, dets in frames:
+            nb_prompt, need_p = needed_specialist_prompts(prompts, dets)
+            if nb_prompt and self.s.notebook_specialist_weights:
+                notebook_frames.append((image, nb_prompt, dets))
+            if need_p and self.s.weak_openvocab_weights:
+                weak_frames.append((image, need_p, dets))
+
+        # Doğrudan çağrıldığında da taban dedektörle bir takviye aynı anda bellekte kalmasın.
+        if (notebook_frames or weak_frames) and self._detector is not None:
+            self.unload_detector()
+        size = self.s.detect_imgsz if imgsz is None else imgsz
+        weights = self.s.notebook_specialist_weights
+        if notebook_frames and _weights_available(weights):
+            model = None
+            try:
+                model = _load_detector(weights)
+                for image, nb_prompt, dets in notebook_frames:
+                    for det in _predict_detections(model, image, self.s.notebook_specialist_conf, size):
+                        if det.prompt == "notebook":
+                            dets.append(replace(det, prompt=nb_prompt))
+            finally:
+                del model
+                _free_cuda()
+
+        weights = self.s.weak_openvocab_weights
+        if weak_frames and _weights_available(weights):
+            model = None
+            pe_cache: dict[tuple[str, ...], object] = {}
+            try:
+                model = _load_detector(weights)
+                for image, need_p, dets in weak_frames:
+                    need_set = set(need_p)
+                    classes = tuple(sorted(need_set.union(self.s.weak_openvocab_context_prompts)))
+                    _set_classes(model, classes, pe_cache)
+                    for det in _predict_detections(model, image, self.s.weak_openvocab_conf, size):
+                        if det.prompt in need_set:
+                            dets.append(det)
+            finally:
+                pe_cache.clear()
+                del model
+                _free_cuda()
 
     # --- gömme (DINOv2): "benim termosum" eşleştirmesi ---
     def embed(self, crops: list[Image.Image]) -> list[list[float]]:

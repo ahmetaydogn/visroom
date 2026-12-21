@@ -11,7 +11,8 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   kitap sırtı kırpımı gönderilir. Eksik eşya taraması açıksa bulut VLM'e küçültülmüş tam görüntü
   ile eşya ve çapa istemleri de gönderilir. Ses kaydı ve video dosyası yerelde kalır.
 - **GPU: RTX 4060, 8 GB VRAM.** Modeller aynı anda bellekte tutulmaz: tek GPU worker işleri sırayla yapar,
-  aşama aşama boşaltır (tespit → `unload_detector`, derinlik → `unload_depth`, iş sonu `Vision.unload()`),
+  aşama aşama boşaltır (taban tespit → `unload_detector()` → gerekiyorsa sırayla H2+ dedektörleri
+  → derinlik → `unload_depth()` → gömme → `Vision.unload()`),
   Ollama `OLLAMA_KEEP_ALIVE=2m` ile modeli boşaltır. `backend/app/gpulock.py`: worker işleri ve yerel `/ask`
   Redis kilidi `visroom:gpu_lock` altında çalışır; worker başlamadan Ollama'nın `/api/ps`'ine bakar, yalnızca
   yüklü model varsa `keep_alive: 0` ile boşaltır. Redis yoksa uyarıyla kilitsiz devam eder.
@@ -71,6 +72,13 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
 - `backend/app/llm.py`: önce veritabanından olguları getir, sonra seçilen LLM'e cümle kurdur. LLM olguda olmayanı uydurmamalı.
   Bulut LLM çağrısı GPU kilidi almaz. LLM ve VLM için ortak bulut istemcisi `backend/app/cloud_ai.py` dosyasındadır.
 - `backend/app/worker/`: GPU işleri (`vision.py` modeller, `pipeline.py` akış, `matching.py` eşleştirme).
+  H2+ takviyeleri fotoğraf, video ve `app.degerlendir` için varsayılan olarak kapalıdır.
+  `NOTEBOOK_SPECIALIST_WEIGHTS` defter uzmanını (eşik 0.25), `WEAK_OPENVOCAB_WEIGHTS` mikrofon ve kulaklık
+  kutusu için açık sözlüklü modeli (eşik 0.50) açar. Boş yol ilgili modeli kapatır. Dosya yoksa uyarıyla atlanır.
+  `needed_specialist_prompts` yalnızca ana istemlerde istenen ve karede hiç bulunmayan grupları seçer.
+  `earbuds` ve `earbuds case` ayrıdır. Defter ilk istenen defter adıyla eklenir. Bağlam tespitleri eklenmez.
+  `Vision.supplement_weak_frames` önce defter uzmanını, sonra açık sözlüklü modeli gereken karelerde çalıştırır.
+  Her model ve metin gömmeleri sonraki model yüklenmeden önce boşaltılır. İki dedektör aynı anda bellekte tutulmaz.
   `embed_reference` önce `imgsz=640` veya ayar daha düşükse o değeri dener ve kutuları güven, alan ve merkeze yakınlığa göre puanlar.
   DINOv2 gömmesinde uzun ince eşyaların uçları kesilmesin diye `vision.pad_square` kırpmaları gri dolguyla kareye tamamlar.
 - `backend/app/worker/speech.py` Türkçe sesi yerel `faster-whisper medium` ile yazıya döker.
@@ -87,7 +95,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   görüntü farkına göre en fazla 10 anahtar kare seçer. Geçici JPEG'ler hata durumunda da silinir.
   `select_keyframes` netlik eşiği için en az 5 karede 90. yüzdeliği, daha az karede veya yüzdelik sıfırsa en yüksek puanı kullanır.
   `pipeline._process_video` GPU kilidi altında Ollama'yı bir kez boşaltır. Tüm karelerde YOLOE
-  ve kesik kitaplık yedeği → `unload_detector()` → tespitli karelerde derinlik → `unload_depth()`
+  ve kesik kitaplık yedeği → `unload_detector()` → isteğe bağlı H2+ → tespitli karelerde derinlik → `unload_depth()`
   → tüm karelerde geometri ve DINOv2 → `Vision.unload()` → gerekirse seçilen VLM sırasını izler.
   Kitap sırtları için kapsama alanına, eşitlikte netliğe göre en fazla 3 kare okunur.
   `consolidate_video_sightings` konumu belirsiz tespitleri ve en çok oyu eşit alan çelişkili
@@ -103,6 +111,7 @@ python scripts/sor.py "Cüzdanım nerede?"            # soru sor
 # Konum doğruluğunu ölç (DB'ye yazmaz; klasörde beklenen.json gerekir). Git Bash'te başa MSYS_NO_PATHCONV=1 ekle.
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/ornek     # oda seti (ayar)
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar   # masa yakın çekim seti (ayar)
+docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar --no-specialist  # H2+ kapalı
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar --vlm   # + VLM yedeği
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar --vlm-missing  # eksik eşyalar ve kapsama
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/test1     # DOKUNULMAMIŞ test seti
@@ -155,3 +164,4 @@ README.md'deki "Yol haritası" bölümüne bak ve aşama bitince işaretle.
 - [x] **Aşama 4 (Video)** — Seçenek A+ ile anahtar kare seçimi, toplu GPU işleme ve çoklu kare konsensüsü tamamlandı.
 - [x] **Görev 4.4** — LLM ve VLM için ayrı ayrı seçilebilen OpenAI uyumlu bulut desteği.
 - [x] **Görev 4.5** — Fotoğraf ve videoda seçmeli VLM eksik eşya taraması.
+- [x] **Aşama 5 (Görev 5.5)** — Fotoğraf, video ve değerlendirme akışlarında H2+ hibrit zayıf sınıf takviyesi.

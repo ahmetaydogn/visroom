@@ -1,8 +1,8 @@
 """Konum kurallarını etiketli fotoğraflarla ölç. Veritabanına YAZMAZ; pipeline'ın adımlarını izler:
-tespit (YOLOE) -> derinlik -> çapa seçimi -> destek zinciri -> ilişki.
+tespit (YOLOE) -> isteğe bağlı H2+ takviyesi -> derinlik -> çapa seçimi -> destek zinciri -> ilişki.
 
 Kullanım (worker konteynerinde, GPU ile):
-    docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar [--vlm] [--vlm-missing]
+    docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar [--no-specialist] [--vlm] [--vlm-missing]
 
 Klasörde beklenen.json olmalı: {"foto.webp": {"tablet": "on", "shoe": "not_on", ...}, ...}
 Her eşya için en güvenli tespit değerlendirilir (pipeline da eşya başına tek tespit kaydeder).
@@ -39,7 +39,9 @@ def _font(size: int):
         return ImageFont.load_default()
 
 
-def evaluate(folder: Path, use_vlm: bool = False, use_vlm_missing: bool = False) -> None:
+def evaluate(
+    folder: Path, use_vlm: bool = False, use_vlm_missing: bool = False, use_specialist: bool = True,
+) -> None:
     s = get_settings()
     labels = json.loads((folder / "beklenen.json").read_text(encoding="utf-8"))
     names = labels.get("_esyalar", {})
@@ -60,17 +62,33 @@ def evaluate(folder: Path, use_vlm: bool = False, use_vlm_missing: bool = False)
     all_prompts: list[str] = []  # tüm tespitlerin istemleri (çeldirici sayımı için)
     vlm_queue = []  # (satır indeksi ya da None, foto, kutu, eşya istemi): geometri "üstünde" demedi + masayla örtüşüyor
     missing_queue: dict[str, list[str]] = {}  # fotoğraf -> tespit edilemeyen tüm adaylar
+    main_prompts = prompts + distractors
     images = {}
-    for photo, expected in labels.items():
-        if photo.startswith("_"):
-            continue
-        # Uzun kenar max_image_side'ı geçmiyorsa görüntü aynen kalır (ölçek 1.0); dev fotoğraflar küçülür.
-        # Tüm geometri, VLM ve çizim bu görüntünün koordinatlarında.
-        img, _ = resize_for_inference(open_image(folder / photo), s.max_image_side)
-        images[photo] = img
-        dets = v.detect(img, prompts + distractors) + v.detect(img, support_only)
+    detections = {}
+    try:
+        for photo in labels:
+            if photo.startswith("_"):
+                continue
+            # Tüm geometri, VLM ve çizim bu görüntünün koordinatlarında.
+            img, _ = resize_for_inference(open_image(folder / photo), s.max_image_side)
+            images[photo] = img
+            detections[photo] = v.detect(img, main_prompts) + v.detect(img, support_only)
+    finally:
+        v.unload_detector()
+
+    if use_specialist and s.specialists_enabled:
+        v.supplement_weak_frames([(img, main_prompts, detections[photo]) for photo, img in images.items()])
+
+    try:
+        depths = {photo: v.depth_map(img) for photo, img in images.items() if detections[photo]}
+    finally:
+        v.unload_depth()
+
+    for photo, img in images.items():
+        expected = labels[photo]
+        dets = detections.pop(photo)
+        depth = depths.pop(photo, None)
         all_prompts += [d.prompt for d in dets]
-        depth = v.depth_map(img) if dets else None
         boxes = [with_depth(d.box, depth) for d in dets]
 
         candidates = {i: d.conf for i, d in enumerate(dets) if d.prompt in ANCHOR_PROMPTS}
@@ -213,4 +231,4 @@ def _draw(path, img, dets, boxes, desk, depth, verdicts, names) -> None:
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     evaluate(Path(args[0] if args else "/data/masalar"), use_vlm="--vlm" in sys.argv,
-             use_vlm_missing="--vlm-missing" in sys.argv)
+             use_vlm_missing="--vlm-missing" in sys.argv, use_specialist="--no-specialist" not in sys.argv)

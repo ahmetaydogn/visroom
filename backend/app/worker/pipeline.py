@@ -84,7 +84,7 @@ def process_observation(observation_id: int) -> None:
                 if is_video:
                     _process_video(session, obs)
                 else:
-                    _process(session, obs)
+                    _process_photo(session, obs)
                 obs.status = "done"
             except Exception as e:  # iş düşse bile kaydı işaretle
                 session.rollback()
@@ -352,7 +352,7 @@ def _find_frame_missing_items(frame: _Frame, obs: Observation, catalog: _Catalog
         ))
 
 
-def _process(session, obs: Observation) -> None:
+def _process_photo(session, obs: Observation) -> None:
     """Tek fotoğrafı GPU kilidi altında işle."""
     s = get_settings()
     v = vision()
@@ -361,6 +361,8 @@ def _process(session, obs: Observation) -> None:
     unload_ollama_if_loaded(s.ollama_url)
     _detect_frame(v, frame, catalog)
     v.unload_detector()
+    if s.specialists_enabled:
+        v.supplement_weak_frames([(frame.work_img, catalog.main_prompts, frame.dets)])
     dets = frame.dets
     log.warning(
         "gözlem %s: %d tespit: %s", obs.id, len(dets),
@@ -388,6 +390,10 @@ def _process(session, obs: Observation) -> None:
     if len(located) < len(sightings):
         log.warning("gözlem %s: konumu belirsiz %d tespit kaydedilmedi", obs.id, len(sightings) - len(located))
     session.add_all(located)
+
+
+# Tek fotoğraf işleyen eski çağrılar için aynı giriş noktasını koru.
+_process = _process_photo
 
 
 def _book_coverage(frame: _Frame, catalog: _Catalog) -> int:
@@ -451,6 +457,8 @@ def _process_video(session, obs: Observation) -> None:
             _detect_frame(v, frame, catalog)
             frames.append(frame)
         v.unload_detector()
+        if s.specialists_enabled:
+            v.supplement_weak_frames([(f.work_img, catalog.main_prompts, f.dets) for f in frames])
 
         for frame in frames:
             if frame.dets:
