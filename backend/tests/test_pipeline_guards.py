@@ -107,7 +107,7 @@ def test_vlm_yes_keeps_sighting(scene, monkeypatch):
 
 # --- Kitap yığını eşleştirme: kitap sayısı tutarsa kaydet, tutmazsa kaydetme ---
 
-SHELF = Box(0, 0, 200, 400)
+SHELF = Box(0, 10, 200, 400)  # görüntü 450 piksel: kadraja değen kitaplıkta raf katı yazılmaz
 BOOKS = [Box(50, 330, 100, 360), Box(50, 300, 100, 330)]  # alttaki, üstteki (tespit sırası karışık)
 
 
@@ -238,7 +238,7 @@ def test_shelf_spines_after_unload_in_original_coordinates(shelf_scene, monkeypa
     monkeypatch.setattr(pipeline.get_settings(), "max_image_side", 225)
     v = pipeline.vision()
     v.detect.side_effect = lambda img, prompts: (
-        [Detection("bookshelf", Box(0, 0, 100, 200), 0.9)] if "bookshelf" in prompts else []
+        [Detection("bookshelf", Box(0, 5, 100, 205), 0.9)] if "bookshelf" in prompts else []
     )
 
     def read(image, box, names, **kwargs):
@@ -246,7 +246,7 @@ def test_shelf_spines_after_unload_in_original_coordinates(shelf_scene, monkeypa
         assert image.size == (300, 450) and box.x2 == 200
         assert kwargs == {"orientation": "shelf", "pad_frac": 0}
         assert names == ["Oblomov"]
-        return ["Gonçarov"] if box.y1 == 192 else []
+        return ["Gonçarov"] if box.y1 == 202 else []
 
     pipeline.read_book_spines.side_effect = read
     pipeline._process(session, obs)
@@ -254,7 +254,7 @@ def test_shelf_spines_after_unload_in_original_coordinates(shelf_scene, monkeypa
     sg = session.query(Sighting).one()
     assert (sg.item_id, sg.relation, sg.anchor_id) == (item.id, Relation.inside, shelf.id)
     assert sg.detail == {"shelf_level": 2, "source": "vlm_spine"}
-    assert sg.bbox == [0, 192, 200, 308]
+    assert sg.bbox == [0, 202, 200, 318]
     assert pipeline.read_book_spines.call_count == 4
 
 
@@ -338,10 +338,12 @@ def test_spines_on_desk(shelf_scene, monkeypatch, enabled):
     pipeline.read_book_spines.assert_called_once()
     rows = {sg.item_id: sg for sg in session.query(Sighting)}
     assert set(rows) == {bottom.id, top.id}
-    for pos, item in enumerate((top, bottom), 1):
+    for item in (top, bottom):
         sg = rows[item.id]
         assert (sg.anchor_id, sg.relation, sg.stack_id) == (desk.id, Relation.on, stack.id)
-        assert sg.detail == {"stack_position": pos, "stack_size": 2, "source": "vlm_spine"}
+        # Tek "books" kutusu görüldü, üç başlık okundu, ikisi katalogda: sayılar tutmadığı için sıra güvenilir değil.
+        # Konum korunur, stack_position ve stack_size yazılmaz (Görev 7.3).
+        assert sg.detail == {"source": "vlm_spine"}
 
 
 @pytest.mark.parametrize("answer", [True, False])

@@ -242,14 +242,14 @@ def test_video_batches_models_then_vlm_and_saves_once(worker, db_session):
     assert events == (
         ["ollama"] + ["vision.detect"] * 9 + ["vision.unload_detector"]
         + ["vision.depth_map"] * 3 + ["vision.unload_depth"]
-        + ["vision.embed"] * 3 + ["vision.unload"] + ["ask"] * 3 + ["read"] * 3
+        + ["vision.embed"] * 3 + ["vision.unload"] + ["ask"] * 2 + ["read"] * 3  # kupa yalnızca en net iki karede sorulur
     )
     assert all(call.args[0][0].size == (40, 50) for call in v.embed.call_args_list)
     rows = db_session.query(Sighting).order_by(Sighting.item_id).all()
     assert [sg.item_id for sg in rows] == sorted([phone.id, cup.id, book.id])
-    assert all(sg.observation_id == obs.id and sg.detail["video_frames"] == sg.detail["video_total_frames"] == 3
-               for sg in rows)
+    assert all(sg.observation_id == obs.id and sg.detail["video_total_frames"] == 3 for sg in rows)
     found = {sg.item_id: sg for sg in rows}
+    assert {item_id: sg.detail["video_frames"] for item_id, sg in found.items()} == {phone.id: 3, cup.id: 2, book.id: 3}
     assert found[phone.id].bbox == [10, 60, 50, 110]
     assert found[phone.id].detail["match_distance"] == 0
     assert found[cup.id].detail["source"] == "vlm" and found[cup.id].anchor_id == desk.id
@@ -321,7 +321,7 @@ def test_video_stack_without_vlm_counts_empty_frames(worker, db_session):
     db_session.add_all([stack, Anchor(room_id=obs.room_id, name="raf", detector_prompt="shelf", shelf_levels=2)])
     db_session.commit()
     detections = [
-        Detection("shelf", Box(0, 0, 150, 120), 0.9),
+        Detection("shelf", Box(0, 5, 150, 115), 0.9),
         Detection("book", Box(10, 90, 60, 100), 0.8),
         Detection("book", Box(10, 80, 60, 90), 0.7),
     ]

@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import logging
 from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
-from PIL import Image
+from PIL import ExifTags, Image
 from sqlalchemy import select, union_all
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -19,20 +22,26 @@ from ..gpulock import gpu_lock, unload_ollama_if_loaded
 from ..media import resolve_media_path, save_evidence_image
 from ..models import Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Sighting, Stack
 from ..spatial import (
-    Box, best_anchor, group_stacks, inside_shelf, merge_book_regions, neighbors, select_anchor_parts,
-    shelf_band_boxes, shelf_level, support_chain, vlm_candidate, x_overlap, y_overlap,
+    SAME_OBJECT_IOU, Box, best_anchor, box_iou, count_books, group_stacks, inside_shelf, is_edge_clipped, is_shelf,
+    merge_book_regions, neighbors, on_verified_surface, select_anchor_parts, shelf_band_boxes, shelf_level,
+    support_chain, surface_undecided, vlm_candidate, x_overlap, y_overlap,
 )
 from ..textmatch import match_spine_titles, prompt_list, tokens
 from .matching import assign_greedy, compatible_item_costs, cosine_distance
-from .video import consolidate_video_sightings, extract_keyframes, sharpness_score
+from .video import (
+    confirmed_items, consolidate_video_sightings, extract_keyframes, read_creation_time, sharpness_score,
+)
 from .vision import (
-    Detection, Vision, crop, open_image, resize_for_inference, scale_box, select_reference_box,
+    Detection, JobTimeoutException, Vision, crop, open_image, resize_for_inference, scale_box, select_reference_box,
     select_shelf_with_fallback, with_depth,
 )
-from .vlm import ask_on, find_missing_items, read_book_spines
+from .vlm import ask_on, find_missing_items, has_vertical_spines, read_book_spines
 
 log = logging.getLogger("visroom.worker")
 _vision: Vision | None = None
+
+VIDEO_VLM_FRAMES = 2  # konumu belirsiz eşya başına VLM'e sorulan en net kare sayısı
+CLOCK_TOLERANCE = timedelta(minutes=5)  # kamera ile sunucu saati arasındaki kabul edilen fark
 
 
 def vision() -> Vision:
@@ -63,8 +72,8 @@ def embed_reference(reference_id: int) -> None:
                     dets = vision().detect(work_img, prompts, imgsz=s.detect_imgsz)
                 vision().unload_detector()
                 best = select_reference_box(dets, work_img.size)
-                target = crop(image, scale_box(best, 1.0 / scale)) if best is not None else image
-                ref.embedding = vision().embed([target])[0]
+                target = crop(image, scale_box(best, 1.0 / scale)) if best is not None else None
+                ref.embedding = vision().embed([image if target is None else target])[0]
                 session.commit()
         except Exception:
             log.exception("referans %s gömmesi başarısız", reference_id)
@@ -81,40 +90,51 @@ def process_observation(observation_id: int) -> None:
         if obs is None:  # iş kuyruktayken kayıt silinmiş olabilir; kilit almaya ve modelleri yüklemeye gerek yok
             log.warning("gözlem %s bulunamadı, işlem atlandı", observation_id)
             return
-        # Kilit: api'deki /ask (Ollama LLM) ile aynı anda GPU kullanılmasın.
+        if obs.status == "done":  # kuyruk işi yineledi: ikinci kez kayıt üretme, ham video silinmiş olabilir
+            log.warning("gözlem %s zaten işlenmiş, yineleme atlandı", observation_id)
+            return
         is_video = obs.source == ObservationSource.video
         created: list[str] = []
-        with (gpu_lock(timeout=900) if is_video else gpu_lock()):
-            try:
-                if is_video:
-                    _process_video(session, obs, created)
-                else:
-                    _process_photo(session, obs, created)
-                obs.status = "done"
-                session.commit()
-            except Exception as e:  # iş düşse bile kaydı işaretle
-                for path in created:
+        try:
+            if is_video:
+                # Video çözme CPU ve disk işidir. Kilidi ancak kareler hazır olunca al, /ask boşuna beklemesin.
+                images = _extract_frames(obs, s)
+                seen_at = _capture_time(obs, s)
+                with gpu_lock(timeout=900):
+                    _process_video(session, obs, created, images, seen_at)
+            else:
+                # Kilit: api'deki /ask (Ollama LLM) ile aynı anda GPU kullanılmasın.
+                with gpu_lock():
                     try:
-                        Path(path).unlink(missing_ok=True)
-                    except OSError:
-                        log.warning("gözlem %s: kanıt dosyası silinemedi", observation_id, exc_info=True)
+                        _process_photo(session, obs, created)
+                    finally:
+                        if s.unload_models_after_job:
+                            vision().unload()
+            obs.status = "done"
+            session.commit()
+        except Exception as e:  # iş düşse bile kaydı işaretle
+            for path in created:
                 try:
-                    session.rollback()
-                    obs.status = "failed"
-                    # SQL hata metnindeki parametreler yerel dosya yollarını içerebilir.
-                    obs.error = "Gözlem kaydedilemedi." if isinstance(e, SQLAlchemyError) else repr(e)[:1000]
-                    session.commit()
-                except Exception:
-                    log.exception("gözlem %s: hata durumu kaydedilemedi", observation_id)
-                raise
-            finally:
-                if not is_video and s.unload_models_after_job:
-                    vision().unload()
+                    Path(path).unlink(missing_ok=True)
+                except OSError:
+                    log.warning("gözlem %s: kanıt dosyası silinemedi", observation_id, exc_info=True)
+            try:
+                session.rollback()
+                obs.status = "failed"
+                # SQL hata metnindeki parametreler yerel dosya yollarını içerebilir.
+                obs.error = "Gözlem kaydedilemedi." if isinstance(e, SQLAlchemyError) else repr(e)[:1000]
+                session.commit()
+            except Exception:
+                log.exception("gözlem %s: hata durumu kaydedilemedi", observation_id)
+            raise
 
         # Başarılı kaydın hata yoluna bir daha girme. Kanıtlar artık kalıcıdır.
         try:
             if is_video and s.video_delete_raw_after_process and obs.image_path:
                 _delete_raw_video(session, obs, s.media_dir)
+        except JobTimeoutException:
+            session.rollback()
+            raise
         except Exception:
             log.warning("gözlem %s: ham video temizliği tamamlanamadı", observation_id, exc_info=True)
             session.rollback()
@@ -142,9 +162,54 @@ def _delete_raw_video(session: Session, obs: Observation, media_dir: str) -> Non
     session.commit()
 
 
+def _photo_time(path: str, tz: str) -> datetime | None:
+    """Fotoğrafın EXIF çekim zamanı, saat dilimsiz UTC. EXIF yerel saat taşır, `tz` ile çevrilir."""
+    with Image.open(path) as image:
+        exif = image.getexif()
+        capture = exif.get_ifd(ExifTags.IFD.Exif)
+    tags = ExifTags.Base
+    values = (
+        capture.get(tags.DateTimeOriginal), exif.get(tags.DateTimeOriginal),
+        capture.get(tags.DateTimeDigitized), exif.get(tags.DateTime),
+    )
+    for value in values:
+        text = value.decode("ascii", errors="ignore") if isinstance(value, bytes) else str(value or "")
+        try:
+            local = datetime.strptime(text.strip("\x00 "), "%Y:%m:%d %H:%M:%S")
+        except ValueError:  # etiket yok ya da "0000:00:00 00:00:00" gibi boş değer
+            continue
+        return local.replace(tzinfo=ZoneInfo(tz)).astimezone(timezone.utc).replace(tzinfo=None)
+    return None
+
+
+def _capture_time(obs: Observation, s: Settings) -> datetime:
+    """Görüntünün gerçek çekim zamanı (saat dilimsiz UTC). Üst veri yoksa gözlemin kayıt zamanı."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    captured = None
+    if obs.image_path:
+        try:
+            if obs.source == ObservationSource.video:
+                captured = read_creation_time(obs.image_path)
+            else:
+                captured = _photo_time(obs.image_path, s.timezone)
+        except JobTimeoutException:
+            raise
+        except Exception as exc:
+            log.info("gözlem %s: çekim zamanı okunamadı (%s)", obs.id, type(exc).__name__)
+    # Kapsayıcının sıfır tarihi (1904, 1970) ve ileri ayarlı kamera saati geçersizdir: gelecekteki bir kayıt
+    # sonraki bütün "son görüldü" bilgilerini gölgelerdi.
+    if captured is not None and captured.year >= 2000 and captured <= now + CLOCK_TOLERANCE:
+        return captured
+    created = obs.created_at
+    if created is None:
+        return now
+    return created.astimezone(timezone.utc).replace(tzinfo=None) if created.tzinfo else created
+
+
 @dataclass
 class _Catalog:
     """Gözlemin bütün karelerinde aynı kalan kayıtlar ve tespit istemleri."""
+    seen_at: datetime
     anchor_by_id: dict[int, Anchor]
     anchors_by_prompt: dict[str, list[Anchor]]
     stacks: list[Stack]
@@ -153,6 +218,7 @@ class _Catalog:
     main_prompts: list[str]
     support_only: list[str]
     no_chain: set[str]
+    shelf_ids: set[int]
     item_names: dict[int, str]
     item_prompts: dict[int, set[str]]
     refs: dict[int, list[list[float]]]
@@ -180,10 +246,15 @@ class _Frame:
         return cls(image, work_img, 1.0 / scale)
 
 
-def _prepare_catalog(session, obs: Observation, s: Settings) -> _Catalog:
-    anchors = session.scalars(select(Anchor).where(Anchor.room_id == obs.room_id)).all()
-    items = session.scalars(select(Item)).all()
-    stacks = session.scalars(select(Stack)).all()
+def _shelf_ids(anchor_by_id: dict[int, Anchor]) -> set[int]:
+    return {aid for aid, anchor in anchor_by_id.items() if is_shelf(anchor.shelf_levels)}
+
+
+def _prepare_catalog(session, obs: Observation, s: Settings, seen_at: datetime) -> _Catalog:
+    # Sabit sıra: ortak istemli çapa gruplarında kutuyu hangisinin alacağı sorgudan sorguya değişmesin.
+    anchors = session.scalars(select(Anchor).where(Anchor.room_id == obs.room_id).order_by(Anchor.id)).all()
+    items = session.scalars(select(Item).order_by(Item.id)).all()
+    stacks = session.scalars(select(Stack).order_by(Stack.id)).all()
     stack_item_ids = {m.item_id for st in stacks for m in st.members}
     # "open notebook" bir kitap istemi değildir.
     books = [it for it in items if it.id in stack_item_ids or {"book", "books"}.intersection(tokens(it.detector_prompt))]
@@ -209,13 +280,18 @@ def _prepare_catalog(session, obs: Observation, s: Settings) -> _Catalog:
     refs = {item_id: embs for item_id, embs in refs.items() if embs}
     # Katalogda tek kitap olsa bile kutudan hangi kitap olduğu anlaşılamaz.
     book_ids = {it.id for it in books}
-    no_ref = [it for it in tracked if it.id not in refs and it.id not in book_ids]
+    unembedded = [it for it in tracked if it.id not in refs and it.id not in book_ids]
+    anchor_by_id = {a.id: a for a in anchors}
     return _Catalog(
-        anchor_by_id={a.id: a for a in anchors}, anchors_by_prompt=anchors_by_prompt, stacks=stacks, books=books,
+        seen_at=seen_at,
+        anchor_by_id=anchor_by_id, anchors_by_prompt=anchors_by_prompt, stacks=stacks, books=books,
         prompt_owners=prompt_owners, main_prompts=sorted(prompts | extra_distractors), support_only=support_only,
-        no_chain=anchor_prompts | extra_distractors, item_names={it.id: it.name for it in items},
-        item_prompts=item_prompts, refs=refs, no_ref=no_ref,
-        no_ref_owners=Counter(p for it in no_ref for p in item_prompts[it.id]),
+        no_chain=anchor_prompts | extra_distractors, shelf_ids=_shelf_ids(anchor_by_id),
+        item_names={it.id: it.name for it in items}, item_prompts=item_prompts, refs=refs,
+        # Referansı kayıtlı ama gömmesi bekleyen eşya genel kutu eşleştirmesine düşmez: kendi referansıyla tanınmalı.
+        no_ref=[it for it in unembedded if not it.references],
+        # Yine de istemin ortağıdır: gördüğümüz "bottle" onunki de olabilir, tek referanssız eşyaya verilmemeli.
+        no_ref_owners=Counter(p for it in unembedded for p in item_prompts[it.id]),
     )
 
 
@@ -226,7 +302,7 @@ def _detect_frame(v: Vision, frame: _Frame, catalog: _Catalog) -> None:
 
     # Yakın çekim yedeğini derinlik modelini yüklemeden, YOLOE hâlâ bellekteyken dene.
     for prompt, group in catalog.anchors_by_prompt.items():
-        if len(group) != 1 or not group[0].shelf_levels:
+        if len(group) != 1 or group[0].id not in catalog.shelf_ids:
             continue
         shelf_prompts = prompt_list(prompt)
         parts = [d for d in dets if d.prompt in shelf_prompts]
@@ -241,22 +317,50 @@ def _detect_frame(v: Vision, frame: _Frame, catalog: _Catalog) -> None:
     frame.dets = dets
 
 
+def _supplement(v: Vision, frames: list[_Frame], catalog: _Catalog) -> None:
+    """İsteğe bağlı H2+ takviyesi. Bozuk ağırlık veya çalışma hatası gözlemi düşürmesin."""
+    try:
+        v.supplement_weak_frames([(f.work_img, catalog.main_prompts, f.dets) for f in frames])
+    except JobTimeoutException:
+        raise
+    except Exception as exc:
+        log.warning("H2+ takviyesi başarısız oldu, taban tespitlerle devam ediliyor (%s)", exc)
+
+
+def _embed_boxes(v: Vision, image: Image.Image, boxes: dict[int, Box], to_orig: float) -> dict[int, list[float]]:
+    """Kutuları orijinal görüntüden kırpıp tek çağrıda göm. Görüntü dışında kalan boş kutuları atla."""
+    crops = {i: crop(image, scale_box(box, to_orig)) for i, box in boxes.items()}
+    valid = {i: piece for i, piece in crops.items() if piece is not None}
+    return dict(zip(valid, v.embed(list(valid.values())))) if valid else {}
+
+
 def _match_frame(v: Vision, frame: _Frame, catalog: _Catalog, obs: Observation, threshold: float) -> None:
     """Fotoğraf ve video için aynı çapa, destek zinciri, eşya ve yığın kurallarını uygula."""
     image, to_orig, dets, depth = frame.image, frame.to_orig, frame.dets, frame.depth
     boxes = [with_depth(d.box, depth) for d in dets]
+    location = dict(depth=depth, to_orig=to_orig, img_h=frame.work_img.height, seen_at=catalog.seen_at)
+
+    def same_object(det_idx: int) -> set[int]:
+        """Aynı fiziksel nesneyi gösteren diğer tespitler (iki istem, iki kutu)."""
+        box = dets[det_idx].box
+        return {j for j, d in enumerate(dets) if j != det_idx and box_iou(box, d.box) >= SAME_OBJECT_IOU}
 
     # 1) Çapaları bul. Aynı sınıftan birden çok çapa varsa gömme ile ayırt et.
     by_prompt: dict[str, list[int]] = defaultdict(list)
     for idx, d in enumerate(dets):
         by_prompt[d.prompt].append(idx)
 
-    def candidates(prompt_text: str) -> list[int]:
-        """Bir istem metninin (eşanlamlılarıyla) tespitleri, güvene göre azalan."""
-        idx = {i for p in prompt_list(prompt_text) for i in by_prompt.get(p, [])}
-        return sorted(idx, key=lambda i: -dets[i].conf)
     anchor_boxes, anchor_conf = frame.anchor_boxes, frame.anchor_conf
     used: set[int] = set()
+
+    def candidates(prompt_text: str) -> list[int]:
+        """Bir istem metninin (eşanlamlılarıyla) tespitleri, güvene göre azalan. Başka bir çapanın kutusu (veya
+        aynı mobilyanın ikinci kutusu) aday değildir: "desk, table" ile "coffee table, table" tek masayı paylaşmasın."""
+        idx = {i for p in prompt_list(prompt_text) for i in by_prompt.get(p, [])} - used
+        taken = [*anchor_boxes.values(), *(dets[i].box for i in used)]
+        free = [i for i in idx if all(box_iou(dets[i].box, box) < SAME_OBJECT_IOU for box in taken)]
+        return sorted(free, key=lambda i: (-dets[i].conf, i))
+
     for prompt, group in catalog.anchors_by_prompt.items():
         cand = candidates(prompt)
         if not cand:
@@ -266,18 +370,22 @@ def _match_frame(v: Vision, frame: _Frame, catalog: _Catalog, obs: Observation, 
             # Yalnızca gerçekten birleşen parçalar "kullanıldı" sayılır: örtüşüp düzlem şartından kalanlar
             # (masanın arkasıyla sehpayı kapsayan tespit) başka bir eşyaya/çapaya aday kalır.
             main, merged, taken = select_anchor_parts(
-                boxes, {i: dets[i].conf for i in cand}, depth, shelf=bool(group[0].shelf_levels),
+                boxes, {i: dets[i].conf for i in cand}, depth, shelf=group[0].id in catalog.shelf_ids,
             )
             if taken:
                 boxes[main] = with_depth(merged, depth)
                 used.update(taken)
             pairs = {group[0].id: main}
         elif any(a.embedding is None for a in group):
-            pairs = dict(zip([a.id for a in group], cand))
+            log.warning(
+                "gözlem %s: %s çapaları aynı istemi (%s) paylaşıyor ve görünümleriyle ayırt edilemiyor, atlandı",
+                obs.id, ", ".join(a.name for a in group), prompt,
+            )
+            continue
         else:
-            embs = dict(zip(cand, v.embed([crop(image, scale_box(boxes[i], to_orig)) for i in cand])))
-            costs = {(a.id, i): cosine_distance(list(a.embedding), embs[i]) for a in group for i in cand}
-            pairs = assign_greedy(costs, max_cost=1.0)
+            embs = _embed_boxes(v, image, {i: boxes[i] for i in cand}, to_orig)
+            costs = {(a.id, i): cosine_distance(list(a.embedding), emb) for a in group for i, emb in embs.items()}
+            pairs = assign_greedy(costs, max_cost=1.0, conflicts={i: same_object(i) for i in embs})
         for anchor_id, det_idx in pairs.items():
             anchor_boxes[anchor_id] = boxes[det_idx]
             anchor_conf[anchor_id] = dets[det_idx].conf
@@ -290,7 +398,7 @@ def _match_frame(v: Vision, frame: _Frame, catalog: _Catalog, obs: Observation, 
     #     (duvara asılı monitör, lamba) zincire girmez.
     others = [boxes[i] for i, d in enumerate(dets) if d.prompt not in catalog.no_chain]
     for aid, abox in list(anchor_boxes.items()):
-        if abox.mask is not None and not anchor_by_id[aid].shelf_levels:
+        if abox.mask is not None and aid not in catalog.shelf_ids:
             anchor_boxes[aid] = replace(abox, support=support_chain(abox, others, depth))
 
     # 2) Eşyaları bul (yığın üyesi kitaplar hariç, onlar 3. adımda).
@@ -298,8 +406,8 @@ def _match_frame(v: Vision, frame: _Frame, catalog: _Catalog, obs: Observation, 
     item_prompts, refs = catalog.item_prompts, catalog.refs
 
     def add_sighting(item_id: int, det_idx: int, confidence: float, **detail) -> None:
-        used.add(det_idx)
-        sg = _locate(item_id, obs, boxes[det_idx], anchor_boxes, anchor_by_id, confidence, depth, to_orig)
+        used.update({det_idx}, same_object(det_idx))
+        sg = _locate(item_id, obs, boxes[det_idx], anchor_boxes, anchor_by_id, confidence, **location)
         sg.detail = {**sg.detail, **detail}
         sightings.append(sg)
         uncertain.append((sg, boxes[det_idx], dets[det_idx].prompt))
@@ -309,40 +417,46 @@ def _match_frame(v: Vision, frame: _Frame, catalog: _Catalog, obs: Observation, 
     ref_prompts = {p for item_id in refs for p in item_prompts[item_id]}
     cand = [i for i, d in enumerate(dets) if i not in used and d.prompt in ref_prompts]
     if cand:
-        embs = dict(zip(cand, v.embed([crop(image, scale_box(boxes[i], to_orig)) for i in cand])))
-        costs = compatible_item_costs(embs, {i: dets[i].prompt for i in cand}, refs, item_prompts)
-        for item_id, det_idx in assign_greedy(costs, threshold).items():
+        embs = _embed_boxes(v, image, {i: boxes[i] for i in cand}, to_orig)
+        costs = compatible_item_costs(embs, {i: dets[i].prompt for i in embs}, refs, item_prompts)
+        conflicts = {i: same_object(i) for i in embs}
+        for item_id, det_idx in assign_greedy(costs, threshold, conflicts).items():
             cost = costs[(item_id, det_idx)]
             add_sighting(item_id, det_idx, max(0.0, 1.0 - cost), match_distance=round(cost, 4))
 
     # 2b) Referansı olmayanlar kalan tespitlerden en güvenlisini alır; yalnızca başka bir referanssız eşyayla
-    #     paylaşılmayan istemlerde (paylaşılanda hangisi olduğu bilinemez, rastgele atanmaz).
+    #     paylaşılmayan istemlerde (paylaşılanda hangisi olduğu bilinemez, rastgele atanmaz). Aynı nesnenin iki
+    #     kutusu iki eşyaya aday olursa kayıt sırası değil, daha güvenli tespit kazanır.
+    costs = {}
     for it in catalog.no_ref:
         cand = [i for i, d in enumerate(dets) if i not in used and d.prompt in item_prompts[it.id]]
         unique = [i for i in cand if catalog.no_ref_owners[dets[i].prompt] == 1]
-        if unique:
-            best = max(unique, key=lambda i: dets[i].conf)
-            add_sighting(it.id, best, dets[best].conf * 0.7)
-        elif cand:
+        costs.update({(it.id, i): 1.0 - dets[i].conf for i in unique})
+        if cand and not unique:
             log.warning(
                 "gözlem %s: eşya %s atlandı, istemi (%s) referanssız başka bir eşyayla ortak; referans fotoğrafı ekleyin",
                 obs.id, it.id, ", ".join(sorted({dets[i].prompt for i in cand})),
             )
+    conflicts = {i: same_object(i) for _, i in costs}
+    for item_id, det_idx in assign_greedy(costs, 1.0, conflicts).items():
+        add_sighting(item_id, det_idx, dets[det_idx].conf * 0.7)
 
-    # 3) Kitap yığınları: kayıtlı yığının kitap sayısına en yakın tespit edilen yığını eşle.
+    # 3) Kitap yığınları: yalnızca kitap sayısı bire bir tutan tek yığın ve tek kayıt varsa eşle. Tek kitap yığın
+    #    değildir; aynı boyda ikinci bir yığında hangisi olduğu bilinemez. Kalanları sırt okuma tanır.
     book_idx = [i for i in by_prompt.get("book", []) if i not in used]
     groups = [[book_idx[j] for j in g] for g in group_stacks([boxes[i] for i in book_idx])]
+    stack_sizes = Counter(len(st.members) for st in catalog.stacks)
     for st in catalog.stacks:
-        if not groups or not st.members:
-            continue
-        g = min(groups, key=lambda g: abs(len(g) - len(st.members)))
-        if len(g) != len(st.members):
-            continue  # emin değiliz, kaydetme
-        groups.remove(g)
         size = len(st.members)
-        for member, det_idx in zip(st.members, g):  # ikisi de üstten alta sıralı
+        matches = [g for g in groups if len(g) == size]
+        if size < 2 or not matches:
+            continue  # emin değiliz, kaydetme
+        if stack_sizes[size] > 1 or len(matches) > 1:
+            log.warning("gözlem %s: yığın %s atlandı, %d kitaplık birden çok yığın var", obs.id, st.id, size)
+            continue
+        for member, det_idx in zip(st.members, matches[0]):  # ikisi de üstten alta sıralı
             sg = _locate(
-                member.item_id, obs, boxes[det_idx], anchor_boxes, anchor_by_id, dets[det_idx].conf, depth, to_orig
+                member.item_id, obs, boxes[det_idx], anchor_boxes, anchor_by_id, dets[det_idx].conf, **location,
             )
             sg.stack_id = st.id
             sg.detail = {**sg.detail, "stack_position": member.position, "stack_size": size}
@@ -359,17 +473,19 @@ def _missing_books(frame: _Frame, catalog: _Catalog) -> list[tuple[int, list[str
 def _read_frame_books(frame: _Frame, obs: Observation, catalog: _Catalog, missing: list[tuple[int, list[str]]]) -> None:
     frame.sightings.extend(_read_book_spines(
         frame.image, frame.work_img, obs, missing, catalog.stacks, frame.book_boxes, frame.anchor_boxes,
-        catalog.anchor_by_id, frame.anchor_conf, frame.depth, frame.to_orig,
+        catalog.anchor_by_id, frame.anchor_conf, frame.depth, frame.to_orig, catalog.seen_at,
     ))
 
 
-def _missing_items(frame: _Frame, catalog: _Catalog) -> list[tuple[Item, str]]:
-    """Konumu belirsiz olsa bile tespit edilmiş eşyayı tekrar sorma."""
-    seen = {sg.item_id for sg in frame.sightings}
+def _missing_items(
+    frame: _Frame, catalog: _Catalog, located: set[int] | frozenset[int] = frozenset(),
+) -> list[tuple[Item, str]]:
+    """Konumu belirsiz olsa bile bu karede tespit edilmiş eşyayı tekrar sorma.
+    `located`: konumu videonun başka bir karesinde bulunmuş eşyalar."""
+    seen = {sg.item_id for sg in frame.sightings} | located
     missing = []
     for it in catalog.no_ref:
-        # Gömme bekleyen referanslar henüz catalog.refs içinde değildir.
-        if it.id in seen or it.references:
+        if it.id in seen:
             continue
         prompts = catalog.item_prompts[it.id]
         if prompts and all(catalog.no_ref_owners[p] == 1 for p in prompts):
@@ -378,25 +494,27 @@ def _missing_items(frame: _Frame, catalog: _Catalog) -> list[tuple[Item, str]]:
 
 
 def _missing_item_anchors(frame: _Frame, catalog: _Catalog) -> dict[str, int]:
-    """Karede tek bir raf dışı çapayı belirten birincil istemleri seç."""
+    """Karede tek bir raf dışı çapayı belirten birincil istemleri seç. Odada aynı istemli ikinci bir çapa varsa bu
+    karede bulunmasa bile etiket belirsizdir: görünen masa öteki olabilir."""
     by_label = defaultdict(list)
-    for aid in frame.anchor_boxes:
-        anchor = catalog.anchor_by_id[aid]
-        if not anchor.shelf_levels and (labels := prompt_list(anchor.detector_prompt)):
+    for aid, anchor in catalog.anchor_by_id.items():
+        if aid not in catalog.shelf_ids and (labels := prompt_list(anchor.detector_prompt)):
             by_label[labels[0]].append(aid)
-    return {label: ids[0] for label, ids in by_label.items() if len(ids) == 1}
+    return {label: ids[0] for label, ids in by_label.items() if len(ids) == 1 and ids[0] in frame.anchor_boxes}
 
 
-def _find_frame_missing_items(frame: _Frame, obs: Observation, catalog: _Catalog) -> None:
+def _find_frame_missing_items(
+    frame: _Frame, obs: Observation, catalog: _Catalog, located: set[int] | frozenset[int] = frozenset(),
+) -> None:
     anchors = _missing_item_anchors(frame, catalog)
-    items = {label: it.id for it, label in _missing_items(frame, catalog)}
+    items = {label: it.id for it, label in _missing_items(frame, catalog, located)}
     if not anchors or not items:
         return
     matches = find_missing_items(frame.work_img, list(items), list(anchors))
     for item, anchor in matches.items():
         frame.sightings.append(Sighting(
             item_id=items[item], observation_id=obs.id, anchor_id=anchors[anchor], relation=Relation.on,
-            detail={"source": "vlm_missing"}, bbox=None, confidence=0.65,
+            detail={"source": "vlm_missing"}, bbox=None, confidence=0.65, seen_at=catalog.seen_at,
         ))
 
 
@@ -417,6 +535,8 @@ def _save_evidence(
         if created is not None:
             created.append(path)
         sg.evidence_path = path
+    except JobTimeoutException:
+        raise
     except Exception:
         log.warning("gözlem %s: eşya %s için kanıt kaydedilemedi", sg.observation_id, sg.item_id, exc_info=True)
 
@@ -426,12 +546,12 @@ def _process_photo(session, obs: Observation, created: list[str] | None = None) 
     s = get_settings()
     v = vision()
     frame = _Frame.prepare(open_image(obs.image_path), s.max_image_side)
-    catalog = _prepare_catalog(session, obs, s)
+    catalog = _prepare_catalog(session, obs, s, _capture_time(obs, s))
     unload_ollama_if_loaded(s.ollama_url)
     _detect_frame(v, frame, catalog)
     v.unload_detector()
     if s.specialists_enabled:
-        v.supplement_weak_frames([(frame.work_img, catalog.main_prompts, frame.dets)])
+        _supplement(v, [frame], catalog)
     dets = frame.dets
     log.warning(
         "gözlem %s: %d tespit: %s", obs.id, len(dets),
@@ -446,7 +566,7 @@ def _process_photo(session, obs: Observation, created: list[str] | None = None) 
     if frame.anchor_boxes and (check_locations or (s.vlm_missing_items_enabled and _missing_items(frame, catalog))):
         v.unload()
         if check_locations:
-            _ask_vlm(frame.work_img, frame.uncertain, frame.anchor_boxes, catalog.anchor_by_id)
+            _ask_vlm(frame.work_img, frame.uncertain, frame.anchor_boxes, catalog.anchor_by_id, frame.depth)
             missing = _missing_books(frame, catalog)
             if missing:
                 _read_frame_books(frame, obs, catalog, missing)
@@ -469,7 +589,7 @@ _process = _process_photo
 
 def _book_coverage(frame: _Frame, catalog: _Catalog) -> int:
     """Kitaplık ve kitap kutularının kapladığı alanı örtüşen pikselleri bir kez sayarak ölç."""
-    regions = [box for aid, box in frame.anchor_boxes.items() if catalog.anchor_by_id[aid].shelf_levels]
+    regions = [box for aid, box in frame.anchor_boxes.items() if aid in catalog.shelf_ids]
     regions.extend(box for box, _ in frame.book_boxes)
     if not regions:
         return 0
@@ -479,46 +599,92 @@ def _book_coverage(frame: _Frame, catalog: _Catalog) -> int:
     return int(np.count_nonzero(covered))
 
 
-def _video_vlm(frames: list[_Frame], obs: Observation, catalog: _Catalog) -> None:
-    """Konum doğrulama ve kitap okumadan sonra en net uygun karelerde eksik eşyaları ara."""
-    s = get_settings()
-    candidates = []
+def _ask_video_locations(
+    frames: list[_Frame], catalog: _Catalog, confirmed: set[int], sharpness: Callable[[_Frame], float],
+) -> None:
+    """Geometri oylamasının kesinleştiremediği eşyaları, VLM adayı oldukları en net karelerde sor."""
+    pending: dict[int, list[tuple[_Frame, tuple[Sighting, Box, str]]]] = defaultdict(list)
     for frame in frames:
-        if not s.vlm_enabled or not frame.anchor_boxes:
-            continue
-        if any(sg.relation not in (Relation.on, Relation.inside) for sg, _, _ in frame.uncertain):
-            _ask_vlm(frame.work_img, frame.uncertain, frame.anchor_boxes, catalog.anchor_by_id)
-        if catalog.books:
-            missing = _missing_books(frame, catalog)
-            area = _book_coverage(frame, catalog) if missing else 0
-            if area:
-                candidates.append((area, sharpness_score(frame.image), frame, missing))
+        for entry in frame.uncertain:
+            sg, box, _ = entry
+            if sg.item_id in confirmed or sg.relation in (Relation.on, Relation.inside):
+                continue
+            if _vlm_anchor(box, frame.anchor_boxes, catalog.anchor_by_id) is not None:
+                pending[sg.item_id].append((frame, entry))
 
-    candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
-    for _, _, frame, missing in candidates[:3]:
-        _read_frame_books(frame, obs, catalog, missing)
+    selected: dict[int, list[tuple[Sighting, Box, str]]] = defaultdict(list)
+    for candidates in pending.values():
+        candidates.sort(key=lambda c: sharpness(c[0]), reverse=True)
+        for frame, entry in candidates[:VIDEO_VLM_FRAMES]:
+            selected[id(frame)].append(entry)
+        # Sorulmayan karelerdeki zayıf "altında" ve "yanında" kararları VLM'in yanıtını oyla bastırmasın.
+        for _, (sg, _, _) in candidates[VIDEO_VLM_FRAMES:]:
+            _clear_location(sg)
+    for frame in frames:
+        if entries := selected.get(id(frame)):
+            _ask_vlm(frame.work_img, entries, frame.anchor_boxes, catalog.anchor_by_id, frame.depth)
+
+
+def _video_vlm(frames: list[_Frame], obs: Observation, catalog: _Catalog) -> None:
+    """Önce geometri oylaması, sonra yalnızca belirsiz eşyalar: konum doğrulama, kitap okuma, eksik eşya taraması."""
+    s = get_settings()
+    scores: dict[int, float] = {}
+
+    def sharpness(frame: _Frame) -> float:
+        if id(frame) not in scores:
+            scores[id(frame)] = sharpness_score(frame.image)
+        return scores[id(frame)]
+
+    if s.vlm_enabled:
+        confirmed = confirmed_items([frame.sightings for frame in frames])
+        _ask_video_locations(frames, catalog, confirmed, sharpness)
+        candidates = []
+        for frame in frames:
+            if not frame.anchor_boxes:
+                continue
+            missing = _missing_books(frame, catalog)
+            if all(item_id in confirmed for item_id, _ in missing):
+                continue
+            if area := _book_coverage(frame, catalog):
+                candidates.append((area, sharpness(frame), frame, missing))
+        candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
+        for _, _, frame, missing in candidates[:3]:
+            _read_frame_books(frame, obs, catalog, missing)
 
     if s.vlm_missing_items_enabled and s.video_max_missing_vlm_frames > 0:
+        located = {sg.item_id for frame in frames for sg in frame.sightings if sg.relation is not None}
         eligible = [
             frame for frame in frames
-            if _missing_item_anchors(frame, catalog) and _missing_items(frame, catalog)
+            if _missing_item_anchors(frame, catalog) and _missing_items(frame, catalog, located)
         ]
-        eligible.sort(key=lambda frame: sharpness_score(frame.image), reverse=True)
+        eligible.sort(key=sharpness, reverse=True)
         for frame in eligible[:s.video_max_missing_vlm_frames]:
-            _find_frame_missing_items(frame, obs, catalog)
+            _find_frame_missing_items(frame, obs, catalog, located)
 
 
-def _process_video(session, obs: Observation, created: list[str] | None = None) -> None:
-    """8 GB VRAM için her modeli tüm karelerde kullanıp sonraki aşamadan önce boşalt."""
-    s = get_settings()
+def _extract_frames(obs: Observation, s: Settings) -> list[Image.Image]:
     images = extract_keyframes(
         obs.image_path, fps=s.video_sample_fps, max_candidates=s.video_max_candidates, max_frames=s.video_max_frames,
         min_diff=s.video_min_frame_diff, min_sharpness_ratio=s.video_min_sharpness_ratio,
     )
     if not images:
         raise RuntimeError("videodan okunabilir kare çıkarılamadı")
+    return images
 
-    catalog = _prepare_catalog(session, obs, s)
+
+def _process_video(
+    session, obs: Observation, created: list[str] | None = None, images: list[Image.Image] | None = None,
+    seen_at: datetime | None = None,
+) -> None:
+    """8 GB VRAM için her modeli tüm karelerde kullanıp sonraki aşamadan önce boşalt. process_observation kareleri
+    ve çekim zamanını GPU kilidini almadan önce hazırlar; verilmezlerse burada okunur."""
+    s = get_settings()
+    if images is None:
+        images = _extract_frames(obs, s)
+    if seen_at is None:
+        seen_at = _capture_time(obs, s)
+
+    catalog = _prepare_catalog(session, obs, s, seen_at)
     v = vision()
     unload_ollama_if_loaded(s.ollama_url)
     frames = []
@@ -529,7 +695,7 @@ def _process_video(session, obs: Observation, created: list[str] | None = None) 
             frames.append(frame)
         v.unload_detector()
         if s.specialists_enabled:
-            v.supplement_weak_frames([(f.work_img, catalog.main_prompts, f.dets) for f in frames])
+            _supplement(v, frames, catalog)
 
         for frame in frames:
             if frame.dets:
@@ -553,29 +719,52 @@ def _process_video(session, obs: Observation, created: list[str] | None = None) 
     session.add_all(located)
 
 
+def _match_shelf_titles(
+    image: Image.Image, box: Box, names: list[str], catalog: list[tuple[int, list[str]]],
+) -> list[int]:
+    """Raf şeridini oku ve katalogla eşleştir. Dikey sırtlar iki yönde de basılabilir: ilk yön hiçbir kayıtlı kitapla
+    eşleşmezse ters yönü dene. Katalog VLM'e gönderilmez, karar burada verilir."""
+    # Dikey pay şeride zaten eklendi.
+    raw = read_book_spines(image, box, names, orientation="shelf", pad_frac=0)
+    matched = match_spine_titles(raw, catalog)
+    if not matched and has_vertical_spines(image, box, pad_frac=0):
+        raw = read_book_spines(image, box, names, orientation="shelf", pad_frac=0, reverse=True)
+        matched = match_spine_titles(raw, catalog)
+    return matched
+
+
 def _read_book_spines(
     image, work_img, obs, catalog, stacks, book_boxes, anchor_boxes, anchor_by_id, anchor_conf, depth, to_orig,
+    seen_at=None,
 ) -> list[Sighting]:
     """Vision boşaltıldıktan sonra aynı katalogla tüm bölgeleri oku, çelişen konumları ele."""
     names = [variants[0] for _, variants in catalog if variants]
-    shelves = {aid: box for aid, box in anchor_boxes.items() if anchor_by_id[aid].shelf_levels}
+    shelf_ids = _shelf_ids(anchor_by_id)
+    shelves = {aid: box for aid, box in anchor_boxes.items() if aid in shelf_ids}
+    surfaces = [box for aid, box in anchor_boxes.items() if aid not in shelf_ids]
     found = []
     for aid, shelf in shelves.items():
+        clipped = is_edge_clipped(shelf, work_img.height)
         for level, band in shelf_band_boxes(shelf, anchor_by_id[aid].shelf_levels):
             original = scale_box(band, to_orig)
-            # Dikey pay şeride zaten eklendi.
-            raw = read_book_spines(image, original, names, orientation="shelf", pad_frac=0)
-            for item_id in match_spine_titles(raw, catalog):
+            for item_id in _match_shelf_titles(image, original, names, catalog):
+                detail = {"source": "vlm_spine"} if clipped else {"shelf_level": level, "source": "vlm_spine"}
                 found.append(Sighting(
-                    item_id=item_id, observation_id=obs.id, anchor_id=aid, relation=Relation.inside,
-                    detail={"shelf_level": level, "source": "vlm_spine"},
+                    item_id=item_id, observation_id=obs.id, anchor_id=aid, relation=Relation.inside, detail=detail,
                     bbox=[original.x1, original.y1, original.x2, original.y2], confidence=anchor_conf[aid],
+                    seen_at=seen_at,
                 ))
 
-    outside = [(b, c) for b, c in book_boxes if not any(inside_shelf(b, sh) for sh in shelves.values())]
+    def on_shelf(box: Box) -> bool:
+        """Rafın önündeki masada durduğu düzlemle doğrulanan kitap raf içi sayılmaz, kendi bölgesinde okunur."""
+        return (any(inside_shelf(box, sh) for sh in shelves.values())
+                and not on_verified_surface(box, surfaces, depth))
+
+    outside = [(b, c) for b, c in book_boxes if not on_shelf(b)]
+    piles: list[tuple[list[Sighting], int]] = []  # (yığının kayıtları, okunan ve sayılan kitap sayısı)
     for region in merge_book_regions([b for b, _ in outside]):
         region = with_depth(region, depth)
-        if any(inside_shelf(region, sh) for sh in shelves.values()):
+        if on_shelf(region):
             continue
         raw = read_book_spines(image, scale_box(region, to_orig), names, orientation="stack")
         matched = match_spine_titles(raw, catalog)
@@ -583,67 +772,115 @@ def _read_book_spines(
             continue
         # Konum ve olası evet/hayır sorusu bütün yığın için ortaktır.
         conf = max(c for b, c in outside if _overlap(b, region) > 0)
-        place = _locate(matched[0], obs, region, anchor_boxes, anchor_by_id, conf, depth, to_orig)
-        _ask_vlm(work_img, [(place, region, "stack of books")], anchor_boxes, anchor_by_id)
+        place = _locate(
+            matched[0], obs, region, anchor_boxes, anchor_by_id, conf, depth, to_orig, img_h=work_img.height,
+            seen_at=seen_at,
+        )
+        _ask_vlm(work_img, [(place, region, "stack of books")], anchor_boxes, anchor_by_id, depth)
         if place.relation != Relation.on:
             continue
-        for pos, item_id in enumerate(matched, 1):
-            detail = {**place.detail, "source": "vlm_spine"}
-            if len(matched) >= 2:
-                detail.update(stack_position=pos, stack_size=len(matched))
+        pile = []
+        for item_id in matched:
             memberships = [st.id for st in stacks if any(m.item_id == item_id for m in st.members)]
-            found.append(Sighting(
+            pile.append(Sighting(
                 item_id=item_id, observation_id=obs.id, anchor_id=place.anchor_id, relation=place.relation,
-                detail=detail, stack_id=memberships[0] if len(memberships) == 1 else None,
-                bbox=place.bbox, confidence=place.confidence,
+                detail={**place.detail, "source": "vlm_spine"},
+                stack_id=memberships[0] if len(memberships) == 1 else None,
+                bbox=place.bbox, confidence=place.confidence, seen_at=seen_at,
             ))
+        found.extend(pile)
+        detected = count_books([
+            b for b, _ in outside if region.x1 <= b.cx <= region.x2 and region.y1 <= b.cy <= region.y2
+        ])
+        if detected == len(raw) >= 2:
+            piles.append((pile, detected))
 
     counts = Counter(sg.item_id for sg in found)
+    for pile, size in piles:
+        # Sıra ancak görülen, okunan ve kaydedilen kitap sayısı aynıysa güvenilirdir. Tanınmayan veya başka yerde de
+        # okunan tek bir kitap bile altındakilerin sırasını kaydırır.
+        if sum(counts[sg.item_id] == 1 for sg in pile) == size:
+            for pos, sg in enumerate(pile, 1):
+                sg.detail = {**sg.detail, "stack_position": pos, "stack_size": size}
     return [sg for sg in found if counts[sg.item_id] == 1]
 
 
-def _ask_vlm(image, uncertain, anchor_boxes, anchor_by_id) -> None:
-    """Vision boşaltıldıktan sonra belirsiz ve örtüşen nesneleri yerel VLM'e sor."""
-    todo = []
+def _vlm_anchor(box: Box, anchor_boxes: dict[int, Box], anchor_by_id: dict[int, Anchor]) -> int | None:
+    """Eşyayla en çok örtüşen, VLM'e sormaya değer raf dışı çapa."""
+    for aid, abox in sorted(anchor_boxes.items(), key=lambda kv: -_overlap(box, kv[1])):
+        if not is_shelf(anchor_by_id[aid].shelf_levels) and vlm_candidate(box, abox):
+            return aid
+    return None
+
+
+def _neighbor_names(
+    box: Box, anchor_boxes: dict[int, Box], anchor_by_id: dict[int, Anchor], exclude: int | None, depth,
+) -> list[str]:
+    near = neighbors(box, anchor_boxes, exclude=exclude, depth=depth, shelves=_shelf_ids(anchor_by_id))
+    return [anchor_by_id[i].name for i in near]
+
+
+def _clear_location(sg: Sighting) -> None:
+    sg.relation = sg.anchor_id = None
+    sg.detail = {**(sg.detail or {}), "neighbors": []}
+
+
+def _ask_vlm(
+    image: Image.Image, uncertain: Iterable[tuple[Sighting, Box, str]], anchor_boxes: dict[int, Box],
+    anchor_by_id: dict[int, Anchor], depth: np.ndarray | None = None,
+) -> None:
+    """Vision boşaltıldıktan sonra belirsiz ve örtüşen nesneleri seçilen VLM'e sor."""
     for sg, box, item_prompt in uncertain:
         if sg.relation in (Relation.on, Relation.inside):
             continue
-        for aid, abox in sorted(anchor_boxes.items(), key=lambda kv: -_overlap(box, kv[1])):
-            a = anchor_by_id[aid]
-            if not a.shelf_levels and vlm_candidate(box, abox):
-                todo.append((sg, box, item_prompt, aid, prompt_list(a.detector_prompt)[0]))
-                break
-    for sg, box, item_prompt, aid, anchor_prompt in todo:
+        aid = _vlm_anchor(box, anchor_boxes, anchor_by_id)
+        if aid is None:
+            continue
+        anchor_prompt = prompt_list(anchor_by_id[aid].detector_prompt)[0]
         answer = ask_on(image, box, item_prompt, anchor_prompt)
         log.warning("VLM: %s / %s -> %s", item_prompt, anchor_prompt, answer)
-        if answer:
-            sg.anchor_id, sg.relation = aid, Relation.on
-            sg.detail = {**sg.detail, "source": "vlm"}
-            sg.confidence = float(sg.confidence) * 0.8
+        if not answer:
+            # Çapanın kutusuyla örtüşen eşyada kalan "altında"/"yanında" yalnızca kutu tahminidir, kaydetme.
+            _clear_location(sg)
+            continue
+        sg.anchor_id, sg.relation = aid, Relation.on
+        # Komşular geometri kararına göre hesaplanmıştı: "masa üstünde, masa yanında" çelişkisi kalmasın.
+        detail = {key: value for key, value in (sg.detail or {}).items() if key != "neighbors"}
+        if near := _neighbor_names(box, anchor_boxes, anchor_by_id, aid, depth):
+            detail["neighbors"] = near
+        sg.detail = {**detail, "source": "vlm"}
+        sg.confidence = float(sg.confidence) * 0.8
 
 
 def _overlap(a, b) -> float:
     return x_overlap(a, b) * y_overlap(a, b) / max(a.w * a.h, 1e-6)
 
 
-def _locate(item_id, obs, box, anchor_boxes, anchor_by_id, confidence, depth=None, to_orig: float = 1.0) -> Sighting:
-    """Geometri `box` (işlenen görüntü koordinatı) ile; kaydedilen bbox `to_orig` ile orijinal görüntüye çevrilir."""
+def _locate(
+    item_id, obs, box, anchor_boxes, anchor_by_id, confidence, depth=None, to_orig: float = 1.0, *,
+    img_h: float | None = None, seen_at: datetime | None = None,
+) -> Sighting:
+    """Geometri `box` (işlenen görüntü koordinatı) ile; kaydedilen bbox `to_orig` ile orijinal görüntüye çevrilir.
+    `img_h`: işlenen görüntünün yüksekliği, kadrajdan kesilen kitaplıkta raf katını yazmamak için."""
     detail: dict = {}
     relation, anchor_id = None, None
-    shelves = {aid for aid, a in anchor_by_id.items() if a.shelf_levels}
-    for aid, abox in anchor_boxes.items():  # önce raf içi
-        a = anchor_by_id[aid]
-        if a.shelf_levels and inside_shelf(box, abox):
-            relation, anchor_id = Relation.inside, aid
-            detail["shelf_level"] = shelf_level(box, abox, a.shelf_levels)
-            break
-    if relation is None:
+    shelves = _shelf_ids(anchor_by_id)
+    shelf_id = next((aid for aid, abox in anchor_boxes.items() if aid in shelves and inside_shelf(box, abox)), None)
+    if shelf_id is None:
         found = best_anchor(box, anchor_boxes, depth, shelves)
         if found:
             anchor_id, relation, _ = found
-    near = neighbors(box, anchor_boxes, exclude=anchor_id, depth=depth, shelves=shelves)
-    if near:
-        detail["neighbors"] = [anchor_by_id[i].name for i in near]
+        if relation in (Relation.under, Relation.next_to) and surface_undecided(box, anchor_boxes[anchor_id], depth):
+            # Düzlemsiz maskede "üstünde" kanıtlanamadı. VLM adayı kalsın, "altında" diye kaydedilmesin.
+            relation, anchor_id = None, None
+    elif not on_verified_surface(box, [b for aid, b in anchor_boxes.items() if aid not in shelves], depth):
+        relation, anchor_id = Relation.inside, shelf_id
+        shelf = anchor_boxes[shelf_id]
+        if img_h is None or not is_edge_clipped(shelf, img_h):
+            detail["shelf_level"] = shelf_level(box, shelf, anchor_by_id[shelf_id].shelf_levels)
+    # Hem raf kutusunun içinde hem masanın üstünde: hangisi olduğu belirsiz, VLM'e sorulur veya kaydedilmez.
+    if near := _neighbor_names(box, anchor_boxes, anchor_by_id, anchor_id, depth):
+        detail["neighbors"] = near
     return Sighting(
         item_id=item_id,
         observation_id=obs.id,
@@ -652,4 +889,5 @@ def _locate(item_id, obs, box, anchor_boxes, anchor_by_id, confidence, depth=Non
         detail=detail,
         bbox=[box.x1 * to_orig, box.y1 * to_orig, box.x2 * to_orig, box.y2 * to_orig],
         confidence=float(confidence),
+        seen_at=seen_at,
     )

@@ -2,19 +2,54 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import subprocess
 import tempfile
 from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-from ..models import Sighting
+from ..models import Relation, Sighting
 from .vision import open_image
 
 log = logging.getLogger("visroom.worker.video")
+
+FFMPEG_TIMEOUT = 120  # sn: takılan bir çözücü tek worker'ı iş süresi dolana kadar bekletmesin
+FFPROBE_TIMEOUT = 10
+THUMBNAIL_SIDE = 320  # sharpness_score'un çalışma boyutu: küçük kopyada netlik puanı değişmez
+
+
+def stderr_summary(source: subprocess.CompletedProcess | subprocess.TimeoutExpired, limit: int = 500) -> str:
+    """FFmpeg çıktısının sonundaki asıl hata satırlarını günlük için kısalt."""
+    stderr = getattr(source, "stderr", None) or b""
+    lines = [line.strip() for line in stderr.decode("utf-8", errors="replace").splitlines()]
+    return " | ".join([line for line in lines if line][-5:])[-limit:] or "ayrıntı yok"
+
+
+def read_creation_time(video_path: str | Path) -> datetime | None:
+    """Videonun çekim zamanı, saat dilimsiz UTC. Üst veri veya ffprobe yoksa None."""
+    if not Path(video_path).is_file():
+        return None
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format_tags=creation_time:stream_tags=creation_time",
+             "-of", "json", str(video_path)],
+            capture_output=True, check=False, timeout=FFPROBE_TIMEOUT,
+        )
+        data = json.loads(result.stdout or b"{}")
+        sections = [data.get("format") or {}, *(data.get("streams") or [])]
+        raw = next((t for s in sections if (t := (s.get("tags") or {}).get("creation_time"))), None)
+        if raw is None:
+            return None
+        value = datetime.fromisoformat(raw)
+        return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError, OverflowError) as exc:
+        log.info("Videonun çekim zamanı okunamadı (%s)", type(exc).__name__)
+        return None
 
 
 def sharpness_score(image: Image.Image) -> float:
@@ -65,27 +100,43 @@ def extract_keyframes(
     video_path: str | Path, *, fps: float = 2.0, max_candidates: int = 60, max_frames: int = 10,
     min_diff: float = 0.08, min_sharpness_ratio: float = 0.35,
 ) -> list[Image.Image]:
-    """FFmpeg'in geçici JPEG dosyalarından bağımsız, bellekteki RGB karelerini döndür."""
+    """FFmpeg'in geçici JPEG dosyalarından bağımsız, bellekteki RGB karelerini döndür.
+    Aday kareler küçük kopyalarla puanlanır, yalnızca seçilenler tam boy açılır (60 adet 4K kare ~1,5 GB tutardı)."""
     if not Path(video_path).is_file():
         raise FileNotFoundError(video_path)
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
-        result = subprocess.run(
-            ["ffmpeg", "-nostdin", "-i", str(video_path), "-vf", f"fps={fps}", "-frames:v",
-             str(max_candidates), "-q:v", "2", str(tmp / "frame_%04d.jpg")],
-            capture_output=True, check=False,
-        )
+        try:
+            result = subprocess.run(
+                ["ffmpeg", "-nostdin", "-i", str(video_path), "-vf", f"fps={fps}", "-frames:v",
+                 str(max_candidates), "-q:v", "2", str(tmp / "frame_%04d.jpg")],
+                capture_output=True, check=False, timeout=FFMPEG_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired as exc:
+            log.warning("FFmpeg %d sn içinde bitmedi: %s", FFMPEG_TIMEOUT, stderr_summary(exc))
+            raise RuntimeError("video kareleri zaman aşımı nedeniyle çıkarılamadı") from None
+        paths = sorted(tmp.glob("frame_*.jpg"))
+        if result.returncode != 0 or not paths:
+            log.warning("FFmpeg kare üretemedi (kod %s): %s", result.returncode, stderr_summary(result))
         if result.returncode != 0:
             raise RuntimeError("video kareleri çıkarılamadı")
-        images = [open_image(path) for path in sorted(tmp.glob("frame_*.jpg"))]
         selected = select_keyframes(
-            images, max_frames=max_frames, min_diff=min_diff, min_sharpness_ratio=min_sharpness_ratio,
+            [_thumbnail(path) for path in paths],
+            max_frames=max_frames, min_diff=min_diff, min_sharpness_ratio=min_sharpness_ratio,
         )
-        return [images[i].copy() for i in selected]
+        return [open_image(paths[i]) for i in selected]
 
 
-def consolidate_video_sightings(per_frame: list[list[Sighting]]) -> list[Sighting]:
-    """Her eşya için en çok oy alan tek konumu ve o konumun en güvenli kaydını seç."""
+def _thumbnail(path: Path) -> Image.Image:
+    """Puanlama için küçük gri kopya. Tam boy görüntü ve dosyası hemen bırakılır."""
+    with Image.open(path) as image:
+        gray = image.convert("L")
+    gray.thumbnail((THUMBNAIL_SIDE, THUMBNAIL_SIDE))
+    return gray
+
+
+def _location_votes(per_frame: list[list[Sighting]]) -> dict[int, dict[tuple, list[Sighting]]]:
+    """Eşya -> (çapa, ilişki, raf katı, yığın sırası, yığın boyu) -> o konumu gören kayıtlar."""
     by_item: dict[int, dict[tuple, list[Sighting]]] = defaultdict(lambda: defaultdict(list))
     for sightings in per_frame:
         for sg in sightings:
@@ -97,15 +148,50 @@ def consolidate_video_sightings(per_frame: list[list[Sighting]]) -> list[Sightin
                 detail.get("stack_position"), detail.get("stack_size"),
             )
             by_item[sg.item_id][location].append(sg)
+    return by_item
 
+
+def _winning_votes(locations: dict[tuple, list[Sighting]]) -> tuple[list[Sighting], set[str]] | None:
+    """En çok oy alan kayıtlar ve aralarında çelişen ayrıntı alanları. Çapa veya ilişki berabereyse None.
+    Aynı kitaplıkta yalnızca raf katı (veya yığın sırası) berabereyse çapa bellidir, çelişen ayrıntı yazılmaz."""
+    top = max(len(group) for group in locations.values())
+    tied = {key: group for key, group in locations.items() if len(group) == top}
+    if len(tied) == 1:
+        return next(iter(tied.values())), set()
+    places = {key[:2] for key in tied}
+    if len(places) > 1 or next(iter(places))[1] != Relation.inside:
+        return None
+    dropped = set()
+    if len({key[2] for key in tied}) > 1:
+        dropped.add("shelf_level")
+    if len({key[3:] for key in tied}) > 1:
+        dropped.update(("stack_position", "stack_size"))
+    return [sg for group in tied.values() for sg in group], dropped
+
+
+def confirmed_items(per_frame: list[list[Sighting]]) -> set[int]:
+    """Kare oylamasında "üstünde" veya "içinde" ile kazanan eşyalar. Zayıf "altında" ve "yanında" kararları ile
+    berabere kalan konumlar kesinleşmiş sayılmaz. Kayıtları değiştirmez."""
+    confirmed = set()
+    for item_id, locations in _location_votes(per_frame).items():
+        winner = _winning_votes(locations)
+        if winner is not None and winner[0][0].relation in (Relation.on, Relation.inside):
+            confirmed.add(item_id)
+    return confirmed
+
+
+def consolidate_video_sightings(per_frame: list[list[Sighting]]) -> list[Sighting]:
+    """Her eşya için en çok oy alan tek konumu ve o konumun en güvenli kaydını seç."""
     located = []
-    for item_id, locations in sorted(by_item.items()):
-        groups = sorted(locations.values(), key=lambda group: (-len(group), -sum(s.confidence for s in group)))
-        votes = len(groups[0])
-        if len(groups) > 1 and votes == len(groups[1]):
+    for item_id, locations in sorted(_location_votes(per_frame).items()):
+        winner = _winning_votes(locations)
+        if winner is None:
+            votes = max(len(group) for group in locations.values())
             log.warning("Videoda eşya %s için çelişen konumlar eşit oy aldı (%d), kayıt atlandı", item_id, votes)
             continue
-        best = max(groups[0], key=lambda sg: sg.confidence)
-        best.detail = {**(best.detail or {}), "video_frames": votes, "video_total_frames": len(per_frame)}
+        supporters, dropped = winner
+        best = max(supporters, key=lambda sg: sg.confidence)
+        detail = {key: value for key, value in (best.detail or {}).items() if key not in dropped}
+        best.detail = {**detail, "video_frames": len(supporters), "video_total_frames": len(per_frame)}
         located.append(best)
     return located

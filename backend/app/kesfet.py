@@ -16,11 +16,14 @@ Fotoğraflar çıkarımdan önce `max_image_side`'a küçültülür (resize_for_
 "islenen_boyut" küçültülmüş boyuttur, "kutu" orijinal fotoğraf koordinatındadır. Çizimler işlenen boyuttadır.
 
 --oda tüm klasörü tarar. Limit, kitaplıklı ve çok çapalı oda listelerinin her birine ayrı uygulanır.
+
+İçinde veya üst dizinlerinden birinde _DOKUNMA.txt bulunan dokunulmamış test setleri taranmaz.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import time
 from collections import Counter, defaultdict
@@ -33,6 +36,9 @@ from .textmatch import prompt_list
 if TYPE_CHECKING:
     from .spatial import Box
 
+log = logging.getLogger("visroom.kesfet")
+
+HOLDOUT_MARKER = "_DOKUNMA.txt"
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
 # Araçların kendi çıktıları (degerlendir *_sonuc.jpg, kesfet *_kesif.jpg) yeniden taranmasın.
 OUTPUT_SUFFIXES = ("_sonuc", "_kesif")
@@ -113,6 +119,18 @@ def prompt_to_item(syn: dict[str, list[str]]) -> dict[str, str]:
         for p in syn[item]:
             out.setdefault(p, item)
     return out
+
+
+def guard_holdout_dir(path: str | Path) -> None:
+    """Dokunulmamış test setini ayar ve keşif araçlarına kapat. İşaret dosyası klasörün kendisinde veya herhangi
+    bir üst dizininde olabilir; göreli yol ve sembolik bağ denetimi atlatamaz."""
+    folder = Path(path).resolve()
+    for directory in (folder, *folder.parents):
+        if (directory / HOLDOUT_MARKER).is_file():
+            raise ValueError(
+                f"{path} dokunulmamış test setine ait ({directory / HOLDOUT_MARKER}). "
+                "Bu araç ayar ve keşif içindir; test seti yalnızca son ölçümde kullanılabilir."
+            )
 
 
 def list_photos(folder: Path) -> list[Path]:
@@ -396,15 +414,23 @@ def _book_stats(books: list[Box], shelf: Box | None) -> dict[str, int]:
 
 
 def _room_location(box: Box, anchors: dict[str, Box], depth, use_vlm: bool):
-    """Önce raf içi, sonra geometri. Gerekirse en çok örtüşen yüzeyi VLM'e sor."""
-    from .spatial import best_anchor, inside_shelf, vlm_candidate, x_overlap, y_overlap
+    """Worker ile aynı öncelik: raf içi, sonra geometri. Raf kutusunun içindeki eşya düzlemle doğrulanmış bir masanın
+    da üstündeyse karar belirsizdir. Gerekirse en çok örtüşen yüzeyi VLM'e sor."""
+    from .spatial import (
+        best_anchor, inside_shelf, on_verified_surface, surface_undecided, vlm_candidate, x_overlap, y_overlap,
+    )
 
     shelves = ROOM_SHELF_GROUPS.intersection(anchors)
-    for key in shelves:
-        if inside_shelf(box, anchors[key]):
-            return key, "inside", None
-    found = best_anchor(box, anchors, depth, shelves=shelves)
-    key, raw = (found[0], found[1].value) if found else (None, None)
+    shelf = next((key for key in shelves if inside_shelf(box, anchors[key])), None)
+    if shelf is None:
+        found = best_anchor(box, anchors, depth, shelves=shelves)
+        key, raw = (found[0], found[1].value) if found else (None, None)
+        if raw in ("under", "next_to") and surface_undecided(box, anchors[key], depth):
+            key, raw = None, None
+    elif on_verified_surface(box, [b for k, b in anchors.items() if k not in shelves], depth):
+        key, raw = None, None
+    else:
+        return shelf, "inside", None
     candidate = None
     if use_vlm and raw != "on":
         eligible = (k for k, b in anchors.items() if k not in shelves and vlm_candidate(box, b))
@@ -496,9 +522,10 @@ def _locate_items(dets, boxes, depth, anchors, owner, to_orig, room_mode, use_vl
 def scan_folder(
     folder: Path, limit: int | None = None, use_vlm: bool = False, draw_all: bool = False, room_mode: bool = False,
 ) -> dict:
+    guard_holdout_dir(folder)
     from .config import get_settings
     from .gpulock import unload_ollama_if_loaded
-    from .worker.vision import Vision, open_image, resize_for_inference, with_depth
+    from .worker.vision import JobTimeoutException, Vision, open_image, resize_for_inference, with_depth
 
     s = get_settings()
     if limit is None:
@@ -532,50 +559,59 @@ def scan_folder(
     geometry: dict[str, tuple] = {}
     vlm_queue: list[tuple[str, str, Box]] = []  # (foto, eşya, kutu)
 
+    skipped: list[str] = []
+
+    def scan_photo(path: Path) -> None:
+        t0 = time.perf_counter()
+        img, orig_size, scale = load(path)
+        to_orig = 1.0 / scale
+        dets = v.detect(img, prompts + distractors) + v.detect(img, support_only)
+        depth = v.depth_map(img) if dets else None
+        boxes = [with_depth(d.box, depth) for d in dets]
+        anchors, metadata = _select_anchors(dets, boxes, depth, no_chain, room_mode, to_orig)
+        item_out, marks = _locate_items(dets, boxes, depth, anchors, owner, to_orig, room_mode, use_vlm)
+        if room_mode:
+            books = [boxes[i] for i, d in enumerate(dets) if d.prompt == "book"]
+            details = {"capalar": metadata, "kitap_istatistik": _book_stats(books, anchors.get("bookshelf"))}
+        else:
+            others_found = Counter(d.prompt for d in dets if d.prompt in OTHER_ANCHORS)
+            details = {"capa": metadata.get("desk"), "diger_capalar": dict(others_found)}
+        rec = {
+            "foto": path.name,
+            "boyut": list(orig_size),
+            "islenen_boyut": list(img.size),
+            **details,
+            "celdiriciler": dict(Counter(d.prompt for d in dets if d.prompt in distractors)),
+            "destek_kutulari": sum(1 for d in dets if d.prompt in support_only),
+            "esyalar": item_out,
+            "sure_sn": round(time.perf_counter() - t0, 2),
+        }
+        if room_mode:
+            capa = ", ".join(anchors) or "YOK"
+        else:
+            capa = f"{rec['capa']['istem']} {rec['capa']['guven']:.2f}" if rec["capa"] else "YOK"
+        summary = ", ".join(f"{k}:{d['iliski'] or '-'}{'?' if d['vlm_aday'] else ''}" for k, d in item_out.items())
+        print(f"  {path.name:22} çapa {capa:12} {rec['sure_sn']:5.1f} sn  {summary}", flush=True)
+
+        # Sonuçları en sonda ekle: yarıda kalan fotoğraf rapora veya VLM kuyruğuna eksik girmesin.
+        records.append(rec)
+        # Çizim ve VLM için yalnızca işlenen görüntünün maskesiz kutularını sakla.
+        light = {key: replace(box, mask=None, support=None) for key, box in anchors.items()}
+        geometry[path.name] = (light, marks)
+        if use_vlm:
+            vlm_queue.extend((path.name, item, marks[item][2]) for item, det in item_out.items() if det["vlm_aday"])
+
     unload_ollama_if_loaded(s.ollama_url)  # 8 GB: Ollama'da duran model YOLOE/Depth ile çakışmasın
     v = Vision()
     try:
         for path in photos:
-            t0 = time.perf_counter()
-            img, orig_size, scale = load(path)
-            to_orig = 1.0 / scale
-            dets = v.detect(img, prompts + distractors) + v.detect(img, support_only)
-            depth = v.depth_map(img) if dets else None
-            boxes = [with_depth(d.box, depth) for d in dets]
-            anchors, metadata = _select_anchors(dets, boxes, depth, no_chain, room_mode, to_orig)
-            item_out, marks = _locate_items(dets, boxes, depth, anchors, owner, to_orig, room_mode, use_vlm)
-            if use_vlm:
-                for item, det in item_out.items():
-                    if det["vlm_aday"]:
-                        vlm_queue.append((path.name, item, marks[item][2]))
-            if room_mode:
-                books = [boxes[i] for i, d in enumerate(dets) if d.prompt == "book"]
-                details = {"capalar": metadata, "kitap_istatistik": _book_stats(books, anchors.get("bookshelf"))}
-                del books
-            else:
-                others_found = Counter(d.prompt for d in dets if d.prompt in OTHER_ANCHORS)
-                details = {"capa": metadata.get("desk"), "diger_capalar": dict(others_found)}
-            rec = {
-                "foto": path.name,
-                "boyut": list(orig_size),
-                "islenen_boyut": list(img.size),
-                **details,
-                "celdiriciler": dict(Counter(d.prompt for d in dets if d.prompt in distractors)),
-                "destek_kutulari": sum(1 for d in dets if d.prompt in support_only),
-                "esyalar": item_out,
-                "sure_sn": round(time.perf_counter() - t0, 2),
-            }
-            records.append(rec)
-            # Çizim ve VLM için yalnızca işlenen görüntünün maskesiz kutularını sakla.
-            light = {key: replace(box, mask=None, support=None) for key, box in anchors.items()}
-            geometry[path.name] = (light, marks)
-            if room_mode:
-                capa = ", ".join(anchors) or "YOK"
-            else:
-                capa = f"{rec['capa']['istem']} {rec['capa']['guven']:.2f}" if rec["capa"] else "YOK"
-            summary = ", ".join(f"{k}:{d['iliski'] or '-'}{'?' if d['vlm_aday'] else ''}" for k, d in item_out.items())
-            print(f"  {path.name:22} çapa {capa:12} {rec['sure_sn']:5.1f} sn  {summary}", flush=True)
-            del dets, boxes, anchors, depth
+            try:
+                scan_photo(path)
+            except JobTimeoutException:
+                raise
+            except Exception as exc:  # tek bozuk dosya saatler süren taramayı düşürmesin
+                log.warning("%s taranamadı, atlandı (%s: %s)", path.name, type(exc).__name__, exc)
+                skipped.append(path.name)
     finally:
         v.unload()
 
@@ -637,6 +673,9 @@ def scan_folder(
         **selection,
         "kayitlar": records,
     }
+    if skipped:
+        report["atlananlar"] = skipped
+        print(f"UYARI: {len(skipped)} fotoğraf taranamadı: {', '.join(skipped)}")
     (folder / "kesif_ozet.json").write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
     if room_mode:
         print(f"Çapalı fotoğraf {summary['capali_foto']}/{len(records)}, çok çapalı {summary['coklu_capa_foto']}, "

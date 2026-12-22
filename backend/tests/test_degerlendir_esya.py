@@ -153,11 +153,13 @@ class FakeVision:
     def __init__(self):
         self.unloaded = 0
         self.detect_calls = []
+        self.sizes = []
         self.embedded = []
         FakeVision.instances.append(self)
 
-    def detect(self, image, prompts):
+    def detect(self, image, prompts, *, imgsz=None):
         self.detect_calls.append((image.size, list(prompts)))
+        self.sizes.append(imgsz)
         scene = self.scenes[image.getpixel((0, 0))[2]]
         k = max(image.size) / 400  # sahneler 400 px genişlikte tanımlı
         return [Detection(p, Box(*(c * k for c in box)), conf) for p, conf, box in scene if p in prompts]
@@ -249,6 +251,8 @@ def test_evaluate_item_end_to_end(item_folder, capsys):
     assert v.unloaded == 1
     # Referansta embed_reference gibi yalnız eşya istemleri, sahnelerde pipeline gibi çeldiriciler de var.
     assert v.detect_calls[0][1] == PROMPTS
+    # Referans üretimdeki embed_reference ile aynı tespit boyutunda, sahneler varsayılan boyutta.
+    assert v.sizes[0] == min(640, get_settings().detect_imgsz) and set(v.sizes[1:]) == {None}
     assert set(get_settings().distractor_prompts) <= set(v.detect_calls[1][1])
 
     out = capsys.readouterr().out

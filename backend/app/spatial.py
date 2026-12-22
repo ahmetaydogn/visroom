@@ -10,6 +10,7 @@ Derinlik (depth) verilirse Depth Anything'in göreli derinliği kullanılır: b�
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -54,6 +55,16 @@ def x_overlap(a: Box, b: Box) -> float:
 
 def y_overlap(a: Box, b: Box) -> float:
     return max(0.0, min(a.y2, b.y2) - max(a.y1, b.y1))
+
+
+# Aynı nesne iki istemle ("thermos" + "water bottle") iki kutu alabilir. Bu kadar örtüşen kutular tek nesnedir.
+SAME_OBJECT_IOU = 0.5
+
+
+def box_iou(a: Box, b: Box) -> float:
+    """İki kutunun kesişim alanının birleşim alanına oranı."""
+    inter = x_overlap(a, b) * y_overlap(a, b)
+    return inter / max(a.w * a.h + b.w * b.h - inter, 1e-6)
 
 
 def depth_compatible(a: Box, b: Box, tol: float = 0.25) -> bool:
@@ -288,8 +299,11 @@ def _support_on_surface(
     frac = float(inside_hull(hull, cols.astype(float), rows.astype(float), pad).mean())
     if frac < SUPPORT_MIN_WEAK:
         return 0.0
-    if depth is None or plane is None:
+    if depth is None:
         return frac if frac >= SUPPORT_MIN else 0.0
+    if plane is None:
+        # Derinlik var ama yatay düzlem yok: maske halı, duvar veya gövde olabilir. Kararı VLM'e bırak.
+        return 0.0
     predicted = plane[0] * cols + plane[1] * rows + plane[2]
     residual = float(np.median(np.abs(depth[rows, cols] - predicted)))
     tol = SUPPORT_DEPTH_TOL * _depth_span(depth)
@@ -496,10 +510,13 @@ def relation(
 
     # Maskeli yol: temas noktası. Derinliği kendi içinde yerel olarak kontrol eder.
     if anchor.mask is not None and not shelf:
-        score = support_score(obj, anchor, depth)
+        surface_hull = _surface_hull(anchor, depth) if anchor.mask.any() else (None, np.empty((0, 2)))
+        score = _support_on_surface(obj, anchor, depth, surface_hull)
         if score > 0:
             return Relation.on, score
-        if anchor.support is not None:  # masadaki bir şeye dayanıyor (klavyenin arkasındaki laptop)
+        # Masadaki bir şeye dayanıyor (klavyenin arkasındaki laptop). Zincir masanın düzleminden başlar:
+        # derinlik varken düzlem yoksa maskeye temas da masayı kanıtlamaz.
+        if anchor.support is not None and (depth is None or surface_hull[0] is not None):
             score = contact_score(obj, anchor.support, depth)
             if score > 0:
                 return Relation.on, 0.8 * score
@@ -527,6 +544,37 @@ def relation(
         return Relation.next_to, 0.5 + 0.5 * min(1.0, yo)
 
     return None
+
+
+def surface_undecided(obj: Box, anchor: Box, depth: np.ndarray | None) -> bool:
+    """Eşya 2B'de çapanın maskesinde duruyor görünüyor ama derinlikte yatay düzlem kanıtı yok mu?
+    Bu durumda "üstünde" kanıtlanamadığı gibi "altında" ya da "yanında" demek de yanlış olabilir."""
+    if depth is None or anchor.mask is None or surface_mask(anchor, depth)[1] is not None:
+        return False
+    if support_score(obj, anchor) > 0:
+        return True
+    return anchor.support is not None and contact_score(obj, anchor.support, depth) > 0
+
+
+def on_verified_surface(obj: Box, anchors: Iterable[Box], depth: np.ndarray | None) -> bool:
+    """Eşya, derinlik düzlemi veya destek zinciriyle doğrulanmış biçimde bu yüzeylerden birinin üstünde mi?
+    Maskesiz kutu kuralı ve derinliksiz 2B örtüşme kanıt sayılmaz."""
+    if depth is None:
+        return False
+    for anchor in anchors:
+        if anchor.mask is None:
+            continue
+        # Ucuz ön eleme: raf dolusu kitapta masaya hiç yaklaşmayan her kutu için düzlemi yeniden hesaplama.
+        region = anchor.support if anchor.support is not None else anchor.mask
+        reach = max(4, int(0.3 * obj.h), int(CONTACT_REACH * region.shape[0]))
+        window = region[max(0, int(obj.y1)):max(0, int(obj.y2) + reach + 1),
+                        max(0, int(obj.x1)):max(0, int(obj.x2) + 1)]
+        if not window.any():
+            continue
+        found = relation(obj, anchor, depth)
+        if found is not None and found[0] == Relation.on:
+            return True
+    return False
 
 
 def vlm_candidate(obj: Box, anchor: Box, min_overlap: float = 0.3) -> bool:
@@ -591,6 +639,16 @@ def prefer_wider_shelf(current: Box, candidate: Box) -> bool:
     )
 
 
+def is_shelf(levels: int | None) -> bool:
+    """Çapa kitaplık mı? Eski kayıtlardaki 0 veya negatif raf sayısı kitaplık sayılmaz."""
+    return levels is not None and levels >= 1
+
+
+def is_edge_clipped(box: Box, img_h: float, margin: float = 0.02) -> bool:
+    """Kutu görüntünün üst veya alt kenarına değiyor mu? Kadrajdan kesilen kitaplıkta raf katı sayılamaz."""
+    return img_h > 0 and (box.y1 <= margin * img_h or box.y2 >= (1 - margin) * img_h)
+
+
 def inside_shelf(obj: Box, shelf: Box) -> bool:
     return (
         x_overlap(obj, shelf) / max(obj.w, 1e-6) >= 0.7
@@ -644,6 +702,18 @@ def merge_book_regions(boxes: list[Box], gap_frac: float = 0.25) -> list[Box]:
         regions.append(Box(min(b.x1 for b in group), min(b.y1 for b in group),
                            max(b.x2 for b in group), max(b.y2 for b in group)))
     return sorted(regions, key=lambda b: (b.y1, b.x1, b.y2, b.x2))
+
+
+def count_books(boxes: list[Box]) -> int:
+    """Kutulardaki ayrı kitap sayısı. Aynı kitabın ikinci kutusu ve birden çok kitabı saran "books" kutusu sayılmaz."""
+    distinct: list[Box] = []
+    for box in sorted(boxes, key=lambda b: b.w * b.h):
+        if any(box_iou(box, other) >= SAME_OBJECT_IOU for other in distinct):
+            continue
+        inner = sum(box.x1 <= o.cx <= box.x2 and box.y1 <= o.cy <= box.y2 for o in distinct)
+        if inner < 2:
+            distinct.append(box)
+    return len(distinct)
 
 
 def stack_order(boxes: list[Box]) -> list[int]:

@@ -29,7 +29,7 @@ from .gpulock import gpu_lock, unload_ollama_if_loaded
 from .spatial import Box, merge_book_regions, shelf_band_boxes
 from .textmatch import match_spine_titles
 from .worker.vision import Vision, open_image, resize_for_inference, scale_box, select_shelf_with_fallback
-from .worker.vlm import read_book_spines
+from .worker.vlm import has_vertical_spines, read_book_spines
 
 SHELF_PROMPTS = ["bookshelf", "bookcase", "shelf", "shelving unit"]
 
@@ -101,7 +101,8 @@ def _regions(v: Vision, path: Path, case: dict) -> list[tuple[int | None, Box]]:
         if not detections:
             return []
         if shelf:
-            merged, _ = select_shelf_with_fallback(v, work, SHELF_PROMPTS, detections, v.depth_map(work))
+            # Worker gibi derinliksiz: yedek tespit, derinlik modeli yüklenmeden önce seçilir.
+            merged, _ = select_shelf_with_fallback(v, work, SHELF_PROMPTS, detections, depth=None)
             boxes = [merged]
         else:
             boxes = merge_book_regions([d.box for d in detections])
@@ -120,8 +121,12 @@ def _measure(image: Image.Image, case: dict, regions: list, catalog: list) -> di
         start = time.perf_counter()
         raw = read_book_spines(image, box, names, orientation="shelf" if shelf else "stack",
                                pad_frac=0 if shelf else 0.08)
+        matched = match_spine_titles(raw, catalog)
+        if shelf and not matched and has_vertical_spines(image, box, pad_frac=0):  # worker'daki ikinci yön
+            raw = read_book_spines(image, box, names, orientation="shelf", pad_frac=0, reverse=True)
+            matched = match_spine_titles(raw, catalog)
         elapsed = time.perf_counter() - start
-        titles = [labels[i] for i in match_spine_titles(raw, catalog)]
+        titles = [labels[i] for i in matched]
         readings.append({
             "raf": level, "kutu": [box.x1, box.y1, box.x2, box.y2],
             "okunan": raw, "eslesen": titles, "vlm_sn": elapsed,

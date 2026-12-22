@@ -6,6 +6,7 @@ from __future__ import annotations
 import gc
 import logging
 import math
+import traceback
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -15,6 +16,12 @@ from PIL import Image, ImageOps
 from ..config import get_settings
 from ..media import open_media_image as open_image
 from ..spatial import Box, prefer_wider_shelf, select_anchor_parts, shelf_looks_cropped
+
+try:
+    from rq.timeouts import JobTimeoutException
+except ImportError:  # rq kurulu değilse iş zaman aşımı da oluşmaz
+    class JobTimeoutException(Exception):
+        """RQ iş süresi doldu."""
 
 log = logging.getLogger("visroom.worker.vision")
 
@@ -142,7 +149,10 @@ class Vision:
     def supplement_weak_frames(
         self, frames: list[tuple[Image.Image, list[str], list[Detection]]], *, imgsz: int | None = None,
     ) -> None:
-        """Eksik sınıfları karelerin kendi listelerine ekle. Her dedektörü tüm kareler için bir kez yükle."""
+        """Eksik sınıfları karelerin kendi listelerine ekle. Her dedektörü tüm kareler için bir kez yükle.
+        Dedektörler birbirinden yalıtılmıştır: biri bozuksa uyarı yazılır, belleği boşaltılır ve diğeri yine
+        çalışır. Hatalar en sonda çağırana bildirilir: worker taban tespitlerle devam eder, ölçüm aracı ise
+        eksik takviyeyle yanıltıcı sonuç üretmeden durur."""
         if not self.s.specialists_enabled:
             return
         notebook_frames = []
@@ -158,6 +168,7 @@ class Vision:
         if (notebook_frames or weak_frames) and self._detector is not None:
             self.unload_detector()
         size = self.s.detect_imgsz if imgsz is None else imgsz
+        errors: list[str] = []  # burada ve günlükte yalnızca metin: istisnanın izi modeli VRAM'de canlı tutar
         weights = self.s.notebook_specialist_weights
         if notebook_frames and _weights_available(weights):
             model = None
@@ -167,6 +178,11 @@ class Vision:
                     for det in _predict_detections(model, image, self.s.notebook_specialist_conf, size):
                         if det.prompt == "notebook":
                             dets.append(replace(det, prompt=nb_prompt))
+            except JobTimeoutException:
+                raise
+            except Exception as exc:
+                log.warning("Defter uzmanı çalışamadı, bu takviye atlanıyor:\n%s", traceback.format_exc())
+                errors.append(repr(exc))
             finally:
                 del model
                 _free_cuda()
@@ -184,10 +200,17 @@ class Vision:
                     for det in _predict_detections(model, image, self.s.weak_openvocab_conf, size):
                         if det.prompt in need_set:
                             dets.append(det)
+            except JobTimeoutException:
+                raise
+            except Exception as exc:
+                log.warning("Açık sözlüklü takviye modeli çalışamadı, bu takviye atlanıyor:\n%s", traceback.format_exc())
+                errors.append(repr(exc))
             finally:
                 pe_cache.clear()
                 del model
                 _free_cuda()
+        if errors:
+            raise RuntimeError("H2+ takviyesi tamamlanamadı: " + "; ".join(errors))
 
     # --- gömme (DINOv2): "benim termosum" eşleştirmesi ---
     def embed(self, crops: list[Image.Image]) -> list[list[float]]:
@@ -319,5 +342,10 @@ def scale_box(box: Box, factor: float) -> Box:
     )
 
 
-def crop(image: Image.Image, box: Box) -> Image.Image:
-    return image.crop((int(box.x1), int(box.y1), int(box.x2), int(box.y2)))
+def crop(image: Image.Image, box: Box) -> Image.Image | None:
+    """Kutuyu görüntü sınırına kırp. Geriye alan kalmazsa None: çağıran bu kutuyu atlamalı."""
+    x1, y1 = max(0, int(box.x1)), max(0, int(box.y1))
+    x2, y2 = min(image.width, int(box.x2)), min(image.height, int(box.y2))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return image.crop((x1, y1, x2, y2))

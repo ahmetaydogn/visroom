@@ -16,9 +16,12 @@ from .. import cloud_ai
 from ..config import get_settings
 from ..llm import strip_thinking
 from ..spatial import Box
-from .vision import resize_for_inference
+from ..textmatch import normalize
+from .vision import JobTimeoutException, resize_for_inference
 
 MAX_SIDE = 1024  # küçük modeller için yeterli; daha büyüğü yavaşlatır
+WIDE_STRIP_RATIO = 2.5  # daha geniş raf şeridi MAX_SIDE'a küçülünce sırt yazıları okunmaz olur
+STRIP_OVERLAP = 0.18    # komşu parçaların ortak payı: kesim yerindeki sırt en az bir parçada bütün kalsın
 log = logging.getLogger(__name__)
 
 
@@ -50,11 +53,9 @@ def question(item: str, anchor: str) -> str:
 
 def parse_answer(text: str) -> bool | None:
     """'Yes.' -> True, 'no' -> False, başka bir şey -> None (emin değiliz: kaydetme).
-    Düşünen model gelirse '<think>...</think>' kısmı atılır."""
-    words = strip_thinking(text).lower().split()
-    if not words:
-        return None
-    first = words[0].strip(".,!:;\"'")
+    Düşünen model gelirse '<think>...</think>' kısmı, sözcüğün başındaki ve sonundaki markdown süsleri atılır."""
+    words = (word.strip(".,!:;\"'*`_") for word in strip_thinking(text).lower().split())
+    first = next((word for word in words if word), None)
     if first in ("yes", "evet"):
         return True
     if first in ("no", "hayır", "hayir"):
@@ -184,6 +185,8 @@ def find_missing_items(
             result = parse_missing_items(text, items, anchors) if text else None
             if result is not None:
                 return result
+    except JobTimeoutException:
+        raise
     except Exception as exc:
         # İsteğe bağlı taramadaki bir hata diğer tespitlerin kaydını engellemesin.
         log.warning("Eksik eşya taraması başarısız oldu (%s)", type(exc).__name__)
@@ -214,6 +217,43 @@ def needs_vertical_rotation(image: Image.Image, min_ratio: float = 1.15) -> bool
     return gx / gy >= min_ratio
 
 
+def split_wide_strip(image: Image.Image, max_side: int = MAX_SIDE) -> list[Image.Image]:
+    """MAX_SIDE'a küçültülürken yazı kaybedecek geniş raf şeridini soldan sağa örtüşen 2-3 parçaya böl.
+    Genişliği zaten max_side içindeki veya dar şerit aynen döner: gereksiz bölme sırtları kesip VLM çağrısını artırır."""
+    ratio = image.width / max(image.height, 1)
+    if image.width <= max_side or ratio <= WIDE_STRIP_RATIO:
+        return [image]
+    count = 2 if ratio <= 2 * WIDE_STRIP_RATIO else 3
+    width = image.width / (count - (count - 1) * STRIP_OVERLAP)
+    starts = [i * width * (1 - STRIP_OVERLAP) for i in range(count)]
+    return [
+        image.crop((math.floor(x), 0, min(image.width, math.ceil(x + width)), image.height)) for x in starts
+    ]
+
+
+def merge_titles(parts: list[list[str]]) -> list[str]:
+    """Parçaların başlıklarını sırayla birleştir. Örtüşme payında ikinci kez okunan başlığı ele."""
+    merged: dict[str, str] = {}
+    for title in (title for titles in parts for title in titles):
+        merged.setdefault(" ".join(normalize(title).split()) or title, title)
+    return list(merged.values())
+
+
+def _spine_parts(image: Image.Image, box: Box, pad_frac: float, orientation: str) -> list[Image.Image]:
+    """Önce orijinal çözünürlükte böl, sonra her parçayı ayrı küçült: yazılar daha büyük kalır."""
+    strip = crop_region(image, box, pad_frac, max_side=0)
+    parts = split_wide_strip(strip) if orientation == "shelf" else [strip]
+    return [resize_for_inference(part, MAX_SIDE)[0] for part in parts]
+
+
+def has_vertical_spines(image: Image.Image, box: Box, pad_frac: float = 0.08) -> bool:
+    """Raf şeridinde döndürülerek okunan dikey sırt var mı? Varsa ikinci yönü denemek anlamlıdır."""
+    try:
+        return any(needs_vertical_rotation(part) for part in _spine_parts(image, box, pad_frac, "shelf"))
+    except ValueError:
+        return False
+
+
 def spine_question(orientation: str = "stack") -> str:
     order = (
         "Scan the entire shelf from TOP to BOTTOM and LEFT to RIGHT. Read vertical spines from LEFT to RIGHT."
@@ -226,18 +266,42 @@ def spine_question(orientation: str = "stack") -> str:
     )
 
 
+def _recover_titles(body: str) -> list[str] | None:
+    """Kapanış ayracı gelmeden kesilen dizinin tamamlanmış dizelerini kurtar, yarım kalan son dizeyi atla.
+    Kesilme dışındaki bozukluklarda (dize olmayan öğe, fazladan virgül) None."""
+    decoder = json.JSONDecoder()
+    titles: list[str] = []
+    rest = body[1:].lstrip()
+    while rest:
+        if not rest.startswith('"'):
+            return None
+        try:
+            title, end = decoder.raw_decode(rest)
+        except ValueError:
+            break
+        titles.append(title)
+        rest = rest[end:].lstrip()
+        if rest and not rest.startswith(","):
+            return None
+        rest = rest[1:].lstrip()
+    return [title for title in titles if title.strip()] or None
+
+
 def _parse_spines(text: str) -> list[str] | None:
     """None bozuk yanıttır, [] ise geçerli bir negatif sonuçtur."""
     if not isinstance(text, str):
         return None
     text = strip_thinking(text)
     start, end = text.find("["), text.rfind("]")
-    if start < 0 or end < start or "{" in text[:start] or "<think>" in text:
+    if start < 0 or "{" in text[:start] or "<think>" in text:
         return None
     try:
         titles = json.loads(text[start:end + 1])
     except ValueError:
-        return None
+        # num_predict sınırı yanıtı yarıda kesmiş olabilir. Sıcaklık 0 iken yeniden sormak aynı kesik yanıtı verir.
+        titles = _recover_titles(text[start:])
+        if titles is None:
+            return None
     if not all(isinstance(title, str) for title in titles):
         return None
     return [title.strip() for title in titles if title.strip()]
@@ -247,21 +311,7 @@ def parse_spine_list(text: str) -> list[str]:
     return _parse_spines(text) or []
 
 
-def read_book_spines(
-    image: Image.Image, box: Box, catalog: list[str], *, orientation: str = "stack",
-    pad_frac: float = 0.08, retries: int = 1,
-) -> list[str]:
-    """Yalnızca Vision boşaltıldıktan sonra çağrılır. Tam fotoğrafı asla yedek olarak gönderme."""
-    if not catalog:
-        return []
-    try:
-        cropped = crop_region(image, box, pad_frac)
-        if orientation == "shelf" and needs_vertical_rotation(cropped):
-            cropped = cropped.rotate(90, expand=True)
-        encoded = _encode(cropped)
-    except ValueError:
-        return []
-    prompt = spine_question(orientation)
+def _read_titles(encoded: str, prompt: str, retries: int) -> list[str]:
     for _ in range(retries + 1):
         text = _chat(encoded, prompt, 512, repeat_penalty=1.2)
         titles = _parse_spines(text) if text else None
@@ -269,3 +319,27 @@ def read_book_spines(
             return titles
     log.warning("Kitap sırtı okumasında VLM'den geçerli yanıt alınamadı")
     return []
+
+
+def read_book_spines(
+    image: Image.Image, box: Box, catalog: list[str], *, orientation: str = "stack",
+    pad_frac: float = 0.08, retries: int = 1, reverse: bool = False,
+) -> list[str]:
+    """Yalnızca Vision boşaltıldıktan sonra çağrılır. Tam fotoğrafı asla yedek olarak gönderme.
+    Dikey sırtlı raf şeridi saat yönünün tersine 90° döndürülür. `reverse`: yalnızca dikey sırtlı parçaları bu kez
+    saat yönünde döndürüp oku. VLM kataloğu görmediği için ikinci yöne eşleşmeye bakan çağıran karar verir."""
+    if not catalog:
+        return []
+    encoded = []
+    try:
+        for part in _spine_parts(image, box, pad_frac, orientation):
+            if orientation == "shelf" and needs_vertical_rotation(part):
+                part = part.rotate(-90 if reverse else 90, expand=True)
+            elif reverse:
+                continue  # yatay parça ilk okumada zaten bu haliyle gönderildi
+            encoded.append(_encode(part))
+    except ValueError:
+        return []
+    prompt = spine_question(orientation)
+    readings = [_read_titles(part, prompt, retries) for part in encoded]
+    return readings[0] if len(readings) == 1 else merge_titles(readings)

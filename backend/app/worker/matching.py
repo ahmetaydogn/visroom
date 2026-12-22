@@ -12,10 +12,12 @@ def cosine_distance(a: list[float], b: list[float]) -> float:
     return 1.0 - dot / (na * nb)
 
 
-def assign_greedy(costs: dict[tuple[int, int], float], max_cost: float) -> dict[int, int]:
+def assign_greedy(
+    costs: dict[tuple[int, int], float], max_cost: float, conflicts: dict[int, set[int]] | None = None,
+) -> dict[int, int]:
     """costs[(sol, sag)] -> en düşük maliyetliden başlayarak birebir eşleştir.
     Dönen: {sol: sag}. max_cost üstü eşleşmeler alınmaz. Eşit maliyette küçük (sol, sag) önce: sonuç giriş
-    sırasına bağlı değildir."""
+    sırasına bağlı değildir. conflicts[sag]: aynı fiziksel nesneye ait diğer sağ öğeler, birlikte tükenir."""
     used_left, used_right, out = set(), set(), {}
     for (left, right), cost in sorted(costs.items(), key=lambda kv: (kv[1], kv[0])):
         if cost > max_cost or left in used_left or right in used_right:
@@ -23,6 +25,7 @@ def assign_greedy(costs: dict[tuple[int, int], float], max_cost: float) -> dict[
         out[left] = right
         used_left.add(left)
         used_right.add(right)
+        used_right.update((conflicts or {}).get(right, ()))
     return out
 
 

@@ -58,7 +58,7 @@ def test_decode_audio_pcm(monkeypatch):
     run.assert_called_once_with(
         ["ffmpeg", "-nostdin", "-threads", "0", "-i", "ses kaydı.webm",
          "-f", "f32le", "-ac", "1", "-ar", "16000", "-"],
-        capture_output=True, check=False,
+        capture_output=True, check=False, timeout=speech.DECODE_TIMEOUT,
     )
     assert audio.dtype == np.float32
     np.testing.assert_array_equal(audio, samples)
@@ -178,7 +178,7 @@ def test_transcribe_cpu_skips_ollama(worker, monkeypatch):
     path, _, _, events = worker
     monkeypatch.setattr(speech, "_cuda_available", lambda: False)
     assert speech.transcribe_audio(path) == "Termosum nerede?"
-    assert events == ["lock", ("cpu", "int8"), "segments", "gc", "free", "unlock"]
+    assert events == [("cpu", "int8"), "segments", "gc", "free"]
 
 
 def test_transcribe_explicit_cuda_failure_no_retry(worker):

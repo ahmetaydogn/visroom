@@ -276,7 +276,7 @@ def test_evaluation_cropped_shelf_fallback(tmp_path, alternatives, expected):
         mock.call(mock.ANY, evaluation.SHELF_PROMPTS),
         mock.call(mock.ANY, evaluation.SHELF_PROMPTS, imgsz=640),
     ]
-    v.depth_map.assert_called_once()
+    v.depth_map.assert_not_called()  # worker yedeği derinlikten önce, derinliksiz seçer
 
 
 @pytest.mark.parametrize("draw", [True, False])
@@ -301,7 +301,7 @@ def test_evaluation_two_stages(tmp_path, monkeypatch, draw):
         v.unload.assert_called_once()
         v.unload_detector.assert_not_called()
         v.unload_depth.assert_not_called()
-        assert v.depth_map.call_count == 1
+        v.depth_map.assert_not_called()
         assert names == ["İrade Terbiyesi", "Devlet"]
         return next(answers)
 

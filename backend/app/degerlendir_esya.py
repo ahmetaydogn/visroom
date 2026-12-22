@@ -9,7 +9,8 @@ Klasör yapısı:
     referans/      eşyanın 1+ yakın fotoğrafı
     pozitif/       eşyanın göründüğü gerçek oda/masa fotoğrafları
     negatif_zor/   (isteğe bağlı) eşyanın OLMADIĞI, benzerlerinin olduğu fotoğraflar
---neg klasörlerine hiçbir şey yazılmaz. data/test1 ve data/test2 verilmemeli: bu araç eşik AYARLAR (bkz. CLAUDE.md).
+--neg klasörlerine hiçbir şey yazılmaz. Bu araç eşik AYARLAR: içinde veya üst dizinlerinden birinde _DOKUNMA.txt
+bulunan dokunulmamış test setleri reddedilir (bkz. CLAUDE.md).
 
 Çıktılar: esya_ozet.json ve esya_gorsel/ (ref_*.jpg kırpmalar, *_esya.jpg pozitifler, neg_*.jpg sert negatifler).
 "En yakın kutu" gerçekten eşya olmayabilir (eşya kaçırılıp yanındaki şişe seçilmiş olabilir): esya_gorsel/ gözle
@@ -30,7 +31,8 @@ from PIL import Image, ImageDraw, ImageOps
 
 from .config import get_settings
 from .gpulock import unload_ollama_if_loaded
-from .spatial import Box
+from .kesfet import guard_holdout_dir
+from .spatial import SAME_OBJECT_IOU, Box, box_iou
 from .textmatch import prompt_list
 from .worker import vision as vis_mod
 from .worker.matching import cosine_distance
@@ -38,9 +40,6 @@ from .worker.matching import cosine_distance
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
 OUTPUT_SUFFIXES = ("_sonuc", "_kesif", "_esya")  # araçların kendi çıktıları yeniden ölçülmesin
 DEFAULT_THRESHOLDS = [0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60]
-# Aynı nesne iki istemle ("bottle" + "thermos") iki kutu alabilir. En yakın kutuyla bu kadar örtüşen kutu
-# çeldirici değil, eşyanın kendisidir; negatif sayılırsa eşik haksız yere düşer.
-SAME_OBJECT_IOU = 0.5
 TOP_DANGEROUS = 5
 
 
@@ -139,13 +138,6 @@ def list_item_photos(folder: Path) -> list[Path]:
     )
 
 
-def box_iou(a: Box, b: Box) -> float:
-    iw = max(0.0, min(a.x2, b.x2) - max(a.x1, b.x1))
-    ih = max(0.0, min(a.y2, b.y2) - max(a.y1, b.y1))
-    inter = iw * ih
-    return inter / max(a.w * a.h + b.w * b.h - inter, 1e-6)
-
-
 # ----------------------------------------------------------------------------- GPU kısmı (ince)
 
 def _open(path: Path) -> Image.Image:
@@ -159,6 +151,8 @@ def evaluate_item(
     folder: Path, prompts: list[str], extra_neg_folders: Sequence[Path] = (), draw: bool = True
 ) -> dict:
     folder, extra = Path(folder), [Path(p) for p in extra_neg_folders]
+    for d in (folder, folder / "referans", folder / "pozitif", folder / "negatif_zor", *extra):
+        guard_holdout_dir(d)
     prompts = prompt_list(", ".join(prompts))
     if not prompts:
         raise ValueError("En az bir tespit istemi gerekli")
@@ -198,7 +192,7 @@ def evaluate_item(
                 continue
             orig = vis_mod.scale_box(d.box, 1.0 / scale)
             piece = vis_mod.crop(image, orig)
-            if piece.width and piece.height:
+            if piece is not None:
                 found.append((d, orig, piece))
         embs = v.embed([piece for _, _, piece in found])
         rows = sorted(
@@ -245,11 +239,18 @@ def evaluate_item(
             image = load(path)
             if image is None:
                 continue
-            # embed_reference() ile aynı: yalnızca eşyanın istemleri, en güvenli kutu, yoksa tüm görüntü.
+            # embed_reference() ile aynı: yalnızca eşyanın istemleri, aynı tespit boyutu ve kutu puanı, yoksa tüm
+            # görüntü. Farklı kırpılan referans, üretimde geçerli olmayan bir eşik önerirdi.
             work, scale = vis_mod.resize_for_inference(image, s.max_image_side)
-            dets = v.detect(work, prompts)
-            best = max(dets, key=lambda d: d.conf) if dets else None
-            target = vis_mod.crop(image, vis_mod.scale_box(best.box, 1.0 / scale)) if best else image
+            ref_imgsz = min(640, s.detect_imgsz)
+            dets = v.detect(work, prompts, imgsz=ref_imgsz)
+            if not dets and s.detect_imgsz != ref_imgsz:
+                dets = v.detect(work, prompts, imgsz=s.detect_imgsz)
+            box = vis_mod.select_reference_box(dets, work.size)
+            target = vis_mod.crop(image, vis_mod.scale_box(box, 1.0 / scale)) if box is not None else None
+            best = next(d for d in dets if d.box is box) if target is not None else None
+            if target is None:
+                target = image
             ref_embs.append(v.embed([target])[0])
             refs.append({
                 "foto": path.name,
@@ -283,6 +284,7 @@ def evaluate_item(
                     row["rol"], color, note = "pozitif", "lime", " EN YAKIN"
                     pos_dists.append(row["mesafe"])
                 elif box_iou(box, boxes[0]) >= SAME_OBJECT_IOU:
+                    # Çeldirici değil, eşyanın ikinci kutusu: negatif sayılırsa eşik haksız yere düşer.
                     row["rol"], color, note = "ayni_nesne", "orange", " AYNI NESNE"
                 else:
                     row["rol"], color, note = "celdirici", "red", ""
