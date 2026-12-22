@@ -31,10 +31,11 @@ class Place:
 
 
 def last_seen(session: Session, item_id: int) -> Place | None:
-    """Konumu bilinen en son kayıt. relation=None kayıtlar ("konumu belirsiz") önceki doğru konumu ezmesin."""
+    """Konumu bilinen en son kayıt. İlişkisi veya çapası olmayan ("konumu belirsiz") kayıtlar önceki
+    doğru konumu ezmesin."""
     s = session.scalars(
         select(Sighting)
-        .where(Sighting.item_id == item_id, Sighting.relation.is_not(None))
+        .where(Sighting.item_id == item_id, Sighting.relation.is_not(None), Sighting.anchor_id.is_not(None))
         .order_by(Sighting.seen_at.desc(), Sighting.id.desc())
         .limit(1)
     ).first()
@@ -62,7 +63,7 @@ def most_frequent(session: Session, item_id: int, limit: int = 3) -> list[Place]
     rows = session.execute(
         select(Sighting.anchor_id, Sighting.relation, Anchor.name, Sighting.detail, Sighting.seen_at)
         .outerjoin(Anchor, Anchor.id == Sighting.anchor_id)
-        .where(Sighting.item_id == item_id, Sighting.relation.is_not(None))
+        .where(Sighting.item_id == item_id, Sighting.relation.is_not(None), Sighting.anchor_id.is_not(None))
     ).all()
     groups: dict[tuple, dict] = {}
     for anchor_id, rel, name, detail, seen_at in rows:

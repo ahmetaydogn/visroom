@@ -69,8 +69,13 @@ def test_manual_sighting_invalid_relation_422(api):
     db.commit()
     r = client.post(f"/items/{item.id}/sightings", json={"room_id": room, "relation": "üstünde"})
     assert r.status_code == 422
+    # Çapasız konum da kaydedilmez.
     r = client.post(f"/items/{item.id}/sightings", json={"room_id": room, "relation": "on"})
-    assert r.status_code == 200 and r.json()["relation"] == "on"
+    assert r.status_code == 422 and "çapa" in r.json()["detail"] and "konum ilişkisi" in r.json()["detail"]
+    assert db.query(Sighting).count() == 0
+    desk = _anchor(client, room, "masa")
+    r = client.post(f"/items/{item.id}/sightings", json={"room_id": room, "anchor_id": desk, "relation": "on"})
+    assert r.status_code == 200 and r.json()["relation"] == "on" and r.json()["anchor_id"] == desk
 
 
 def test_manual_sighting_unknown_room_404(api):
@@ -159,6 +164,7 @@ def test_create_item_commit_failure_no_enqueue_and_photo_removed(api, monkeypatc
 def test_create_item_bad_upload_leaves_nothing(api):
     client, db, enqueue, tmp_path = api
     room = _room(client)
+    _anchor(client, room, "masa")
     r = client.post("/items", data={"name": "termos", "detector_prompt": "thermos", "room_id": room,
                                      "where": "masanın üstünde"},
                     files={"image": ("x.exe", b"MZ", "application/octet-stream")})
@@ -166,6 +172,19 @@ def test_create_item_bad_upload_leaves_nothing(api):
     db.rollback()
     assert db.query(Item).count() == 0 and db.query(Sighting).count() == 0
     enqueue.assert_not_called()
+
+
+def test_create_item_unknown_anchor_leaves_nothing(api):
+    client, db, enqueue, tmp_path = api
+    room = _room(client)
+    _anchor(client, room, "masa")
+    r = client.post("/items", data={"name": "termos", "detector_prompt": "thermos", "room_id": room,
+                                     "where": "kanepenin üstünde"}, files=_files())
+    assert r.status_code == 422 and "çapa veya konum ilişkisi" in r.json()["detail"]
+    db.rollback()
+    assert db.query(Item).count() == db.query(Sighting).count() == db.query(ItemReference).count() == 0
+    enqueue.assert_not_called()
+    assert _photo_count(tmp_path) == 0
 
 
 # --- kitap yığını ---

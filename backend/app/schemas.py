@@ -1,29 +1,66 @@
 from datetime import datetime
+from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints
 
 from .models import Relation
 
+# models.py sütun sınırları. PostgreSQL uzun değeri 500 ile reddetmeden önce 422 dönülür.
+ITEM_NAME_MAX = 200
+
+
+def _single_line(value: Any) -> Any:
+    """Adlar LLM'e giden olgu metnine girer. Satır sonu içeren bir ad oraya sahte olgu satırı ekleyebilir."""
+    if isinstance(value, str) and any(c in value for c in "\r\n\v\f\x85\u2028\u2029"):
+        raise ValueError("satır sonu karakteri içeremez")
+    return value
+
+
+def _max_item_name(value: str) -> str:
+    if len(value.strip()) > ITEM_NAME_MAX:
+        raise ValueError(f"en çok {ITEM_NAME_MAX} karakter olabilir")
+    return value
+
+
+def _alias_list(value: str) -> str:
+    for alias in value.split(","):
+        _max_item_name(alias)
+    return value
+
+
+# Satır sonu denetimi kırpmadan önce çalışır. "ad\n" sessizce "ad" olmaz.
+SingleLine = BeforeValidator(_single_line)
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120), SingleLine]
+ItemName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=ITEM_NAME_MAX), SingleLine]
+DetectorPrompt = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80), SingleLine]
+AliasList = Annotated[str, AfterValidator(_alias_list), SingleLine]  # virgülle ayrılmış takma adlar
+BookTitle = Annotated[str, AfterValidator(_max_item_name), SingleLine]  # boş başlığı create_stack 400 ile reddeder
+
 
 class RoomIn(BaseModel):
+    name: Name
+
+
+# Çıktı şemaları girdi şemalarından türemez: eski kayıtlar okunurken yeni kurallara takılmasın.
+class RoomOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
     name: str
 
 
-class RoomOut(RoomIn):
-    model_config = ConfigDict(from_attributes=True)
-    id: int
-
-
 class AnchorIn(BaseModel):
-    name: str              # "çalışma masası"
-    detector_prompt: str   # "desk" ya da eşanlamlılar: "desk, table"
-    shelf_levels: int | None = None
+    name: Name                       # "çalışma masası"
+    detector_prompt: DetectorPrompt  # "desk" ya da eşanlamlılar: "desk, table"
+    shelf_levels: int | None = Field(default=None, ge=1)
 
 
-class AnchorOut(AnchorIn):
+class AnchorOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
     room_id: int
+    name: str
+    detector_prompt: str
+    shelf_levels: int | None = None
 
 
 class ItemOut(BaseModel):
@@ -50,12 +87,12 @@ class ManualSightingIn(BaseModel):
     text: str | None = None          # "çalışma masamın üstünde"
     anchor_id: int | None = None
     relation: Relation | None = None  # on / under / next_to / inside / near; başka metin 422 döner
-    shelf_level: int | None = None
+    shelf_level: int | None = Field(default=None, ge=1)
 
 
 class StackIn(BaseModel):
-    name: str
-    titles: list[str]                # üstten alta: 1. en üstteki kitap
+    name: Name
+    titles: list[BookTitle]          # üstten alta: 1. en üstteki kitap
     room_id: int | None = None
     where: str | None = None         # "kitaplığın en alt rafında"
 

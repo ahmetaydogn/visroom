@@ -72,16 +72,16 @@ def cleanup_old_media(
         expired = obs.status != "queued" and _utc(obs.created_at) < cutoff
         collect(obs.image_path, obs if expired else None)
 
-    # last_seen ile aynı sıra. Kanıtsız bir sesli not da son konum olabilir.
+    # last_seen ile aynı sıra ve koşul (relation ve anchor_id birlikte dolu). Kanıtsız bir sesli not da son konum olabilir.
     sightings = (
         select(Sighting)
-        .options(load_only(Sighting.item_id, Sighting.observation_id, Sighting.relation,
-                           Sighting.seen_at, Sighting.evidence_path))
+        .options(load_only(Sighting.item_id, Sighting.observation_id, Sighting.anchor_id,
+                           Sighting.relation, Sighting.seen_at, Sighting.evidence_path))
         .order_by(Sighting.item_id, Sighting.seen_at.desc(), Sighting.id.desc())
     )
     located: set[int] = set()
     for sg in session.scalars(sightings):
-        latest = sg.relation is not None and sg.item_id not in located
+        latest = sg.relation is not None and sg.anchor_id is not None and sg.item_id not in located
         if latest:
             located.add(sg.item_id)
         expired = not latest and sg.observation_id not in queued and _utc(sg.seen_at) < cutoff

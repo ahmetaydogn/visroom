@@ -40,8 +40,8 @@ def _observation(path, status="done", created_at=OLD):
     return Observation(source=ObservationSource.photo, image_path=str(path), status=status, created_at=created_at)
 
 
-def _sighting(obs, item, path, seen_at=OLD, relation=Relation.on):
-    return Sighting(observation_id=obs.id, item=item, relation=relation, seen_at=seen_at,
+def _sighting(obs, item, path, seen_at=OLD, relation=Relation.on, anchor=None):
+    return Sighting(observation_id=obs.id, item=item, anchor=anchor, relation=relation, seen_at=seen_at,
                     evidence_path=str(path) if path else None)
 
 
@@ -212,10 +212,11 @@ def test_retention_preserves_history_and_last_known_positions(db_session, root, 
     db_session.flush()
     phone = Item(name="telefon", detector_prompt="phone")
     cup = Item(name="kupa", detector_prompt="cup")
-    expired = _sighting(obs, phone, old)
+    desk = Anchor(room=Room(name="oda"), name="masa", detector_prompt="desk")
+    expired = _sighting(obs, phone, old, anchor=desk)
     # Eşit zamanda büyük kimlik kazanır. Daha yeni belirsiz konum bu kaydı gölgelememeli.
-    last = _sighting(obs, phone, latest)
-    other = _sighting(obs, cup, second)
+    last = _sighting(obs, phone, latest, anchor=desk)
+    other = _sighting(obs, cup, second, anchor=desk)
     db_session.add_all([expired, last, other, _sighting(obs, phone, None, NOW, None)])
     db_session.commit()
     db_session.expire_all()  # SQLite'tan saat dilimsiz yükle.
@@ -246,13 +247,14 @@ def test_shared_protected_paths_and_cutoff(db_session, root):
     db_session.add_all(observations)
     db_session.flush()
     item = Item(name="kalem", detector_prompt="pen")
+    desk = Anchor(room=Room(name="oda"), name="masa", detector_prompt="desk")
     db_session.add_all([
         ItemReference(item=item, image_path=str(ref)),
         _observation(root / "references" / ".." / queued.name, "queued"),
         _observation(boundary, created_at=CUTOFF),
-        _sighting(observations[0], item, queued),
+        _sighting(observations[0], item, queued, anchor=desk),
         _sighting(observations[0], item, recent, CUTOFF, None),
-        _sighting(observations[0], item, latest),
+        _sighting(observations[0], item, latest, anchor=desk),
     ])
     db_session.commit()
     report = cleanup_old_media(db_session, media_dir=root, retention_days=30, now=NOW.replace(tzinfo=None))
@@ -267,8 +269,9 @@ def test_shared_expired_file_counted_once_after_note_without_evidence(db_session
     db_session.add(obs)
     db_session.flush()
     item = Item(name="çanta", detector_prompt="bag")
-    sg = _sighting(obs, item, path)
-    db_session.add_all([sg, _sighting(obs, item, None, NOW)])
+    desk = Anchor(room=Room(name="oda"), name="masa", detector_prompt="desk")
+    sg = _sighting(obs, item, path, anchor=desk)
+    db_session.add_all([sg, _sighting(obs, item, None, NOW, anchor=desk)])
     db_session.commit()
     report = cleanup_old_media(db_session, media_dir=root, retention_days=30, now=NOW)
     assert report == CleanupReport(files=1, total_bytes=3, observations=1, sightings=1)
@@ -282,11 +285,31 @@ def test_retention_excludes_outside_media(db_session, root, outside_path):
     db_session.add(obs)
     db_session.flush()
     item = Item(name="anahtar", detector_prompt="key")
-    sg = _sighting(obs, item, outside_path)
-    db_session.add_all([sg, _sighting(obs, item, None, NOW)])
+    desk = Anchor(room=Room(name="oda"), name="masa", detector_prompt="desk")
+    sg = _sighting(obs, item, outside_path, anchor=desk)
+    db_session.add_all([sg, _sighting(obs, item, None, NOW, anchor=desk)])
     db_session.commit()
     assert cleanup_old_media(db_session, media_dir=root, retention_days=30, now=NOW) == CleanupReport()
     assert outside_path.exists() and obs.image_path == sg.evidence_path == str(outside_path)
+
+
+def test_retention_ignores_legacy_anchorless_sighting_when_protecting_latest(db_session, root):
+    """Daha yeni ama çapasız eski bir kayıt, gerçek son konumun kanıt fotoğrafını sildirmemeli."""
+    real_latest = _file(root / "evidence" / "gercek_son.jpg", b"12345")
+    legacy_old = _file(root / "evidence" / "capasiz.jpg", b"99")
+    obs = _observation(root / "oda.jpg")
+    db_session.add(obs)
+    db_session.flush()
+    item = Item(name="telefon", detector_prompt="phone")
+    desk = Anchor(room=Room(name="oda"), name="masa", detector_prompt="desk")
+    good = _sighting(obs, item, real_latest, seen_at=OLD - timedelta(days=1), anchor=desk)
+    legacy = _sighting(obs, item, legacy_old, seen_at=OLD, relation=Relation.on, anchor=None)
+    db_session.add_all([good, legacy])
+    db_session.commit()
+    report = cleanup_old_media(db_session, media_dir=root, retention_days=30, now=NOW)
+    assert report == CleanupReport(files=1, total_bytes=2, observations=0, sightings=1)
+    assert real_latest.exists() and not legacy_old.exists()
+    assert whereabouts.last_seen(db_session, item.id).evidence_path == str(real_latest)
 
 
 def test_retention_skips_unverified_paths_and_keeps_locked_file(db_session, root, monkeypatch):

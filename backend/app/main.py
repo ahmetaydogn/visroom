@@ -4,6 +4,7 @@ import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Annotated
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response
@@ -20,11 +21,12 @@ from .models import (
     Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Room, Sighting, Stack, StackMember,
 )
 from .schemas import (
-    AnchorIn, AnchorOut, AskIn, AskOut, ItemOut, ItemReferenceOut, ManualSightingIn, ObservationOut, PlaceOut, RoomIn,
-    RoomOut, StackIn, StackOut, VoiceAskOut, VoiceNoteOut, WhereaboutsOut, reference_image_url,
+    AliasList, AnchorIn, AnchorOut, AskIn, AskOut, DetectorPrompt, ItemName, ItemOut, ItemReferenceOut,
+    ManualSightingIn, ObservationOut, PlaceOut, RoomIn, RoomOut, StackIn, StackOut, VoiceAskOut, VoiceNoteOut,
+    WhereaboutsOut, reference_image_url,
 )
 from .spatial import describe
-from .textmatch import find_items, first_mention, normalize, parse_relation, parse_shelf_level, tokens
+from .textmatch import find_items, name_key, parse_placement, parse_relation, parse_shelf_level
 from .whereabouts import last_seen, most_frequent
 
 @asynccontextmanager
@@ -121,7 +123,7 @@ def _voice_prompt(db: Session, max_chars: int = 400) -> str | None:
     prompt = ""
     for raw in names():
         name = " ".join(raw.split())
-        key = " ".join(normalize(name).split())
+        key = name_key(name)
         if not key or key in seen:
             continue
         candidate = f"{prompt}, {name}" if prompt else name
@@ -186,9 +188,10 @@ def list_anchors(room_id: int, db: Session = Depends(get_session)):
 # --- eşyalar ---
 @app.post("/items", response_model=ItemOut)
 def create_item(
-    name: str = Form(...),
-    detector_prompt: str = Form(...),
-    aliases: str = Form(""),
+    # "name: ItemName = Form(...)" yazımında FastAPI, ItemName'in doğrulayıcılarını sessizce atlar.
+    name: Annotated[ItemName, Form()],
+    detector_prompt: Annotated[DetectorPrompt, Form()],
+    aliases: Annotated[AliasList, Form()] = "",
     image: UploadFile | None = File(None),
     room_id: int | None = Form(None),
     where: str | None = Form(None),
@@ -196,12 +199,13 @@ def create_item(
 ):
     """'Bu benim termosum, çalışma masamın üstünde': ad + referans foto + isteğe bağlı konum cümlesi.
     detector_prompt virgülle birden çok istem alabilir: "thermos, bottle".
-    Hepsi tek commit'te yazılır: konum (ör. olmayan oda → 404) ya da fotoğraf (400/413) hatalıysa yarım kayıt
-    kalmaz. Gömme işi ancak commit başarılı olunca kuyruğa atılır."""
-    item = Item(name=name, detector_prompt=detector_prompt, aliases=[a.strip() for a in aliases.split(",") if a.strip()])
+    Hepsi tek commit'te yazılır: konum (olmayan oda → 404, anlaşılmayan cümle → 422) ya da fotoğraf (400/413)
+    hatalıysa yarım kayıt kalmaz. Gömme işi ancak commit başarılı olunca kuyruğa atılır."""
+    alias_names = [a.strip() for a in aliases.split(",") if a.strip()]
+    item = Item(name=name, detector_prompt=detector_prompt, aliases=alias_names)
     db.add(item)
     db.flush()
-    if where and room_id:
+    if where and room_id is not None:
         _manual_sighting(db, item.id, ManualSightingIn(room_id=room_id, text=where))
     ref = None
     if image is not None:
@@ -292,41 +296,56 @@ def _manual_sighting(
     db: Session, item_id: int, body: ManualSightingIn, stack_detail: dict | None = None, *,
     source: ObservationSource = ObservationSource.manual,
 ) -> Sighting:
-    """Elle veya sesle bildirilen konumu hazırla. İşlemi çağıran tamamlar. Oda yoksa 404."""
+    """Elle veya sesle bildirilen konumu hazırla. İşlemi çağıran tamamlar. Oda veya çapa yoksa 404.
+    Çapası ya da ilişkisi belirsiz konum hiç yazılmaz (422): yanlış konum, konum olmamasından kötüdür.
+    Açıkça verilen anchor_id ve relation cümleden önceliklidir."""
     if db.get(Room, body.room_id) is None:
         raise HTTPException(404, "oda yok")
-    anchor_id, relation = body.anchor_id, body.relation
-    found: list[int] = []
-    if body.text:
-        anchors = db.scalars(select(Anchor).where(Anchor.room_id == body.room_id)).all()
-        found = find_items(body.text, [(a.id, [a.name]) for a in anchors])
-        anchor_id = anchor_id or (found[0] if found else None)
-        relation = relation or parse_relation(body.text)
+    anchor: Anchor | None = None
+    if body.anchor_id is not None:
+        anchor = db.get(Anchor, body.anchor_id)
+        if anchor is None:
+            raise HTTPException(404, "çapa yok")
+        if anchor.room_id != body.room_id:
+            raise HTTPException(422, "çapa bu odaya ait değil")
+
+    relation: str | None = body.relation
     detail = dict(stack_detail or {})
-    # "Yanında", "YANINDA" da sayılır; "Ayan" gibi içinde "yan" geçen adlar sayılmaz.
-    if body.text and len(found) > 1:
-        names = {a.id: a.name for a in anchors}
-        words = tokens(body.text)
-        has_neighbors = any(t.startswith("yan") for t in words)
-        if source == ObservationSource.voice:
-            # Tek bir "masa" sözü hem çalışma hem yemek masasına uyabilir. Kayıt sırası karar vermesin.
-            mentions = {first_mention(words, [names[i]]) for i in found}
-            if not has_neighbors or len(mentions) != len(found):
-                anchor_id = None
-        if has_neighbors and anchor_id is not None:
-            detail["neighbors"] = [names[i] for i in found if i != anchor_id]
+    if body.text:
+        anchors = db.scalars(select(Anchor).where(Anchor.room_id == body.room_id).order_by(Anchor.id)).all()
+        if anchor is not None:  # Seçilen çapanın adaşları cümleyi belirsizleştirmesin.
+            anchors = [a for a in anchors if a.id == anchor.id or name_key(a.name) != name_key(anchor.name)]
+        item = db.get(Item, item_id)
+        placement = parse_placement(
+            body.text, [(a.id, a.name) for a in anchors], item_names=[item.name, *(item.aliases or [])],
+        )
+        if placement is not None and (anchor is None or anchor.id == placement.anchor_id):
+            anchor = db.get(Anchor, placement.anchor_id)
+            relation = relation or placement.relation
+            if placement.neighbors:
+                detail["neighbors"] = placement.neighbors
+        elif anchor is not None and relation is None:
+            # "üstünde" seçilen çapaya aittir. Cümlede bir çapa adı geçiyorsa ilişki başkasının olabilir.
+            if not find_items(body.text, [(a.id, [a.name]) for a in anchors], min_score=1.0):
+                relation = parse_relation(body.text)
+    if anchor is None or relation is None:
+        if body.text:
+            raise HTTPException(422, f"cümlede çapa veya konum ilişkisi anlaşılamadı: {body.text}")
+        raise HTTPException(422, "çapa ve konum ilişkisi birlikte verilmeli")
+
     shelf = body.shelf_level
-    if shelf is None and body.text:
-        anchor = db.get(Anchor, anchor_id) if anchor_id else None
-        shelf = parse_shelf_level(body.text, anchor.shelf_levels if anchor else None)
-    if shelf:
+    if shelf is not None and anchor.shelf_levels and shelf > anchor.shelf_levels:
+        raise HTTPException(422, f"raf katı en çok {anchor.shelf_levels} olabilir: {anchor.name}")
+    if shelf is None and body.text and relation == Relation.inside:
+        shelf = parse_shelf_level(body.text, anchor.shelf_levels)
+    if shelf is not None:
         detail["shelf_level"] = shelf
     obs = Observation(room_id=body.room_id, source=source, status="done")
     db.add(obs)
     db.flush()
     sg = Sighting(
-        item_id=item_id, observation_id=obs.id, anchor_id=anchor_id,
-        relation=Relation(relation) if relation else None, detail=detail, confidence=1.0,
+        item_id=item_id, observation_id=obs.id, anchor_id=anchor.id, relation=Relation(relation),
+        detail=detail, confidence=1.0,
     )
     db.add(sg)
     return sg
@@ -358,29 +377,32 @@ def whereabouts(item_id: int, db: Session = Depends(get_session)):
 @app.post("/stacks", response_model=StackOut)
 def create_stack(body: StackIn, db: Session = Depends(get_session)):
     """Kitap yığını. Boş başlık ya da aynı kitap iki kez geçerse 400 (StackMember birincil anahtarı çakışırdı → 500).
-    Tekrar kontrolü textmatch.normalize ile: Türkçe 'İ/ı' (İnce Memed / ince memed) aynı sayılır.
-    'where' verilip oda yoksa _manual_sighting 404 döner; tek commit olduğundan yarım yığın kalmaz."""
+    Tekrar kontrolü ve kayıtlı kitap araması name_key ile: 'İnce Memed' ve ' ince memed ' aynı kitaptır.
+    'where' verilip oda yoksa 404, konum anlaşılmazsa 422 döner; tek commit olduğundan yarım yığın kalmaz."""
     seen: set[str] = set()
     for title in body.titles:
-        key = " ".join(normalize(title).split())
+        key = name_key(title)
         if not key:
             raise HTTPException(400, "yığında boş kitap başlığı var")
         if key in seen:
             raise HTTPException(400, f"yığında aynı kitap birden çok kez geçiyor: {title.strip()}")
         seen.add(key)
+    known: dict[str, Item] = {}
+    for it in db.scalars(select(Item).order_by(Item.id)):
+        known.setdefault(name_key(it.name), it)
     stack = Stack(name=body.name)
     db.add(stack)
     db.flush()
     ids = []
     for pos, title in enumerate(body.titles, start=1):
-        item = db.scalars(select(Item).where(Item.name == title)).first()
-        if not item:
-            item = Item(name=title, detector_prompt="book", aliases=[])
+        item = known.get(name_key(title))
+        if item is None:
+            item = Item(name=title.strip(), detector_prompt="book", aliases=[])
             db.add(item)
             db.flush()
         db.add(StackMember(stack_id=stack.id, item_id=item.id, position=pos))
         ids.append(item.id)
-        if body.where and body.room_id:
+        if body.where and body.room_id is not None:
             sg = _manual_sighting(
                 db, item.id, ManualSightingIn(room_id=body.room_id, text=body.where),
                 stack_detail={"stack_position": pos, "stack_size": len(body.titles)},
@@ -476,12 +498,12 @@ def voice_ask(audio: UploadFile = File(...), db: Session = Depends(get_session))
 
 def _infer_voice_room(db: Session, transcript: str) -> int:
     rooms = db.scalars(select(Room)).all()
-    matched_rooms = find_items(transcript, [(r.id, [r.name]) for r in rooms])
+    matched_rooms = find_items(transcript, [(r.id, [r.name]) for r in rooms], min_score=1.0, longest=True)
     if len(matched_rooms) == 1:
         return matched_rooms[0]
 
     anchors = db.scalars(select(Anchor)).all()
-    matched_anchors = find_items(transcript, [(a.id, [a.name]) for a in anchors])
+    matched_anchors = find_items(transcript, [(a.id, [a.name]) for a in anchors], min_score=1.0, longest=True)
     room_ids = {a.room_id for a in anchors if a.id in matched_anchors}
     if len(room_ids) == 1:
         return room_ids.pop()
@@ -495,8 +517,19 @@ def voice_note(
     audio: UploadFile = File(...), room_id: int | None = Form(None), db: Session = Depends(get_session),
 ):
     transcript = _transcribe_upload(audio, db)
+    # Çapa sözcükleri eşya aramasına girmez: "Anahtar masanın üstünde" "masa lambası"na yazılmasın.
+    # Farklı odalardaki adaş çapalar bu aşamada tek sayılır. Asıl çapayı oda belli olunca _manual_sighting seçer.
+    anchors = select(Anchor).order_by(Anchor.id)
+    if room_id is not None:
+        anchors = anchors.where(Anchor.room_id == room_id)
+    anchor_names = {name_key(a.name): (a.id, a.name) for a in db.scalars(anchors)}
+    placement = parse_placement(transcript, list(anchor_names.values()))
     items = db.scalars(select(Item)).all()
-    matched_items = find_items(transcript, [(it.id, [it.name, *it.aliases]) for it in items])
+    # Yazma yolunda adın tamamı geçmeli. Kısmi eşleşme yalnızca /ask içindir.
+    matched_items = find_items(
+        transcript, [(it.id, [it.name, *(it.aliases or [])]) for it in items], min_score=1.0,
+        exclude=placement.anchor_tokens if placement else (), longest=True,
+    )
     if not matched_items:
         raise HTTPException(422, f"seste kayıtlı bir eşya bulunamadı: {transcript}")
     if len(matched_items) > 1:
@@ -508,9 +541,6 @@ def voice_note(
     sg = _manual_sighting(
         db, item.id, ManualSightingIn(room_id=resolved_room_id, text=transcript), source=ObservationSource.voice,
     )
-    if sg.anchor_id is None or sg.relation is None:
-        db.rollback()
-        raise HTTPException(422, f"cümlede çapa veya konum ilişkisi anlaşılamadı: {transcript}")
     db.commit()
     anchor = db.get(Anchor, sg.anchor_id)
     return VoiceNoteOut(

@@ -72,6 +72,25 @@ def test_last_seen_only_uncertain_is_none(db_session):
     assert last_seen(db_session, item.id) is None
 
 
+def test_legacy_rows_without_anchor_are_ignored(db_session):
+    """Çapası olmayan eski 'on' kayıtları doğru konumu gölgelemez, en sık yerlere 'konumu belirsiz' diye girmez."""
+    item, desk, _, add = _seed(db_session)
+    add(1, desk, Relation.on)
+    for day in (2, 3, 4):
+        add(day, None, Relation.on)
+    db_session.commit()
+    place = last_seen(db_session, item.id)
+    assert (place.anchor_id, place.seen_at.day) == (desk.id, 1)
+    assert [(p.text, p.count) for p in most_frequent(db_session, item.id)] == [("çalışma masası üstünde", 1)]
+
+
+def test_only_legacy_rows_without_anchor_means_never_seen(db_session):
+    item, _, _, add = _seed(db_session)
+    add(1, None, Relation.on)
+    db_session.commit()
+    assert last_seen(db_session, item.id) is None and most_frequent(db_session, item.id) == []
+
+
 def test_most_frequent_groups_by_shelf_level_and_skips_uncertain(db_session):
     """O4: raf katı gruplamaya ve metne girer; relation=None kayıtlar sayılmaz."""
     item, desk, shelf, add = _seed(db_session)

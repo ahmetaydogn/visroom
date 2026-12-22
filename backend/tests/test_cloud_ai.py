@@ -20,8 +20,9 @@ MODEL = "deepseek/deepseek-v4.1-flash-1214"
 BASE = "https://openrouter.ai/api/v1"
 
 
+# conftest.py'deki isolate_settings ile aynı adı taşımamalı, yoksa .env yalıtımı bu dosyada çalışmaz.
 @pytest.fixture(autouse=True)
-def isolate_settings(monkeypatch):
+def clear_cloud_env(monkeypatch):
     for name in Settings.model_fields:
         if name.startswith("cloud_") or name in {"llm_provider", "vlm_provider", "ollama_url"}:
             monkeypatch.delenv(name.upper(), raising=False)
@@ -49,6 +50,13 @@ def test_defaults_are_local():
     assert s.cloud_llm_model == s.cloud_vlm_model == MODEL
     assert s.cloud_reasoning_effort == "none"
     assert s.cloud_app_title == "Visroom"
+
+
+def test_env_file_is_isolated(monkeypatch, tmp_path):
+    (tmp_path / ".env").write_text("CLOUD_LLM_MODEL=disaridan\nWHISPER_MODEL=disaridan\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    s = Settings()  # _env_file verilmeden de çalışma klasöründeki .env okunmamalı
+    assert s.cloud_llm_model == MODEL and s.whisper_model == "medium"
 
 
 def test_invalid_cloud_reasoning_effort():
