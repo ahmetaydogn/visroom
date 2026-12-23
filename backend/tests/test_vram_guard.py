@@ -201,6 +201,8 @@ def test_free_cuda_skips_empty_cache_without_cuda():
 # --- Ollama boşaltma ---
 
 class FakeHttp:
+    """Boşaltma isteği başarılı olan model `/api/ps` listesinden düşer."""
+
     def __init__(self, ps_json=None, ps_exc=None, post_exc=None):
         self.ps_json, self.ps_exc, self.post_exc = ps_json, ps_exc, post_exc
         self.gets, self.posts = [], []
@@ -217,6 +219,7 @@ class FakeHttp:
         self.posts.append((url, json))
         if self.post_exc:
             raise self.post_exc
+        self.ps_json = {"models": [m for m in self.ps_json["models"] if m["name"] != json["model"]]}
         return httpx.Response(200, json={"done": True}, request=httpx.Request("POST", url))
 
 
@@ -270,7 +273,8 @@ def test_gpu_lock_acquires_and_releases():
     with gpu_lock(timeout=60, blocking_timeout=5, client=client):
         lock.acquire.assert_called_once()
         lock.release.assert_not_called()
-    client.lock.assert_called_once_with(LOCK_NAME, timeout=60, blocking_timeout=5)
+    # Jeton iş parçacığına özel kalırsa yenileme iş parçacığı kilidi uzatamaz.
+    client.lock.assert_called_once_with(LOCK_NAME, timeout=60, blocking_timeout=5, thread_local=False)
     lock.release.assert_called_once()
 
 
@@ -380,7 +384,7 @@ def test_embed_reference_stages(fake_pipeline, tmp_path, imgsz, sizes):
 
 # --- llm.answer ---
 
-def test_llm_answer_broken_json_falls_back(monkeypatch):
+def test_llm_answer_broken_json_falls_back(monkeypatch, ollama_post):
     item = types.SimpleNamespace(id=1, name="termos", aliases=[])
     session = mock.Mock()
     session.scalars.return_value.all.return_value = [item]
@@ -391,14 +395,14 @@ def test_llm_answer_broken_json_falls_back(monkeypatch):
     def broken_post(url, **kw):
         return httpx.Response(200, content=b"<html>bozuk", request=httpx.Request("POST", url))
 
-    monkeypatch.setattr(llm.httpx, "post", broken_post)
+    ollama_post.side_effect = broken_post
     out = llm.answer(session, "Termosum nerede?")
     assert out["items"] == [1]
     assert "LLM'e ulaşılamadı" in out["answer"]
     assert "termos: masanın üstünde" in out["answer"]
 
 
-def test_llm_answer_holds_gpu_lock_without_keep_alive(monkeypatch):
+def test_llm_answer_holds_gpu_lock_without_keep_alive(monkeypatch, ollama_post):
     item = types.SimpleNamespace(id=1, name="termos", aliases=[])
     session = mock.Mock()
     session.scalars.return_value.all.return_value = [item]
@@ -418,7 +422,7 @@ def test_llm_answer_holds_gpu_lock_without_keep_alive(monkeypatch):
         return httpx.Response(200, json={"message": {"content": "Termosun masada."}}, request=httpx.Request("POST", url))
 
     monkeypatch.setattr(llm, "gpu_lock", fake_lock)
-    monkeypatch.setattr(llm.httpx, "post", post)
+    ollama_post.side_effect = post
     assert llm.answer(session, "Termosum nerede?")["answer"] == "Termosun masada."
     assert events == ["al", "post", "bırak"]
 
@@ -448,11 +452,11 @@ def test_vlm_parse_answer_strips_thinking(text, expected):
     assert vlm.parse_answer(text) is expected
 
 
-def test_vlm_ask_once_broken_json_returns_none(monkeypatch):
+def test_vlm_ask_once_broken_json_returns_none(ollama_post):
     def broken_post(url, **kw):
         return httpx.Response(200, content=b"bozuk", request=httpx.Request("POST", url))
 
-    monkeypatch.setattr(vlm.httpx, "post", broken_post)
+    ollama_post.side_effect = broken_post
     assert vlm._ask_once(Image.new("RGB", (20, 20)), Box(2, 2, 10, 10), "cup", "desk") is None
 
 

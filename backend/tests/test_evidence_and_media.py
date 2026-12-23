@@ -301,7 +301,7 @@ class TestMediaAPI:
         response = await client.post(f"/items/{item.id}/references", files={"image": ("bozuk.jpg", b"bozuk")})
         assert (await client.get(response.json()["image_url"])).status_code == 404
 
-    async def test_whereabouts_observation_and_questions(self, scene, client, db_session, root, monkeypatch):
+    async def test_whereabouts_observation_and_questions(self, scene, client, db_session, root, monkeypatch, ollama_post):
         obs, desk, item, phone = scene
         path = media.save_evidence_image(
             Image.new("RGB", (1200, 600)), [10, 20, 100, 200], media_dir=root, obs_id=obs.id, item_id=item.id,
@@ -325,14 +325,14 @@ class TestMediaAPI:
         assert row["sighting_id"] == sg.id and row["evidence_url"] == url
         assert row["text"] == last["text"] == "masa üstünde"
         question = "Termos ve telefon nerede?"
-        monkeypatch.setattr(llm, "gpu_lock", nullcontext)
-        post = Mock()
+        monkeypatch.setattr(llm, "gpu_lock", lambda **kwargs: nullcontext())
+        post = ollama_post
         post.return_value.json.return_value = {"message": {"content": "İkisi de masada."}}
-        monkeypatch.setattr(llm.httpx, "post", post)
         monkeypatch.setattr(jobs, "run_transcription", Mock(return_value=question))
         answer = (await client.post("/ask", json={"question": question})).json()
         voice = (await client.post("/voice/ask", files={"audio": ("soru.wav", b"ses")})).json()
-        assert voice == {**answer, "transcript": question}
+        assert voice == {**answer, "transcript": question} and answer["answer"] == "İkisi de masada."
+        assert post.call_count == 2
         first, second = answer["evidences"]
         assert first == {
             "item_id": item.id, "item_name": item.name, "text": last["text"], "seen_at": last["seen_at"],

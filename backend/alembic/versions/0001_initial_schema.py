@@ -4,14 +4,13 @@ from alembic import op
 from pgvector.sqlalchemy import Vector
 import sqlalchemy as sa
 
-from app.models import EMBED_DIM
-
 revision = "0001_initial"
 down_revision = None
 branch_labels = None
 depends_on = None
 
-# Sonraki model değişiklikleri ilk sürümün enum değerlerini değiştirmesin.
+# Sonraki model ve ayar değişiklikleri ilk sürümün vektör boyutunu ve enum değerlerini değiştirmesin.
+INITIAL_EMBED_DIM = 384
 observation_source = sa.Enum("photo", "video", "voice", "manual", name="observationsource")
 relation = sa.Enum("on", "under", "next_to", "inside", "near", name="relation")
 
@@ -33,7 +32,7 @@ def upgrade() -> None:
         sa.Column("name", sa.String(120), nullable=False),
         sa.Column("detector_prompt", sa.String(80), nullable=False),
         sa.Column("shelf_levels", sa.Integer),
-        sa.Column("embedding", Vector(EMBED_DIM)),
+        sa.Column("embedding", Vector(INITIAL_EMBED_DIM)),
     )
     op.create_table(
         "items",
@@ -48,7 +47,7 @@ def upgrade() -> None:
         sa.Column("id", sa.Integer, primary_key=True),
         sa.Column("item_id", sa.Integer, sa.ForeignKey("items.id"), nullable=False),
         sa.Column("image_path", sa.String(500), nullable=False),
-        sa.Column("embedding", Vector(EMBED_DIM)),
+        sa.Column("embedding", Vector(INITIAL_EMBED_DIM)),
     )
     op.create_table(
         "stacks",

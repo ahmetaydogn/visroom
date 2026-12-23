@@ -214,7 +214,7 @@ def queued_job(monkeypatch):
     monkeypatch.setattr(jobs, "Queue", queue)
     yield job
     redis.from_url.assert_called_once_with(jobs.get_settings().redis_url, socket_connect_timeout=2, socket_timeout=5)
-    queue.assert_called_once_with(jobs.QUEUE_NAME, connection=conn)
+    queue.assert_called_once_with(jobs.VOICE_QUEUE, connection=conn)
     queue.return_value.enqueue.assert_called_once()
     conn.close.assert_called_once_with()
 
@@ -243,6 +243,7 @@ def test_job_timeout(queued_job):
     with pytest.raises(TimeoutError, match="ses işleme zaman aşımına uğradı"):
         jobs.run_transcription("ses.wav", timeout=0)
     queued_job.refresh.assert_not_called()
+    queued_job.cancel.assert_called_once_with()
 
 
 def test_job_redis_failure(queued_job):
@@ -321,13 +322,13 @@ class TestVoiceAPI:
 
         result = {"answer": "Masada.", "items": [1], "facts": "termos masa üstünde"}
 
-        def answer(db, question):
-            assert question == "Termosum nerede?"
+        def answer(question, prepared):
+            assert question == "Termosum nerede?" and prepared.items == []
             assert not Path(transcribe.call_args.args[0]).exists()
             return result
 
         transcribe.side_effect = read
-        monkeypatch.setattr(main.llm, "answer", answer)
+        monkeypatch.setattr(main.llm, "complete_answer", answer)
         r = await client.post("/voice/ask", files=_audio(name, mime))
         assert r.status_code == 200
         assert r.json() == {"transcript": "Termosum nerede?", **result, "evidences": []}

@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 from ..config import Settings, get_settings
 from ..db import SessionLocal
 from ..gpulock import gpu_lock, unload_ollama_if_loaded
-from ..media import resolve_media_path, save_evidence_image
+from ..media import mask_local_paths, resolve_media_path, save_evidence_image
 from ..models import Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Sighting, Stack
 from ..spatial import (
     SAME_OBJECT_IOU, Box, best_anchor, box_iou, count_books, group_stacks, inside_shelf, is_edge_clipped, is_shelf,
@@ -35,13 +35,16 @@ from .vision import (
     Detection, JobTimeoutException, Vision, crop, open_image, resize_for_inference, scale_box, select_reference_box,
     select_shelf_with_fallback, with_depth,
 )
-from .vlm import ask_on, find_missing_items, has_vertical_spines, read_book_spines
+from .vlm import (
+    ask_on, find_missing_items, has_vertical_spines, read_book_spines, vlm_budget, vlm_budget_exhausted,
+)
 
 log = logging.getLogger("visroom.worker")
 _vision: Vision | None = None
 
 VIDEO_VLM_FRAMES = 2  # konumu belirsiz eşya başına VLM'e sorulan en net kare sayısı
 CLOCK_TOLERANCE = timedelta(minutes=5)  # kamera ile sunucu saati arasındaki kabul edilen fark
+OBSERVATION_LOCK_TTL = 960  # sn: RQ iş süresinden (900) uzun, kilit iş bitmeden kendiliğinden düşmesin
 
 
 def vision() -> Vision:
@@ -100,17 +103,17 @@ def process_observation(observation_id: int) -> None:
                 # Video çözme CPU ve disk işidir. Kilidi ancak kareler hazır olunca al, /ask boşuna beklemesin.
                 images = _extract_frames(obs, s)
                 seen_at = _capture_time(obs, s)
-                with gpu_lock(timeout=900):
+                with gpu_lock(timeout=OBSERVATION_LOCK_TTL):
                     _process_video(session, obs, created, images, seen_at)
             else:
                 # Kilit: api'deki /ask (Ollama LLM) ile aynı anda GPU kullanılmasın.
-                with gpu_lock():
+                with gpu_lock(timeout=OBSERVATION_LOCK_TTL):
                     try:
                         _process_photo(session, obs, created)
                     finally:
                         if s.unload_models_after_job:
                             vision().unload()
-            obs.status = "done"
+            obs.status, obs.error = "done", None  # yeniden denenen gözlemde önceki hata kalmasın
             session.commit()
         except Exception as e:  # iş düşse bile kaydı işaretle
             for path in created:
@@ -121,9 +124,14 @@ def process_observation(observation_id: int) -> None:
             try:
                 session.rollback()
                 obs.status = "failed"
-                # SQL hata metnindeki parametreler yerel dosya yollarını içerebilir.
-                obs.error = "Gözlem kaydedilemedi." if isinstance(e, SQLAlchemyError) else repr(e)[:1000]
+                # SQL hata metnindeki parametreler kayıtların içeriğini de taşır, hiç yazılmaz.
+                obs.error = (
+                    "Gözlem kaydedilemedi." if isinstance(e, SQLAlchemyError)
+                    else mask_local_paths(repr(e), s.media_dir)[:1000]
+                )
                 session.commit()
+            except JobTimeoutException:
+                raise
             except Exception:
                 log.exception("gözlem %s: hata durumu kaydedilemedi", observation_id)
             raise
@@ -508,7 +516,7 @@ def _find_frame_missing_items(
 ) -> None:
     anchors = _missing_item_anchors(frame, catalog)
     items = {label: it.id for it, label in _missing_items(frame, catalog, located)}
-    if not anchors or not items:
+    if not anchors or not items or vlm_budget_exhausted():
         return
     matches = find_missing_items(frame.work_img, list(items), list(anchors))
     for item, anchor in matches.items():
@@ -565,13 +573,14 @@ def _process_photo(session, obs: Observation, created: list[str] | None = None) 
     check_locations = s.vlm_enabled and bool(frame.uncertain or catalog.books)
     if frame.anchor_boxes and (check_locations or (s.vlm_missing_items_enabled and _missing_items(frame, catalog))):
         v.unload()
-        if check_locations:
-            _ask_vlm(frame.work_img, frame.uncertain, frame.anchor_boxes, catalog.anchor_by_id, frame.depth)
-            missing = _missing_books(frame, catalog)
-            if missing:
-                _read_frame_books(frame, obs, catalog, missing)
-        if s.vlm_missing_items_enabled:
-            _find_frame_missing_items(frame, obs, catalog)
+        with vlm_budget(s.vlm_budget_seconds):
+            if check_locations:
+                _ask_vlm(frame.work_img, frame.uncertain, frame.anchor_boxes, catalog.anchor_by_id, frame.depth)
+                missing = _missing_books(frame, catalog)
+                if missing:
+                    _read_frame_books(frame, obs, catalog, missing)
+            if s.vlm_missing_items_enabled:
+                _find_frame_missing_items(frame, obs, catalog)
     # Konumu bulunamayan tespitler kaydedilmez: "son görüldü" bilgisini "konumu belirsiz" ile ezerlerdi.
     # (CLAUDE.md: yanlış konum, hiç konum olmamasından kötü; belirsiz kayıt da önceki doğru konumu gölgeler.)
     sightings = frame.sightings
@@ -710,7 +719,8 @@ def _process_video(
         v.unload()
 
     if s.vlm_enabled or s.vlm_missing_items_enabled:
-        _video_vlm(frames, obs, catalog)
+        with vlm_budget(s.vlm_budget_seconds):
+            _video_vlm(frames, obs, catalog)
     # VLM'in sonradan eklediği kutusuz tespitler de kendi karelerini korur.
     source_frames = {id(sg): frame for frame in frames for sg in frame.sightings}
     located = consolidate_video_sightings([frame.sightings for frame in frames])
@@ -727,7 +737,7 @@ def _match_shelf_titles(
     # Dikey pay şeride zaten eklendi.
     raw = read_book_spines(image, box, names, orientation="shelf", pad_frac=0)
     matched = match_spine_titles(raw, catalog)
-    if not matched and has_vertical_spines(image, box, pad_frac=0):
+    if not matched and not vlm_budget_exhausted() and has_vertical_spines(image, box, pad_frac=0):
         raw = read_book_spines(image, box, names, orientation="shelf", pad_frac=0, reverse=True)
         matched = match_spine_titles(raw, catalog)
     return matched
@@ -746,6 +756,8 @@ def _read_book_spines(
     for aid, shelf in shelves.items():
         clipped = is_edge_clipped(shelf, work_img.height)
         for level, band in shelf_band_boxes(shelf, anchor_by_id[aid].shelf_levels):
+            if vlm_budget_exhausted():
+                break  # önceki bantlarda okunan kitaplar kalır
             original = scale_box(band, to_orig)
             for item_id in _match_shelf_titles(image, original, names, catalog):
                 detail = {"source": "vlm_spine"} if clipped else {"shelf_level": level, "source": "vlm_spine"}
@@ -766,6 +778,8 @@ def _read_book_spines(
         region = with_depth(region, depth)
         if on_shelf(region):
             continue
+        if vlm_budget_exhausted():
+            break
         raw = read_book_spines(image, scale_box(region, to_orig), names, orientation="stack")
         matched = match_spine_titles(raw, catalog)
         if not matched:
@@ -829,7 +843,8 @@ def _ask_vlm(
     image: Image.Image, uncertain: Iterable[tuple[Sighting, Box, str]], anchor_boxes: dict[int, Box],
     anchor_by_id: dict[int, Anchor], depth: np.ndarray | None = None,
 ) -> None:
-    """Vision boşaltıldıktan sonra belirsiz ve örtüşen nesneleri seçilen VLM'e sor."""
+    """Vision boşaltıldıktan sonra belirsiz ve örtüşen nesneleri seçilen VLM'e sor. Süre bütçesi dolduysa soru
+    atlanır ve VLM'e ulaşılamamış gibi davranılır: geometrinin kesin konumları ve önceki yanıtlar aynen kalır."""
     for sg, box, item_prompt in uncertain:
         if sg.relation in (Relation.on, Relation.inside):
             continue
@@ -837,7 +852,7 @@ def _ask_vlm(
         if aid is None:
             continue
         anchor_prompt = prompt_list(anchor_by_id[aid].detector_prompt)[0]
-        answer = ask_on(image, box, item_prompt, anchor_prompt)
+        answer = None if vlm_budget_exhausted() else ask_on(image, box, item_prompt, anchor_prompt)
         log.warning("VLM: %s / %s -> %s", item_prompt, anchor_prompt, answer)
         if not answer:
             # Çapanın kutusuyla örtüşen eşyada kalan "altında"/"yanında" yalnızca kutu tahminidir, kaydetme.

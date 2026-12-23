@@ -237,21 +237,23 @@ def test_http_failure_does_not_expose_response_body(cloud_llm, session, post, ca
 
 
 @pytest.mark.parametrize("vlm_provider", ["ollama", "openai_compat"])
-def test_default_llm_uses_ollama_even_with_cloud_vlm(vlm_provider, session, post, monkeypatch):
+def test_default_llm_uses_ollama_even_with_cloud_vlm(vlm_provider, session, ollama_post, monkeypatch):
+    post = ollama_post
     s = Settings(_env_file=None, vlm_provider=vlm_provider, cloud_api_key=KEY)
     monkeypatch.setattr(llm, "get_settings", lambda: s)
     lock = Mock(return_value=nullcontext())
     monkeypatch.setattr(llm, "gpu_lock", lock)
     post.return_value.json.return_value = {"message": {"content": "Yerel yanıt."}}
     assert llm.answer(session, "Termosum nerede?")["answer"] == "Yerel yanıt."
-    lock.assert_called_once_with()
+    lock.assert_called_once_with(required=True, wait_timeout=llm.GPU_WAIT_TIMEOUT)
     assert post.call_args.args == (f"{s.ollama_url}/api/chat",)
     assert "headers" not in post.call_args.kwargs
     body = post.call_args.kwargs["json"]
     assert body["model"] == s.llm_model and body["think"] is body["stream"] is False
 
 
-def test_cloud_llm_alone_keeps_images_local(cloud_llm, post, monkeypatch):
+def test_cloud_llm_alone_keeps_images_local(cloud_llm, ollama_post, monkeypatch):
+    post = ollama_post
     monkeypatch.setattr(vlm, "get_settings", lambda: cloud_llm)
     post.return_value.json.return_value = {"message": {"content": "Yes."}}
     assert vlm.ask_on(Image.new("RGB", (40, 40)), Box(5, 5, 20, 20), "book", "desk") is True

@@ -102,11 +102,12 @@ def test_missing_request_failure(status, monkeypatch, caplog):
 
 
 @pytest.mark.parametrize("provider", ["ollama", "openai_compat"])
-def test_missing_items_payload(provider, monkeypatch):
+def test_missing_items_payload(provider, monkeypatch, ollama_post):
     settings = Settings(vlm_provider=provider, cloud_api_key="örnek", cloud_vlm_model="vision")
     monkeypatch.setattr(vlm, "get_settings", lambda: settings)
-    post = Mock()
-    monkeypatch.setattr(httpx, "post", post)
+    post = ollama_post if provider == "ollama" else Mock()
+    if provider == "openai_compat":
+        monkeypatch.setattr(httpx, "post", post)
     response = {"content": '{"watch":"desk"}'}
     post.return_value.json.return_value = (
         {"message": response} if provider == "ollama" else {"choices": [{"message": response}]}

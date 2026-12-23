@@ -1,22 +1,27 @@
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import urlparse
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response
 from redis.exceptions import RedisError
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import Session, selectinload
+from starlette.datastructures import Headers
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import jobs, llm
 from .config import get_settings
 from .db import get_session, init_db
-from .media import render_jpeg_thumbnail, resolve_media_path
+from .media import MediaReadError, render_jpeg_thumbnail, resolve_media_path
 from .models import (
     Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Room, Sighting, Stack, StackMember,
 )
@@ -29,6 +34,39 @@ from .spatial import describe
 from .textmatch import find_items, name_key, parse_placement, parse_relation, parse_shelf_level
 from .whereabouts import last_seen, most_frequent
 
+log = logging.getLogger("visroom.api")
+
+QUEUE_DOWN = "iş kuyruğuna ulaşılamadı"
+LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1"})
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def _is_local_origin(origin: str) -> bool:
+    try:
+        url = urlparse(origin)
+        return url.scheme in ("http", "https") and url.hostname in LOCAL_HOSTS
+    except ValueError:  # "http://[bozuk" gibi ayrıştırılamayan adres
+        return False
+
+
+class CrossSiteGuardMiddleware:
+    """Kullanıcının açtığı başka bir site, tarayıcı üzerinden bu şifresiz API'ye yazma isteği gönderemesin (CSRF).
+    Tarayıcı dışındaki yerel istemciler bu başlıkları göndermez, onlara karışılmaz."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope["method"] not in SAFE_METHODS:
+            headers = Headers(scope=scope)
+            cross_site = headers.get("sec-fetch-site", "").strip().lower() == "cross-site"
+            if cross_site or not all(map(_is_local_origin, headers.getlist("origin"))):
+                response = JSONResponse({"detail": "başka bir siteden gelen istek reddedildi"}, status_code=403)
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     Path(get_settings().media_dir).mkdir(parents=True, exist_ok=True)
@@ -37,6 +75,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Visroom", version="0.1.0", lifespan=lifespan)
+app.add_middleware(CrossSiteGuardMiddleware)
+# Son eklenen en dışta çalışır. Kendi alan adını 127.0.0.1'e çözdüren site (DNS rebinding) hiçbir uca ulaşamaz.
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=[*sorted(LOCAL_HOSTS), "testserver"])
 WEB_DIR = Path(__file__).resolve().parent.parent.parent / "web"
 if not WEB_DIR.exists():  # docker içinde
     WEB_DIR = Path("/srv/web")
@@ -110,6 +151,18 @@ def _save_upload(
     return str(path)
 
 
+@contextmanager
+def _short_session(request: Request) -> Iterator[Session]:
+    """Yalnızca hızlı SQL için açılan oturum. `Depends(get_session)` oturumu yanıt bitene kadar açık tutar: Whisper
+    veya LLM beklenirken havuzdan bağlantı tükenirdi. Testlerdeki `dependency_overrides[get_session]` geçerlidir."""
+    provided = request.app.dependency_overrides.get(get_session, get_session)()
+    if isinstance(provided, Iterator):
+        with contextmanager(lambda: provided)() as db:
+            yield db
+    else:
+        yield provided
+
+
 def _voice_prompt(db: Session, max_chars: int = 400) -> str | None:
     """Whisper için kayıtlı adları ilk yazımlarını koruyarak ve bölmeden birleştir."""
     def names() -> Iterator[str]:
@@ -135,10 +188,11 @@ def _voice_prompt(db: Session, max_chars: int = 400) -> str | None:
     return prompt or None
 
 
-def _transcribe_upload(audio: UploadFile, db: Session | None = None) -> str:
+def _transcribe_upload(audio: UploadFile, request: Request) -> str:
     path = _save_upload(audio, "voice", ALLOWED_AUDIO_SUFFIXES, AUDIO_CONTENT_TYPES)
     try:
-        prompt = _voice_prompt(db) if db is not None else None
+        with _short_session(request) as db:
+            prompt = _voice_prompt(db)
         text = jobs.run_transcription(path, initial_prompt=prompt) if prompt else jobs.run_transcription(path)
     except TimeoutError:
         raise HTTPException(504, "ses işleme zaman aşımına uğradı") from None
@@ -205,8 +259,9 @@ def create_item(
     item = Item(name=name, detector_prompt=detector_prompt, aliases=alias_names)
     db.add(item)
     db.flush()
+    sg = None
     if where and room_id is not None:
-        _manual_sighting(db, item.id, ManualSightingIn(room_id=room_id, text=where))
+        sg = _manual_sighting(db, item.id, ManualSightingIn(room_id=room_id, text=where))
     ref = None
     if image is not None:
         ref = ItemReference(item_id=item.id, image_path=_save_upload(image, "references"))
@@ -219,13 +274,38 @@ def create_item(
             Path(ref.image_path).unlink(missing_ok=True)
         raise
     if ref is not None:
-        jobs.enqueue_reference(ref.id)
+        # Eşya kalsaydı 503 alan kullanıcının yeniden denemesi aynı eşyayı ikinci kez kaydederdi.
+        created = [(ItemReference, ref.id)]
+        if sg is not None:
+            created += [(Sighting, sg.id), (Observation, sg.observation_id)]
+        _enqueue_reference(db, ref, [*created, (Item, item.id)])
     return item
 
 
 @app.get("/items", response_model=list[ItemOut])
 def list_items(db: Session = Depends(get_session)):
     return db.scalars(select(Item)).all()
+
+
+def _enqueue_reference(db: Session, ref: ItemReference, created: list[tuple[type, int]]) -> None:
+    """Gömme işini kuyruğa at. Kuyruğa ulaşılamazsa bu istekte yazılan kayıtları (yabancı anahtar sırasıyla) ve
+    fotoğrafı geri al, 503 döndür: gömmesi hiç hesaplanmayacak bir referans kalmasın."""
+    try:
+        jobs.enqueue_reference(ref.id)
+        return
+    except RedisError as e:
+        log.warning("referans %s kuyruğa eklenemedi (%s)", ref.id, type(e).__name__)
+    image_path = ref.image_path
+    try:
+        for model, row_id in created:
+            db.execute(delete(model).where(model.id == row_id))
+        db.commit()
+    except SQLAlchemyError:  # arada başka bir istek eşyaya kayıt eklemiş olabilir
+        db.rollback()
+        log.exception("kuyruğa eklenemeyen referansın kayıtları geri alınamadı")
+        raise HTTPException(503, f"{QUEUE_DOWN}; referans fotoğrafı işlenemedi, silip yeniden ekleyin") from None
+    Path(image_path).unlink(missing_ok=True)
+    raise HTTPException(503, f"{QUEUE_DOWN}; kayıt geri alındı, biraz sonra yeniden deneyin")
 
 
 # --- eşyanın referans fotoğrafları ---
@@ -254,7 +334,7 @@ def reference_image(item_id: int, ref_id: int, db: Session = Depends(get_session
         raise HTTPException(404, "referans fotoğrafı yok")
     try:
         data = render_jpeg_thumbnail(path, max_side=480)
-    except (OSError, ValueError):
+    except MediaReadError:
         raise HTTPException(404, "referans fotoğrafı okunamadı") from None
     return Response(data, media_type="image/jpeg", headers=IMAGE_HEADERS)
 
@@ -273,7 +353,7 @@ def add_reference(item_id: int, image: UploadFile = File(...), db: Session = Dep
         db.rollback()
         Path(image_path).unlink(missing_ok=True)  # kayıt yoksa diskteki fotoğraf da kalmasın
         raise
-    jobs.enqueue_reference(ref.id)
+    _enqueue_reference(db, ref, [(ItemReference, ref.id)])
     return _reference_out(ref)
 
 
@@ -422,7 +502,14 @@ def _queue_observation(db: Session, room_id: int, source: ObservationSource, pat
         db.rollback()
         Path(path).unlink(missing_ok=True)
         raise
-    jobs.enqueue_observation(obs.id)
+    try:
+        jobs.enqueue_observation(obs.id)
+    except RedisError as e:
+        # Hiçbir worker'ın görmeyeceği kayıt sonsuza kadar "queued" kalmasın.
+        log.warning("gözlem %s kuyruğa eklenemedi (%s)", obs.id, type(e).__name__)
+        obs.status, obs.error = "failed", "İş kuyruğuna ulaşılamadı, dosya işlenmedi. Yeniden yükleyin."
+        db.commit()
+        raise HTTPException(503, f"{QUEUE_DOWN}; biraz sonra yeniden yükleyin") from None
     return obs
 
 
@@ -464,7 +551,10 @@ def sighting_evidence(sighting_id: int, db: Session = Depends(get_session)) -> F
 @app.get("/observations/{obs_id}/sightings")
 def observation_sightings(obs_id: int, db: Session = Depends(get_session)):
     """Bu gözlemde hangi eşyanın nerede bulunduğunu göster."""
-    rows = db.scalars(select(Sighting).where(Sighting.observation_id == obs_id)).all()
+    rows = db.scalars(
+        select(Sighting).where(Sighting.observation_id == obs_id)
+        .options(selectinload(Sighting.item), selectinload(Sighting.anchor))
+    ).all()
     return [
         {
             "sighting_id": s.id,
@@ -482,18 +572,21 @@ def observation_sightings(obs_id: int, db: Session = Depends(get_session)):
 
 
 # --- soru cevap ---
+def _answer(request: Request, question: str) -> dict:
+    with _short_session(request) as db:
+        prepared = llm.prepare_answer(db, question)
+    return llm.complete_answer(question, prepared)  # GPU veya ağ beklenirken oturum kapalı
+
+
 @app.post("/ask", response_model=AskOut)
-def ask(body: AskIn, db: Session = Depends(get_session)):
-    return llm.answer(db, body.question)
+def ask(body: AskIn, request: Request):
+    return _answer(request, body.question)
 
 
 @app.post("/voice/ask", response_model=VoiceAskOut)
-def voice_ask(audio: UploadFile = File(...), db: Session = Depends(get_session)):
-    transcript = _transcribe_upload(audio, db)
-    res = AskOut.model_validate(llm.answer(db, transcript), from_attributes=True)
-    return VoiceAskOut(
-        transcript=transcript, answer=res.answer, items=res.items, facts=res.facts, evidences=res.evidences,
-    )
+def voice_ask(request: Request, audio: UploadFile = File(...)):
+    transcript = _transcribe_upload(audio, request)
+    return {"transcript": transcript, **_answer(request, transcript)}
 
 
 def _infer_voice_room(db: Session, transcript: str) -> int:
@@ -513,10 +606,13 @@ def _infer_voice_room(db: Session, transcript: str) -> int:
 
 
 @app.post("/voice/note", response_model=VoiceNoteOut)
-def voice_note(
-    audio: UploadFile = File(...), room_id: int | None = Form(None), db: Session = Depends(get_session),
-):
-    transcript = _transcribe_upload(audio, db)
+def voice_note(request: Request, audio: UploadFile = File(...), room_id: int | None = Form(None)):
+    transcript = _transcribe_upload(audio, request)
+    with _short_session(request) as db:
+        return _save_voice_note(db, transcript, room_id)
+
+
+def _save_voice_note(db: Session, transcript: str, room_id: int | None) -> VoiceNoteOut:
     # Çapa sözcükleri eşya aramasına girmez: "Anahtar masanın üstünde" "masa lambası"na yazılmasın.
     # Farklı odalardaki adaş çapalar bu aşamada tek sayılır. Asıl çapayı oda belli olunca _manual_sighting seçer.
     anchors = select(Anchor).order_by(Anchor.id)

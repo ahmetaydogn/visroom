@@ -52,7 +52,7 @@ class Room(Base):
 class Anchor(Base):
     __tablename__ = "anchors"
     id: Mapped[int] = mapped_column(primary_key=True)
-    room_id: Mapped[int] = mapped_column(ForeignKey("rooms.id"))
+    room_id: Mapped[int] = mapped_column(ForeignKey("rooms.id"), index=True)
     name: Mapped[str] = mapped_column(String(120))           # "çalışma masası"
     detector_prompt: Mapped[str] = mapped_column(String(80))  # "desk"
     shelf_levels: Mapped[int | None] = mapped_column(Integer)  # kitaplıksa raf sayısı
@@ -73,7 +73,7 @@ class Item(Base):
 class ItemReference(Base):
     __tablename__ = "item_references"
     id: Mapped[int] = mapped_column(primary_key=True)
-    item_id: Mapped[int] = mapped_column(ForeignKey("items.id"))
+    item_id: Mapped[int] = mapped_column(ForeignKey("items.id"), index=True)
     image_path: Mapped[str] = mapped_column(String(500))
     embedding = mapped_column(Vector(EMBED_DIM), nullable=True)  # worker doldurur
     item: Mapped[Item] = relationship(back_populates="references")
@@ -109,7 +109,7 @@ class Sighting(Base):
     __tablename__ = "sightings"
     id: Mapped[int] = mapped_column(primary_key=True)
     item_id: Mapped[int] = mapped_column(ForeignKey("items.id"), index=True)
-    observation_id: Mapped[int] = mapped_column(ForeignKey("observations.id"))
+    observation_id: Mapped[int] = mapped_column(ForeignKey("observations.id"), index=True)
     anchor_id: Mapped[int | None] = mapped_column(ForeignKey("anchors.id"))
     stack_id: Mapped[int | None] = mapped_column(ForeignKey("stacks.id"))
     relation: Mapped[Relation | None] = mapped_column(Enum(Relation))

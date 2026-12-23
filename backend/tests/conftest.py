@@ -3,6 +3,8 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from unittest import mock  # noqa: E402
+
 import pytest  # noqa: E402
 
 
@@ -21,6 +23,46 @@ def isolate_settings(monkeypatch, tmp_path):
         yield
     finally:
         get_settings.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def block_real_http(monkeypatch):
+    """Taklidi unutulan bir istek geliştiricinin çalışan Ollama'sına veya buluta gitmesin, test açıkça düşsün."""
+    import httpx
+
+    def blocked(self, request):
+        raise AssertionError(f"Testte gerçek HTTP isteği: {request.method} {request.url}")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", blocked)
+
+
+@pytest.fixture
+def ollama_post(monkeypatch):
+    """Yerel Ollama istemcisinin `post` metodunu taklit et. Her istemci ortamdaki proxy ayarlarını yok saymalı
+    (trust_env=False) ve kapatılmalıdır. İstemcinin zaman aşımı çağrının `timeout` değeri olarak görünür."""
+    import httpx
+
+    post, open_clients = mock.Mock(), []
+
+    class Client:
+        def __init__(self, *, trust_env, timeout=None):
+            assert trust_env is False
+            self.timeout = timeout
+
+        def __enter__(self):
+            open_clients.append(self)
+            return self
+
+        def __exit__(self, *exc):
+            open_clients.remove(self)
+
+        def post(self, url, **kwargs):
+            assert self in open_clients
+            return post(url, **{"timeout": self.timeout, **kwargs})
+
+    monkeypatch.setattr(httpx, "Client", Client)
+    yield post
+    assert open_clients == []
 
 
 @pytest.fixture

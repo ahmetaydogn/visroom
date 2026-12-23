@@ -1,8 +1,18 @@
 """İsteğe bağlı OpenAI uyumlu metin ve görsel sohbet istemcisi."""
 
+import unicodedata
+
 import httpx
 
 from .config import Settings, get_settings
+
+
+def ascii_header_value(value: str) -> str:
+    """HTTP başlığına güvenle yazılabilen metin: "Visroom Görsel Hafıza" -> "Visroom Gorsel Hafiza".
+    Satır sonu ve diğer kontrol karakterleri boşluğa döner, ASCII karşılığı olmayanlar atılır."""
+    # "ı" harfinin ayrışımı yoktur. Diğer Türkçe harfler NFKD ile harf ve işarete ayrılır.
+    text = unicodedata.normalize("NFKD", value.replace("ı", "i")).encode("ascii", "ignore").decode("ascii")
+    return " ".join("".join(c if c.isprintable() else " " for c in text).split())
 
 
 def extract_text_content(content: object) -> str | None:
@@ -32,7 +42,7 @@ def chat_completion(
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     if referer := s.cloud_http_referer.strip():
         headers["HTTP-Referer"] = referer
-    if title := s.cloud_app_title.strip():
+    if title := ascii_header_value(s.cloud_app_title):
         headers["X-Title"] = title
 
     payload = {"model": model, "messages": messages, "stream": False}

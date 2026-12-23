@@ -93,11 +93,17 @@ API her açılışta `init_db()` ile Alembic göçlerini en son sürüme (`head`
 
 Eski `create_all` kurulumundan geçerken API ve worker imajlarını `docker compose up -d --build api worker` ile yenileyin. API, `rooms` tablosu bulunan ve `alembic_version` tablosu bulunmayan veritabanını `0001_initial` olarak işaretler. Böylece mevcut tabloları yeniden oluşturmadan sonraki göçleri uygular. İlk geçişte elle damgalama veya veritabanını sıfırlama gerekmez.
 
-`0002_sighting_evidence` göçü `sightings.evidence_path` sütununu ekler. Eski kayıtlar korunur ve bu sütun `NULL` kalır. Worker yeni taramalarda kanıt karelerini `MEDIA_DIR/evidence/` dizinine yazar.
+`0002_sighting_evidence` göçü `sightings.evidence_path` sütununu ekler. Eski kayıtlar korunur ve bu sütun `NULL` kalır. Worker yeni taramalarda kanıt karelerini `MEDIA_DIR/evidence/` dizinine yazar. `0003_fk_indexes` göçü sık sorgulanan üç yabancı anahtara indeks ekler.
 
 Geçerli sürümü `docker compose exec api alembic current` ile kontrol edebilirsiniz. Bağlantı adresi uygulamanın `DATABASE_URL` ayarından gelir. `backend/alembic.ini` içindeki `sqlalchemy.url` boş kalır.
 
-Yeni şema değişikliklerinde modelleri güncelledikten sonra `docker compose exec api alembic revision --autogenerate -m "değişikliğin açıklaması"` ile bir göç taslağı oluşturun. Uygulamadan önce `backend/alembic/versions/` altındaki dosyanın her iki yönünü inceleyin. **`downgrade base` uygulama tablolarını ve içlerindeki verileri siler.**
+Yeni şema değişikliklerinde modelleri güncelledikten sonra bir göç taslağı oluşturun. Çalışan konteynerler kodu salt okunur bağladığı için komut `backend/` klasörünü ayrı bir yola yazılabilir bağlar:
+
+```bash
+docker compose run --rm -v ./backend:/taslak -w /taslak api alembic revision --autogenerate -m "değişikliğin açıklaması"
+```
+
+Uygulamadan önce `backend/alembic/versions/` altındaki dosyanın her iki yönünü inceleyin. **`downgrade base` uygulama tablolarını ve içlerindeki verileri siler.**
 
 ### İsteğe bağlı bulut sağlayıcısı
 
@@ -157,9 +163,12 @@ Arayüz, işi `GET /observations/{obs_id}` ile izler ve sonuçları `GET /observ
 ```bash
 docker compose exec api python -m app.medya_temizle --days 30 --dry-run
 docker compose exec api python -m app.medya_temizle --days 30
+docker compose exec api python -m app.medya_temizle --orphans --dry-run   # hiçbir kayda bağlı olmayan dosyalar
 ```
 
 Komut yalnızca `MEDIA_DIR` içindeki dosyaları temizler. Referanslar, `references/` dizini, kuyruktaki dosyalar ve her eşyanın son bilinen konumuna ait kanıt yaşı ne olursa olsun korunur. Aynı dosyayı kullanan tek bir korumalı kayıt bile silmeyi engeller. Gözlem ve konum geçmişi saklandığı için en sık görülen yerlerin sayıları değişmez.
+
+Süresi dolmuş bir kaydın dosyası diskte zaten yoksa komut yalnızca kayıttaki kırık yolu boşaltır. `--orphans`, yarıda kesilen işlerden `voice/` ve `evidence/` altında kalan, hiçbir kaydın kullanmadığı ve bir saatten eski dosyaları da siler. `--days` olmadan da çalışır.
 
 ### Sesli soru ve konum notu
 
@@ -235,7 +244,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API ve göç testlerinde `pytest -W error` sonucu **`682 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API ve göç testlerinde `pytest -W error` sonucu **`1270 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### 3B konum ve H2 defter uzmanı
 

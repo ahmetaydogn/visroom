@@ -1,6 +1,7 @@
 services:
   db:
     image: pgvector/pgvector:pg17
+    restart: unless-stopped
     environment:
       POSTGRES_USER: visroom
       POSTGRES_PASSWORD: visroom
@@ -17,6 +18,10 @@ services:
 
   redis:
     image: redis:7-alpine
+    restart: unless-stopped
+    # Kuyruktaki işler konteyner yeniden başlayınca kaybolmasın; yoksa gözlemler sonsuza kadar "queued" kalır.
+    command: redis-server --appendonly yes
+    volumes: [redisdata:/data]
     # Host'a port YAYIMLANMAZ: api ve worker Docker iç ağından redis:6379 kullanır.
     # - Şifresiz Redis + RQ pickle: dışarı açılırsa uzaktan kod çalıştırılabilir; host'a hiç açmıyoruz.
     # - Windows'ta 127.0.0.1:6379 WSL'in wslrelay süreciyle çakışıp konteynerin başlamasını engelliyordu.
@@ -29,17 +34,22 @@ services:
 
   api:
     build: ./backend
+    restart: unless-stopped
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-    env_file: .env
+    # .env yoksa da "docker compose config" çalışır. Gerçek kurulumda .env.example'dan oluşturulmalıdır.
+    env_file:
+      - path: .env
+        required: false
     # Bağlanan (volume) kod, imajdaki pip ile kurulmuş eski kopyadan önce bulunsun.
     environment: { PYTHONPATH: /srv }
     ports: ["127.0.0.1:8000:8000"]
+    # Kod salt okunur bağlanır. API yalnızca medya klasörünü görür, ölçüm setlerine ve ağırlıklara erişmez.
     volumes:
-      - ./backend/app:/srv/app
-      - ./backend/alembic.ini:/srv/alembic.ini
-      - ./backend/alembic:/srv/alembic
-      - ./web:/srv/web
-      - ./data:/data
+      - ./backend/app:/srv/app:ro
+      - ./backend/alembic.ini:/srv/alembic.ini:ro
+      - ./backend/alembic:/srv/alembic:ro
+      - ./web:/srv/web:ro
+      - ./data/media:/data/media
     depends_on:
       db: { condition: service_healthy }
       redis: { condition: service_healthy }
@@ -49,11 +59,16 @@ services:
     build:
       context: ./backend
       args: { EXTRAS: "[vision,speech]" }
+    restart: unless-stopped
     # Çalışma klasörü kalıcı volume'da: ultralytics ağırlıkları (YOLOE, MobileCLIP) buraya iner, bir kez.
     # --path /srv: uygulama kodu orada.
     working_dir: /root/.cache/weights
-    command: rq worker --url ${REDIS_URL:-redis://redis:6379/0} visroom
-    env_file: .env
+    # Kuyruk sırası önceliktir: kullanıcının başında beklediği ses işleri görüntü işlerinden önce alınır.
+    command: rq worker --url ${REDIS_URL:-redis://redis:6379/0} voice visroom
+    # .env yoksa da "docker compose config" çalışır. Gerçek kurulumda .env.example'dan oluşturulmalıdır.
+    env_file:
+      - path: .env
+        required: false
     # rq --path klasörü sys.path'in SONUNA ekler; imajdaki eski app kopyası kazanır. PYTHONPATH başa ekler.
     # Telemetri kapalı: fotoğraflar ve kullanım bilgisi dışarı gitmez.
     environment:
@@ -62,9 +77,9 @@ services:
       HF_HUB_DISABLE_XET: "1"
       YOLO_VERBOSE: "false"
     volumes:
-      - ./backend/app:/srv/app
-      - ./backend/alembic.ini:/srv/alembic.ini
-      - ./backend/alembic:/srv/alembic
+      - ./backend/app:/srv/app:ro
+      - ./backend/alembic.ini:/srv/alembic.ini:ro
+      - ./backend/alembic:/srv/alembic:ro
       - ./data:/data
       - models:/root/.cache
     depends_on:
@@ -77,6 +92,7 @@ services:
 
   ollama:
     image: ollama/ollama
+    restart: unless-stopped
     ports: ["127.0.0.1:11434:11434"]
     volumes: [ollama:/root/.ollama]
     environment:
@@ -90,5 +106,6 @@ services:
 
 volumes:
   pgdata:
+  redisdata:
   models:
   ollama:

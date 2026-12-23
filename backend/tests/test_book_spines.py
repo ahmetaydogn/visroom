@@ -172,9 +172,9 @@ def response(text):
 
 
 @pytest.mark.parametrize("orientation", ["stack", "shelf"])
-def test_spines_rotate_only_vertical_shelf_once(monkeypatch, orientation):
-    post = mock.Mock(return_value=response("[]"))
-    monkeypatch.setattr(vlm.httpx, "post", post)
+def test_spines_rotate_only_vertical_shelf_once(ollama_post, orientation):
+    post = ollama_post
+    post.return_value = response("[]")
     image = vertical_stripes()
     vlm.read_book_spines(image, Box(0, 0, 96, 48), ["Devlet"], orientation=orientation)
     post.assert_called_once()
@@ -191,9 +191,9 @@ def test_spines_rotate_only_vertical_shelf_once(monkeypatch, orientation):
 
 
 @pytest.mark.parametrize("orientation", ["stack", "shelf"])
-def test_spines_no_catalog_or_valid_negative(monkeypatch, orientation):
-    post = mock.Mock(return_value=response("[]"))
-    monkeypatch.setattr(vlm.httpx, "post", post)
+def test_spines_no_catalog_or_valid_negative(ollama_post, orientation):
+    post = ollama_post
+    post.return_value = response("[]")
     image, box = Image.new("RGB", (200, 100)), Box(10, 10, 100, 60)
     assert vlm.read_book_spines(image, box, []) == []
     post.assert_not_called()
@@ -208,26 +208,24 @@ def test_spines_no_catalog_or_valid_negative(monkeypatch, orientation):
     assert all(title not in prompt for title in catalog)
 
 
-def test_ask_on_keeps_original_options(monkeypatch):
-    post = mock.Mock(return_value=response("yes"))
-    monkeypatch.setattr(vlm.httpx, "post", post)
+def test_ask_on_keeps_original_options(ollama_post):
+    ollama_post.return_value = response("yes")
     assert vlm.ask_on(Image.new("RGB", (200, 100)), Box(10, 10, 100, 60), "book", "desk") is True
-    assert post.call_args.kwargs["json"]["options"] == {"temperature": 0, "num_predict": 5}
+    assert ollama_post.call_args.kwargs["json"]["options"] == {"temperature": 0, "num_predict": 5}
+    assert ollama_post.call_args.kwargs["timeout"] == vlm.VLM_TIMEOUT
 
 
 @pytest.mark.parametrize("bad", [response(""), response("[bozuk]"), httpx.ConnectError("bağlanamadı")])
-def test_spines_retry(monkeypatch, bad):
-    post = mock.Mock(side_effect=[bad, response('["Devlet"]')])
-    monkeypatch.setattr(vlm.httpx, "post", post)
+def test_spines_retry(ollama_post, bad):
+    ollama_post.side_effect = [bad, response('["Devlet"]')]
     assert vlm.read_book_spines(Image.new("RGB", (20, 20)), Box(0, 0, 10, 10), ["Devlet"]) == ["Devlet"]
-    assert post.call_count == 2
+    assert ollama_post.call_count == 2
 
 
-def test_spines_give_up_on_broken_response(monkeypatch, caplog):
-    post = mock.Mock(return_value=response("bozuk"))
-    monkeypatch.setattr(vlm.httpx, "post", post)
+def test_spines_give_up_on_broken_response(ollama_post, caplog):
+    ollama_post.return_value = response("bozuk")
     assert vlm.read_book_spines(Image.new("RGB", (20, 20)), Box(0, 0, 10, 10), ["Devlet"]) == []
-    assert post.call_count == 2 and "geçerli yanıt alınamadı" in caplog.text
+    assert ollama_post.call_count == 2 and "geçerli yanıt alınamadı" in caplog.text
 
 
 def test_stack_score_partial_order():

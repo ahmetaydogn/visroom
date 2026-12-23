@@ -7,6 +7,11 @@ import io
 import json
 import logging
 import math
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 
 import httpx
 import numpy as np
@@ -22,7 +27,45 @@ from .vision import JobTimeoutException, resize_for_inference
 MAX_SIDE = 1024  # küçük modeller için yeterli; daha büyüğü yavaşlatır
 WIDE_STRIP_RATIO = 2.5  # daha geniş raf şeridi MAX_SIDE'a küçülünce sırt yazıları okunmaz olur
 STRIP_OVERLAP = 0.18    # komşu parçaların ortak payı: kesim yerindeki sırt en az bir parçada bütün kalsın
+VLM_TIMEOUT = 180.0     # sn: tek isteğin üst sınırı (soğuk model yüklemesi ~164 sn ölçüldü)
 log = logging.getLogger(__name__)
+
+
+@dataclass
+class _Budget:
+    seconds: float
+    deadline: float
+    warned: bool = False
+
+
+_budget: ContextVar[_Budget | None] = ContextVar("vlm_budget", default=None)
+
+
+@contextmanager
+def vlm_budget(seconds: float) -> Iterator[None]:
+    """Blok içindeki bütün VLM istekleri tek bir süreyi paylaşır. Blok dışında (ölçüm araçları) bütçe yoktur."""
+    token = _budget.set(_Budget(seconds, time.monotonic() + seconds))
+    try:
+        yield
+    finally:
+        _budget.reset(token)
+
+
+def vlm_budget_exhausted() -> bool:
+    """Ortak süre doldu mu? Uyarı her gözlemde bir kez yazılır."""
+    budget = _budget.get()
+    if budget is None or time.monotonic() < budget.deadline:
+        return False
+    if not budget.warned:
+        budget.warned = True
+        log.warning("VLM süre bütçesi (%g sn) doldu, kalan VLM çağrıları atlanıyor", budget.seconds)
+    return True
+
+
+def _request_timeout() -> float:
+    """Tek istek kalan bütçeyi aşmasın."""
+    budget = _budget.get()
+    return VLM_TIMEOUT if budget is None else min(VLM_TIMEOUT, max(0.0, budget.deadline - time.monotonic()))
 
 
 def mark(image: Image.Image, box: Box) -> Image.Image:
@@ -80,7 +123,10 @@ def _encode(image: Image.Image) -> str:
 
 
 def _chat(encoded: str, prompt: str, num_predict: int, *, repeat_penalty: float | None = None) -> str | None:
+    if vlm_budget_exhausted():
+        return None
     s = get_settings()
+    timeout = _request_timeout()
     try:
         if s.vlm_provider == "openai_compat":
             messages = [{
@@ -93,27 +139,28 @@ def _chat(encoded: str, prompt: str, num_predict: int, *, repeat_penalty: float 
             # Kısa yanıtta akıl yürütme, OCR'de uzun başlık listesi için pay bırak.
             return cloud_ai.chat_completion(
                 messages, model=s.cloud_vlm_model, max_tokens=64 if num_predict <= 16 else max(num_predict, 1024),
-                temperature=0, timeout=180.0, settings=s,
+                temperature=0, timeout=timeout, settings=s,
             )
 
         options: dict[str, int | float] = {"temperature": 0, "num_predict": num_predict}
         if repeat_penalty is not None:
             options["repeat_penalty"] = repeat_penalty
-        r = httpx.post(
-            f"{s.ollama_url}/api/chat",
-            json={
-                "model": s.vlm_model,
-                "stream": False,
-                "think": False,
-                "options": options,
-                "messages": [{
-                    "role": "user",
-                    "content": prompt,
-                    "images": [encoded],
-                }],
-            },
-            timeout=180,
-        )
+        # trust_env=False: ortamdaki HTTP_PROXY fotoğrafı dışarı yönlendirmesin.
+        with httpx.Client(trust_env=False, timeout=timeout) as client:
+            r = client.post(
+                f"{s.ollama_url}/api/chat",
+                json={
+                    "model": s.vlm_model,
+                    "stream": False,
+                    "think": False,
+                    "options": options,
+                    "messages": [{
+                        "role": "user",
+                        "content": prompt,
+                        "images": [encoded],
+                    }],
+                },
+            )
         r.raise_for_status()
         content = r.json()["message"]["content"]
         return content if isinstance(content, str) else None

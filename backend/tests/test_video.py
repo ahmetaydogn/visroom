@@ -232,7 +232,7 @@ def test_video_batches_models_then_vlm_and_saves_once(worker, db_session):
     pipeline.read_book_spines.return_value = ["Devlet"]
     pipeline.process_observation(obs.id)
     assert obs.status == "done"
-    pipeline.gpu_lock.assert_called_once_with(timeout=900)
+    pipeline.gpu_lock.assert_called_once_with(timeout=pipeline.OBSERVATION_LOCK_TTL)
     extract.assert_called_once_with(
         "oda.mp4", fps=settings.video_sample_fps, max_candidates=settings.video_max_candidates,
         max_frames=settings.video_max_frames, min_diff=settings.video_min_frame_diff,
@@ -380,7 +380,7 @@ def test_photo_still_uses_single_image_without_video_metadata(worker, db_session
     assert obs.status == "done"
     extract.assert_not_called()
     pipeline.open_image.assert_called_once_with("oda.jpg")
-    pipeline.gpu_lock.assert_called_once_with()
+    pipeline.gpu_lock.assert_called_once_with(timeout=pipeline.OBSERVATION_LOCK_TTL)
     assert [call[0] for call in v.method_calls] == ["detect", "unload_detector", "depth_map", "unload_depth", "unload"]
     sg = db_session.query(Sighting).one()
     assert sg.relation == Relation.on and sg.detail == {} and sg.confidence == pytest.approx(0.56)

@@ -1,6 +1,7 @@
 from functools import lru_cache
 from typing import Literal, Self
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 from pydantic import AnyHttpUrl, Field, TypeAdapter, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -26,6 +27,9 @@ class Settings(BaseSettings):
     vlm_model: str = "qwen3-vl:4b-instruct"
     vlm_enabled: bool = True
     vlm_missing_items_enabled: bool = False
+    # Bir gözlemdeki tüm VLM çağrılarının (konum doğrulama, kitap sırtı, eksik eşya) ortak süresi (sn). Dolunca kalan
+    # çağrılar atlanır: iş süresi sınırı (900 sn) aşılıp hazır sonuçlar kaybolmasın. 0 bütün VLM çağrılarını atlar.
+    vlm_budget_seconds: float = Field(default=300.0, ge=0.0)
     cloud_api_base_url: str = "https://openrouter.ai/api/v1"
     cloud_api_key: str = Field(default="", repr=False)
     cloud_llm_model: str = "deepseek/deepseek-v4.1-flash-1214"
@@ -97,6 +101,24 @@ class Settings(BaseSettings):
             )
         if parsed.scheme not in ("http", "https"):  # ftp://localhost:11434 gibi adresler httpx'te zaten çalışmaz
             raise ValueError(f"OLLAMA_URL http veya https olmalı; verilen şema: {parsed.scheme!r}")
+        return v
+
+    @field_validator("timezone")
+    @classmethod
+    def _validate_timezone(cls, v: str) -> str:
+        """Yanlış ad ilk soruda veya fotoğrafta değil, açılışta anlaşılsın."""
+        try:
+            ZoneInfo(v)
+        except (KeyError, OSError, ValueError):  # ZoneInfoNotFoundError bir KeyError'dır
+            raise ValueError(f"TIMEZONE geçerli bir saat dilimi olmalı (ör. Europe/Istanbul); verilen: {v!r}") from None
+        return v
+
+    @field_validator("cloud_http_referer")
+    @classmethod
+    def _validate_referer(cls, v: str) -> str:
+        """Satır sonu başka bir HTTP başlığı ekleyebilir. ASCII dışı karakter gönderim anında hata verir."""
+        if not v.isascii() or not v.isprintable():
+            raise ValueError("CLOUD_HTTP_REFERER yalnızca yazdırılabilir ASCII karakterler içermeli")
         return v
 
     @field_validator("cloud_api_base_url")

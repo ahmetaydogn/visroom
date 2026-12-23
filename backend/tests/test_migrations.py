@@ -1,14 +1,20 @@
 """Boş kurulum ve eski create_all veritabanından kayıpsız geçiş."""
 
 import logging
+import re
 from io import StringIO
 from pathlib import Path
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from alembic import command
-from sqlalchemy import create_engine, inspect, select, text
+from alembic.autogenerate import compare_metadata
+from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
+from sqlalchemy import create_engine, event, inspect, select, text
 from sqlalchemy.orm import Session
 
+from app import db
 from app.db import Base, alembic_config, init_db
 from app.models import (
     EMBED_DIM,
@@ -28,6 +34,14 @@ TABLES = {
     "rooms", "anchors", "items", "item_references",
     "stacks", "stack_members", "observations", "sightings",
 }
+FK_INDEXES = {
+    "ix_sightings_observation_id": ("sightings", "observation_id"),
+    "ix_item_references_item_id": ("item_references", "item_id"),
+    "ix_anchors_room_id": ("anchors", "room_id"),
+}
+INDEXES = {
+    **FK_INDEXES, "ix_sightings_item_id": ("sightings", "item_id"), "ix_sightings_seen_at": ("sightings", "seen_at"),
+}
 
 
 @pytest.fixture
@@ -39,18 +53,20 @@ def eng():
         engine.dispose()
 
 
+def _indexes(bind):
+    inspector = inspect(bind)
+    return {i["name"]: (table, *i["column_names"]) for table in TABLES for i in inspector.get_indexes(table)}
+
+
 def _assert_schema(eng):
     inspector = inspect(eng)
     assert set(inspector.get_table_names()) == TABLES | {"alembic_version"}
-    assert {i["name"]: i["column_names"] for i in inspector.get_indexes("sightings")} == {
-        "ix_sightings_item_id": ["item_id"],
-        "ix_sightings_seen_at": ["seen_at"],
-    }
+    assert _indexes(eng) == INDEXES
     column = next(c for c in inspector.get_columns("sightings") if c["name"] == "evidence_path")
     assert column["nullable"] and column["type"].length == 500
     with eng.connect() as connection:
         version = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert version == "0002_sighting_evidence"
+        assert version == "0003_fk_indexes"
 
 
 def _seed(eng):
@@ -104,6 +120,8 @@ def test_init_stamps_legacy_database_without_data_loss(eng):
     # Güncel ORM ile doldurduktan sonra eski create_all şemasına dön.
     with eng.begin() as connection:
         connection.exec_driver_sql("ALTER TABLE sightings DROP COLUMN evidence_path")
+        for name in FK_INDEXES:
+            connection.exec_driver_sql(f"DROP INDEX {name}")
     assert "alembic_version" not in inspect(eng).get_table_names()
     assert "evidence_path" not in {c["name"] for c in inspect(eng).get_columns("sightings")}
     before = _snapshot(eng)
@@ -131,6 +149,9 @@ def test_upgrade_downgrade_upgrade(eng):
         cfg.attributes["connection"] = connection
         command.upgrade(cfg, "head")
         assert set(inspect(connection).get_table_names()) == TABLES | {"alembic_version"}
+        command.downgrade(cfg, "0002_sighting_evidence")
+        assert _indexes(connection) == {name: INDEXES[name] for name in INDEXES.keys() - FK_INDEXES.keys()}
+        assert "evidence_path" in {c["name"] for c in inspect(connection).get_columns("sightings")}
         command.downgrade(cfg, "0001_initial")
         assert "evidence_path" not in {c["name"] for c in inspect(connection).get_columns("sightings")}
         command.downgrade(cfg, "base")
@@ -148,11 +169,79 @@ def test_postgresql_sql_without_live_database():
     assert "CREATE EXTENSION IF NOT EXISTS vector" in sql
     assert "ALTER TABLE sightings ADD COLUMN evidence_path VARCHAR(500)" in sql
     assert "ALTER TABLE sightings DROP COLUMN evidence_path" in sql
-    assert sql.count(f"VECTOR({EMBED_DIM})") == 2
+    assert sql.count("VECTOR(384)") == 2
+    for name, (table, column) in FK_INDEXES.items():
+        assert f"CREATE INDEX {name} ON {table} ({column})" in sql and f"DROP INDEX {name}" in sql
     for name, enum in [("observationsource", ObservationSource), ("relation", Relation)]:
         labels = ", ".join(f"'{member.name}'" for member in enum)
         assert f"CREATE TYPE {name} AS ENUM ({labels})" in sql
         assert f"DROP TYPE {name}" in sql
+
+
+def test_initial_revision_does_not_depend_on_settings():
+    """Ayarlardaki embed_dim veya modeller değişse de ilk göçün şeması aynı kalmalı."""
+    revision = ScriptDirectory.from_config(alembic_config()).get_revision("0001_initial")
+    assert revision.module.INITIAL_EMBED_DIM == 384
+    assert re.search(r"^(from|import) app\b", Path(revision.path).read_text(encoding="utf-8"), re.MULTILINE) is None
+
+
+def test_migrated_schema_matches_models(eng):
+    """Göçlerin kurduğu şema ile modeller arasında tablo, sütun veya indeks farkı kalmamalı."""
+    init_db(eng)
+    with eng.connect() as connection:
+        # SQLite vektör sütununu kendi türüyle geri okuyamaz, türler karşılaştırılmaz.
+        assert compare_metadata(MigrationContext.configure(connection, opts={"compare_type": False}), Base.metadata) == []
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_init_runs_in_one_transaction(eng, monkeypatch, legacy):
+    """Danışma kilidi işlem boyunca tutulur. stamp veya upgrade kendi commit'ini yapsaydı kilit erken düşerdi."""
+    if legacy:
+        with eng.begin() as connection:
+            cfg = alembic_config()
+            cfg.attributes["connection"] = connection
+            command.upgrade(cfg, "0001_initial")
+            connection.exec_driver_sql("DROP TABLE alembic_version")
+    events = []
+    event.listen(eng, "commit", lambda connection: events.append("commit"))
+    event.listen(eng, "rollback", lambda connection: events.append("rollback"))
+    for name in ("stamp", "upgrade"):
+        def spy(cfg, revision, run=getattr(command, name), name=name):
+            run(cfg, revision)
+            assert cfg.attributes["connection"].in_transaction()
+            events.append(name)
+
+        monkeypatch.setattr(db.command, name, spy)
+    init_db(eng)
+    assert events == [*(["stamp"] if legacy else []), "upgrade", "commit"]
+    _assert_schema(eng)
+
+
+@pytest.mark.parametrize("dialect", ["postgresql", "sqlite"])
+def test_init_takes_advisory_lock_first_on_postgresql(monkeypatch, dialect):
+    calls, engine = [], MagicMock()
+    connection = engine.begin.return_value.__enter__.return_value
+    connection.dialect.name = dialect
+    connection.execute.side_effect = lambda statement, params=None: calls.append((str(statement), params))
+    engine.begin.return_value.__exit__.side_effect = lambda *exc: calls.append("commit")
+
+    def tables(_connection):
+        calls.append("inspect")
+        return Mock(get_table_names=lambda: ["rooms"])
+
+    monkeypatch.setattr(db, "inspect", tables)
+    monkeypatch.setattr(db.command, "stamp", lambda cfg, revision: calls.append(("stamp", revision)))
+    monkeypatch.setattr(db.command, "upgrade", lambda cfg, revision: calls.append(("upgrade", revision)))
+    init_db(engine)
+    locked = [
+        ("SELECT pg_advisory_xact_lock(:key)", {"key": db.MIGRATION_LOCK_KEY}),
+        ("CREATE EXTENSION IF NOT EXISTS vector", None),
+    ]
+    assert calls == [
+        *(locked if dialect == "postgresql" else []),
+        "inspect", ("stamp", "0001_initial"), ("upgrade", "head"), "commit",
+    ]
+    assert 0 < db.MIGRATION_LOCK_KEY < 2**63  # PostgreSQL bigint
 
 
 def test_ini_contains_no_database_credentials():

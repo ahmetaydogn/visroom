@@ -1,11 +1,24 @@
 """Yerel fotoğraf okuma, JPEG önizleme ve kanıt çizimi. GPU gerektirmez."""
 
+import re
+import struct
 import uuid
+import warnings
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
+
+# Bozuk veya aşırı büyük bir görseli açarken Pillow ve pillow-heif'in verebildiği hatalar.
+_IMAGE_ERRORS = (
+    Image.DecompressionBombError, UnidentifiedImageError, RuntimeError, EOFError, OSError, ValueError, SyntaxError,
+    struct.error,
+)
+
+
+class MediaReadError(ValueError):
+    """Görsel bozuk, eksik ya da güvenle açılamayacak kadar büyük."""
 
 
 @lru_cache(maxsize=1)
@@ -22,8 +35,11 @@ def _register_heif() -> bool:
 def open_media_image(path: str | Path) -> Image.Image:
     """Telefonun EXIF yönünü piksellere uygula ve dosyadan bağımsız RGB görüntü döndür."""
     _register_heif()
-    with Image.open(path) as image:
-        return ImageOps.exif_transpose(image).convert("RGB")
+    with warnings.catch_warnings():
+        # 108 MP telefon fotoğrafı uyarı eşiğini aşar ama açılabilir. Asıl sınır (~179 MP) DecompressionBombError verir.
+        warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+        with Image.open(path) as image:
+            return ImageOps.exif_transpose(image).convert("RGB")
 
 
 def resolve_media_path(raw_path: str | None, media_dir: str | Path) -> Path | None:
@@ -40,12 +56,53 @@ def resolve_media_path(raw_path: str | None, media_dir: str | Path) -> Path | No
     return None
 
 
-def render_jpeg_thumbnail(path: Path, max_side: int = 480, quality: int = 85) -> bytes:
+def _slashes(path: object) -> str:
+    """Windows ve `repr` ile kaçırılmış ters bölüler dahil bütün ayraçları tek "/" yap."""
+    return re.sub(r"[\\/]+", "/", str(path)).rstrip("/")
+
+
+def mask_local_paths(text: str, media_dir: str | Path) -> str:
+    """Hata metnindeki medya yollarını `<media>/...` biçimine, diğer mutlak yolları yalnızca dosya adına indir.
+    Web adreslerine ve medya dışındaki göreli yollara dokunulmaz."""
+    configured = Path(media_dir)
+    roots = {_slashes(p) for p in (configured, configured.absolute(), configured.resolve())} - {"", "."}
+    # Yol; sürücü, "/" veya çift ters bölü ile ya da göreli MEDIA_DIR ile başlar. "http://" ve "1/2" yol değildir.
+    beginnings = [r"[A-Za-z]:[\\/]", r"/(?!/)", r"\\\\"]
+    if not configured.is_absolute() and (parts := [re.escape(part) for part in configured.parts]):
+        beginnings.append(r"[\\/]+".join(parts) + r"[\\/]")
+    begin = rf"(?<![\w./\\-])(?:{'|'.join(beginnings)})"
+    # Tırnak içindeki yol boşluk içerebilir. Noktalama varsa tırnak yolu değil yolla başlayan bir cümleyi sarıyordur.
+    # Tırnaksız yol ilk boşlukta veya noktalama işaretinde biter.
+    quoted = r"[^'\"\r\n<>|:,;]*"
+    pattern = rf"""(?<='){begin}{quoted}(?=')|(?<="){begin}{quoted}(?=")|{begin}[^\s'"<>|:,;()]*"""
+
+    def shorten(match: re.Match) -> str:
+        path = _slashes(match[0])
+        for root in roots:
+            if path.casefold() == root.casefold() or path.casefold().startswith(f"{root}/".casefold()):
+                return "<media>" + path[len(root):]
+        return path.rsplit("/", 1)[-1]
+
+    return re.sub(pattern, shorten, text)
+
+
+@lru_cache(maxsize=128)
+def _cached_thumbnail(path: str, _mtime_ns: int, _size: int, max_side: int, quality: int) -> bytes:
+    """Değişiklik zamanı ve boyut yalnızca önbellek anahtarıdır: dosya değişince önizleme yeniden üretilir."""
     image = open_media_image(path)
     image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
     buf = BytesIO()
     image.save(buf, "JPEG", quality=quality)
     return buf.getvalue()
+
+
+def render_jpeg_thumbnail(path: Path, max_side: int = 480, quality: int = 85) -> bytes:
+    """Küçük JPEG önizleme. 48 MP HEIC her sayfa yenilemesinde yeniden çözülmesin diye son 128'i bellekte tutulur."""
+    try:
+        stat = path.stat()
+        return _cached_thumbnail(str(path), stat.st_mtime_ns, stat.st_size, max_side, quality)
+    except _IMAGE_ERRORS as exc:
+        raise MediaReadError("Görsel okunamadı") from exc
 
 
 @lru_cache(maxsize=16)

@@ -307,7 +307,7 @@ def test_retention_ignores_legacy_anchorless_sighting_when_protecting_latest(db_
     db_session.add_all([good, legacy])
     db_session.commit()
     report = cleanup_old_media(db_session, media_dir=root, retention_days=30, now=NOW)
-    assert report == CleanupReport(files=1, total_bytes=2, observations=0, sightings=1)
+    assert report == CleanupReport(files=1, total_bytes=2, sightings=1, missing_paths=1)  # oda.jpg diskte yok
     assert real_latest.exists() and not legacy_old.exists()
     assert whereabouts.last_seen(db_session, item.id).evidence_path == str(real_latest)
 
@@ -315,9 +315,9 @@ def test_retention_ignores_legacy_anchorless_sighting_when_protecting_latest(db_
 def test_retention_skips_unverified_paths_and_keeps_locked_file(db_session, root, monkeypatch):
     locked = _file(root / "kilitli.mp4")
     removable = _file(root / "eski.jpg")
-    skipped = [_observation(path) for path in [locked, root, root / "yok.jpg"]]
-    expired = _observation(removable)
-    db_session.add_all([*skipped, expired])
+    skipped = [_observation(path) for path in [locked, root]]
+    expired, lost = _observation(removable), _observation(root / "yok.jpg")
+    db_session.add_all([*skipped, expired, lost])
     db_session.commit()
     unlink = Path.unlink
 
@@ -328,10 +328,10 @@ def test_retention_skips_unverified_paths_and_keeps_locked_file(db_session, root
 
     monkeypatch.setattr(Path, "unlink", unlink_unlocked)
     report = cleanup_old_media(db_session, media_dir=root, retention_days=30, now=NOW)
-    assert report == CleanupReport(files=1, total_bytes=5, observations=1, errors=1)
+    assert report == CleanupReport(files=1, total_bytes=5, observations=1, errors=1, missing_paths=1)
     db_session.expire_all()
     assert locked.exists() and all(obs.image_path for obs in skipped)
-    assert not removable.exists() and expired.image_path is None
+    assert not removable.exists() and expired.image_path is lost.image_path is None
 
 
 def test_cli_dry_run_and_override(db_session, root, monkeypatch, capsys):
