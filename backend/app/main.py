@@ -289,6 +289,7 @@ def system_status(request: Request):
     return SystemStatusOut(
         **counts, **_queue_status(), llm_provider=s.llm_provider, vlm_provider=s.vlm_provider,
         vlm_enabled=s.vlm_enabled, vlm_missing_items_enabled=s.vlm_missing_items_enabled,
+        vlm_reference_search_enabled=s.reference_search_active,
         notebook_specialist_enabled=bool(s.notebook_specialist_weights.strip()),
         max_upload_bytes=MAX_UPLOAD_BYTES, video_max_upload_bytes=s.video_max_upload_bytes,
         video_max_seconds=s.video_max_candidates / s.video_sample_fps if s.video_sample_fps > 0 else 0,

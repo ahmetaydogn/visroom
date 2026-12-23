@@ -1,10 +1,33 @@
 """İsteğe bağlı OpenAI uyumlu metin ve görsel sohbet istemcisi."""
 
 import unicodedata
+from dataclasses import dataclass
 
 import httpx
 
 from .config import Settings, get_settings
+
+
+@dataclass
+class TokenUsage:
+    """Ölçüm boyunca sağlayıcının bildirdiği sayıları, yinelemeler dahil topla."""
+
+    prompt: int = 0
+    completion: int = 0
+    total: int = 0
+    missing: int = 0
+
+    def add(self, usage: dict) -> None:
+        def count(key: str) -> int | None:
+            value = usage.get(key) if isinstance(usage, dict) else None
+            return value if type(value) is int and value >= 0 else None
+
+        prompt, completion, total = count("prompt_tokens"), count("completion_tokens"), count("total_tokens")
+        self.prompt += prompt or 0
+        self.completion += completion or 0
+        if prompt is None or completion is None:
+            self.missing += 1
+        self.total += total if total is not None else (prompt or 0) + (completion or 0)
 
 
 def ascii_header_value(value: str) -> str:
@@ -35,6 +58,7 @@ def chat_completion(
     temperature: float | None = None,
     timeout: float = 120.0,
     settings: Settings | None = None,
+    usage: TokenUsage | None = None,
 ) -> str:
     s = settings or get_settings()
     url = f"{s.cloud_api_base_url.rstrip('/')}/chat/completions"
@@ -63,6 +87,8 @@ def chat_completion(
         raise
 
     data = response.json()
+    if usage is not None:
+        usage.add(data.get("usage", {}) if isinstance(data, dict) else {})
     try:
         text = extract_text_content(data["choices"][0]["message"]["content"])
     except (KeyError, IndexError, TypeError):

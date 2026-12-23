@@ -9,7 +9,9 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   Dış sunucularda HTTPS zorunludur. `CLOUD_API_KEY` yalnızca `.env` içinde tutulur.
   Bulut LLM'e soru metni ve konum olguları, bulut VLM'e işaretli fotoğraf, video karesi veya
   kitap sırtı kırpımı gönderilir. Eksik eşya taraması açıksa bulut VLM'e küçültülmüş tam görüntü
-  ile eşya ve çapa istemleri de gönderilir. Ses kaydı ve video dosyası yerelde kalır.
+  ile eşya ve çapa istemleri de gönderilir. Referansla arama açıksa eşya türü, referans fotoğraflarından
+  kesitler, küçültülmüş tam görüntü ve aday kesiti gönderilir. Yerel tespitte eşya bulunamazsa kaydedilen
+  kesit referans fotoğrafının tamamını kapsar. Ses kaydı ve video dosyası yerelde kalır.
 - **GPU: RTX 4060, 8 GB VRAM.** Modeller aynı anda bellekte tutulmaz: tek GPU worker işleri sırayla yapar,
   aşama aşama boşaltır (taban tespit → `unload_detector()` → gerekiyorsa sırayla H2+ dedektörleri
   → derinlik → `unload_depth()` → gömme → `Vision.unload()`),
@@ -74,7 +76,8 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   uygulama ayarlarından al ve `alembic.ini` içindeki `sqlalchemy.url` alanını boş bırak.
   Bütün göçler tek işlemde çalışır. PostgreSQL'de ilk ifade `pg_advisory_xact_lock` olduğundan aynı anda açılan
   API süreçleri göçleri sırayla uygular. Göçte veya `env.py` içinde ara commit yapma, kilit erken düşer.
-  Son sürüm `0003_fk_indexes`: `sightings.observation_id`, `item_references.item_id` ve `anchors.room_id` indeksleri.
+  `0003_fk_indexes` göçü `sightings.observation_id`, `item_references.item_id` ve `anchors.room_id` indekslerini ekler.
+  Son sürüm `0004_reference_bbox` ile `item_references.bbox` boş kalabilen JSON sütunudur.
 - `backend/app/jobs.py`: iki RQ kuyruğu. Worker kuyrukları `voice visroom` sırasıyla dinler ve sıra önceliktir:
   kullanıcının beklediği ses işleri fotoğraf, video ve referans işlerinden önce alınır. Süren iş bölünmez.
   `rq` her işi ayrı süreçte (fork) çalıştırır: `pipeline._vision` dahil modeller işler arasında bellekte kalmaz,
@@ -120,6 +123,17 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   `VLM_ENABLED` ayarından bağımsızdır. Açıldığında YOLOE'nin hiç bulamadığı adaylar fotoğraf başına
   tek JSON isteğinde sorulur. Referanslı eşyalar, kitaplar, yığın üyeleri ve ortak istemli adaylar hariçtir.
   `VIDEO_MAX_MISSING_VLM_FRAMES=5` taramayı en net beş uygun kareyle sınırlar. `0` yalnızca videoda taramayı kapatır.
+- Referansla arama varsayılan olarak kapalıdır. `VLM_REFERENCE_SEARCH_ENABLED=true`, `VLM_PROVIDER=openai_compat`
+  ve pozitif süre bütçesi birlikte gerekir. `/status` bu koşulların sonucunu `vlm_reference_search_enabled` ile verir.
+  `Vision.unload()` sonrasında ortak `vlm_budget` içinde, konum doğrulamasından önce çalışır. İki arama ve
+  `VLM_ENABLED` bağımsızdır. Kitap olmayan, gömmesi olan ve hiçbir karede tespit edilmeyen eşyalar adaydır.
+  Çapa yoksa sorma. Videoda eşya başına en net `VIDEO_MAX_MISSING_VLM_FRAMES` kareyi sırayla dene.
+  İlk kabulde dur. `0` videoda iki aramayı da kapatır.
+  `worker/vlm.py` içindeki iki ölçülmüş istemi koru. Kimlik sırasından eşit aralıklarla en çok dört referans
+  kesiti seç. Önce oda görüntüsünde bul (en az 80/100 ve özgün görüntüde en az 8×8 piksel), sonra her yanda
+  %15 payla alınan kesiti aynı referanslarla doğrula. Başka bir eşya veya çapayla IoU ≥ 0,50 ise reddet.
+  `with_depth`, `_locate`, konum doğrulaması ve video oylaması ortak kalır. Konum belirsizse kaydetme.
+  Konum doğrulansa da `detail.source=vlm_reference` ve güven 0,70 kalır. Kanıt kutusu özgün koordinattadır.
 - Kitap sırtları için `worker/vlm.py` VLM'e katalog göndermeden açık OCR uygular
   (Ollama'da `num_predict=512`, `repeat_penalty=1.2`). Katalog boşsa çağrı yapılmaz. `textmatch.match_spine_titles`
   Türkçe harfleri katlar, tam metni ve kayan kelime pencerelerini ad ve takma adlarla karşılaştırır.
@@ -180,6 +194,8 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   `seen_at` işleme anı değil çekim zamanıdır (`pipeline._capture_time`): fotoğrafta EXIF, videoda `creation_time`,
   yoksa `obs.created_at`. 2000 öncesi ve 5 dakikadan fazla gelecekteki zamanlar geçersiz sayılır.
   `embed_reference` önce `imgsz=640` veya ayar daha düşükse o değeri dener ve kutuları güven, alan ve merkeze yakınlığa göre puanlar.
+  Gömme ile birlikte özgün koordinattaki kutuyu yazar. Tespit yoksa tüm görüntünün kutusunu yazar.
+  `bbox` boşsa bilgi satırı yaz ve o referansı buluta gönderme. Eski referansları `app.referans_kutulari` ile kuyruğa al.
   DINOv2 gömmesinde uzun ince eşyaların uçları kesilmesin diye `vision.pad_square` kırpmaları gri dolguyla kareye tamamlar.
 - `backend/app/worker/speech.py` Türkçe sesi yerel `faster-whisper medium` ile yazıya döker.
   Yalnızca worker `EXTRAS="[vision,speech]"` ile kurulur. CUDA'da model `visroom:gpu_lock` altında çalışır,
@@ -277,7 +293,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   rollback sonrasında satırları okur. Hata durumunda yeni dosyaları kaldır ve taslağı koru.
 
 ## Komutlar
-GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **1739 passed**.
+GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **1837 passed**.
 Arayüz testlerini proje kökünde `node --test backend/tests/web.test.mjs` ile de çalıştırabilirsin.
 Node bulunmazsa pytest yalnızca bu adımı atlar.
 
@@ -298,7 +314,12 @@ docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /da
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar --vlm-missing  # eksik eşyalar ve kapsama
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/test1     # DOKUNULMAMIŞ: yalnızca sonucu raporla
 # test2 (2. dokunulmamış set, 20 foto) için beklenen.json henüz yok; etiketlenince aynı komutla /data/test2
-# Kişisel eşya (DINOv2) mesafe ve eşik ölçümü; DB'ye yazmaz. Klasörde referans/ ve pozitif/ (isteğe bağlı negatif_zor/) olur.
+# Kutusu boş referansları say. --dry-run olmadan gömme kuyruğuna ekler.
+python -m app.referans_kutulari --dry-run
+# İki kişisel eşya ölçümü de referans/ ve pozitif/ klasörlerini kullanır. negatif_zor/ isteğe bağlıdır.
+# Açık bulut izniyle iki adımlı aramayı ölç. --limit toplam fotoğraf sınırıdır. Ölçülemeyenleri ayrı say.
+python -m app.degerlendir_referans <klasör> --prompts "thermos, bottle, water bottle" [--limit N]
+# Kişisel eşya (DINOv2) mesafe ve eşik ölçümü. Veritabanına yazmaz.
 # Eşik AYARLAYAN araçtır: _DOKUNMA.txt içeren klasörleri reddeder. Dokunulmamış setleri (test1, test2, test_coklu_aci,
 # test_odalar, test_kitaplik) verme.
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir_esya /data/benim_esyam/stanley_termos \
@@ -330,8 +351,8 @@ docker compose exec -w /root/.cache/weights worker python -m app.kesfet /data/od
   `data/test_odalar`, `data/test_kitaplik`. Görsellerine bakma, hatalarını tek tek ayıklayıp düzeltme. Geliştirme
   bittikten sonra yalnızca sonucu raporla, aksi halde sonuç genellemeyi ölçmez. Yeni ayar ihtiyacı görülürse yeni
   fotoğrafla ayrı bir set kur.
-- `app.degerlendir_esya` ve `app.kesfet`, klasörde veya üst dizinlerinden birinde `_DOKUNMA.txt` varsa koddan
-  reddeder (`kesfet.guard_holdout_dir`). Koruma bu dosyaya bağlıdır: yeni holdout setine ekle, hiçbirinden silme.
+- `app.degerlendir_esya`, `app.degerlendir_referans` ve `app.kesfet`, klasörde veya üst dizinlerinden birinde
+  `_DOKUNMA.txt` varsa çalışmayı reddeder (`kesfet.guard_holdout_dir`). Bu dosyayı yeni holdout setine ekle, hiçbirinden silme.
   `app.degerlendir` ve `app.degerlendir_kitaplik` son ölçümde de kullanıldığı için reddetmez.
 - Kural değiştirirken `data/ornek` ve `data/masalar` setlerini `app.degerlendir` ile ölç (biri iyileşip diğeri
   bozulabiliyor: oda2 örneği). Değişiklik kesinleşince `data/test1` setini de ölç ve yalnızca sonucunu raporla.
@@ -377,3 +398,4 @@ README.md'deki "Yol haritası" bölümüne bak ve aşama bitince işaretle.
 - [x] **Görev A9** — TV ünitesini televizyondan bulma, halıyı yataktan ayırma, eşyayı zayıf kanıtla oda değiştirmeme.
 - [x] **Görev A10** — Videonun net ve farklı karelerinden oda kurma, iki çözünürlükte mobilya bulma ve onaydan sonra aynı videoyu tarama.
 - [x] **Görev A11** — Fotoğraf ve video taramasında mobilyaya ikinci bakış, ölçümde `--tek-bakis` ile karşılaştırma.
+- [x] **Görev A12** — Yerelde bulunamayan kişisel eşyayı bulut VLM ile referans kesitlerinden arama ve ikinci kesitle doğrulama.

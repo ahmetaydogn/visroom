@@ -249,6 +249,13 @@ Eski `create_all` kurulumundan geçerken API ve worker imajlarını `docker comp
 
 `0002_sighting_evidence` göçü `sightings.evidence_path` sütununu ekler. Eski kayıtlar korunur ve bu sütun `NULL` kalır. Worker yeni taramalarda kanıt karelerini `MEDIA_DIR/evidence/` dizinine yazar. `0003_fk_indexes` göçü sık sorgulanan üç yabancı anahtara indeks ekler.
 
+`0004_reference_bbox` göçü `item_references.bbox` sütununu ekler. Worker gömme sırasında eşya kutusunu özgün fotoğraf koordinatlarında kaydeder. Eski referanslar kutu hesaplanana kadar yerel eşleştirmede kullanılabilir ve buluta gönderilmez. Göçten sonra önce sayıyı kontrol edin, ardından gerekirse kutusu boş olanları yeniden gömme kuyruğuna alın.
+
+```bash
+python -m app.referans_kutulari --dry-run
+python -m app.referans_kutulari
+```
+
 Geçerli sürümü `docker compose exec api alembic current` ile kontrol edebilirsiniz. Bağlantı adresi uygulamanın `DATABASE_URL` ayarından gelir. `backend/alembic.ini` içindeki `sqlalchemy.url` boş kalır.
 
 Yeni şema değişikliklerinde modelleri güncelledikten sonra bir göç taslağı oluşturun. Çalışan konteynerler kodu salt okunur bağladığı için komut `backend/` klasörünü ayrı bir yola yazılabilir bağlar:
@@ -267,6 +274,7 @@ Uygulamadan önce `backend/alembic/versions/` altındaki dosyanın her iki yön�
 | --- | --- |
 | `LLM_PROVIDER=openai_compat` | Soru metni ve ilgili konum bilgileri. Sesli sorularda yazıya dökülen metin kullanılır. |
 | `VLM_PROVIDER=openai_compat` | Konum doğrulaması için işaretli fotoğraf veya video karesi, kitap okumak için yalnızca ilgili kırpım. Eksik eşya taraması da açıksa küçültülmüş tam görüntü ile eşya ve çapa istemleri gönderilir. |
+| Ayrıca `VLM_REFERENCE_SEARCH_ENABLED=true` | Eşyanın türü, referans fotoğraflarından en çok dört kesit, küçültülmüş tam oda fotoğrafı veya video karesi ve doğrulama için aday eşyanın kesiti gönderilir. Yerel dedektör referansta kutu bulamadıysa kesit referans fotoğrafının tamamını kapsar. |
 
 **Ses kaydı ve video dosyası yerelde kalır.** VLM için görüntü kabul eden bir model seçin. Dış sunucularda HTTPS zorunludur. `CLOUD_API_KEY` değerini yalnızca `.env` içinde tutun. OpenRouter örneğini [`.env.example`](.env.example) dosyasında bulabilirsiniz. Değişiklikleri `docker compose up -d api worker` ile uygulayın.
 
@@ -294,13 +302,33 @@ Varsayılan `VLM_MISSING_ITEMS_ENABLED=false` ayarında tarama ek çağrı veya 
 
 Değişiklikleri `docker compose up -d worker` ile uygulayın.
 
+### Referansla kişisel eşya arama
+
+`VLM_REFERENCE_SEARCH_ENABLED=false` varsayılandır. Arama yalnızca bu ayar açıkken, `VLM_PROVIDER=openai_compat` seçiliyken ve süre bütçesi pozitifken çalışır. `GET /status` yanıtındaki `vlm_reference_search_enabled` bu üç koşulu birlikte gösterir. `VLM_ENABLED` konum doğrulamasını ve kitap okumayı, `VLM_MISSING_ITEMS_ENABLED` referanssız eşya aramasını ayrı ayrı yönetir.
+
+Worker yerel eşleştirmenin bulamadığı, gömmesi hazır kişisel eşyaları arar. Kitaplar ve yığın üyeleri kapsam dışıdır. Konumu belirsiz bir tespit de eşyanın görüldüğü anlamına gelir. Videoda tek bir karede bile tespit varsa o eşya yeniden aranmaz.
+
+1. Çapa bulunan görüntüde eşya başına ayrı bir istek yapılır. Modelin güven puanı en az 80/100 ve kutunun her kenarı özgün fotoğrafta en az 8 piksel olmalıdır.
+2. Model, kutunun her yanında %15 pay bırakılarak alınan kesiti aynı referanslarla karşılaştırır. İkinci onay gelmezse veya kutu başka bir eşya ya da çapayla çakışırsa (IoU ≥ 0,50) aday elenir.
+3. Konum geometriyle ve açıksa mevcut VLM doğrulamasıyla belirlenir. Belirsiz konum kaydedilmez. Kanıt karesinde eşya kutusu çizilir. Kayıtta `detail.source=vlm_reference` ve güven 0,70 olur.
+
+Videoda her eşya için çapa görünen en net `VIDEO_MAX_MISSING_VLM_FRAMES` kare sırayla denenir. İlk kabulde o eşya için arama durur. `0` iki aramayı da yalnızca videoda kapatır. Bozuk yanıt aynı adımda bir kez yinelenir. Tüm çağrılar gözlemin `VLM_BUDGET_SECONDS` süresini paylaşır.
+
+Geliştirme setinde aramayı tek başına ölçmek için worker ortamında aşağıdaki komutu kullanın. Bu komut da aynı bulut iznini gerektirir. Referansları yerel dedektörle keser, ardından taramadaki iki adımı çalıştırır. Veritabanına yazmaz. `_DOKUNMA.txt` içeren setleri reddeder.
+
+```bash
+python -m app.degerlendir_referans <klasör> --prompts "thermos, bottle, water bottle" --limit 10
+```
+
+`referans/` ve `pozitif/` zorunlu, `negatif_zor/` isteğe bağlıdır. `--limit` pozitif ve zor negatif fotoğrafların toplamını sınırlar. İki gruptan sırayla birer fotoğraf alınır. Sınır verilmezse tümü ölçülür. Çıktıda doğru tespit, kaçan eşya, yanlış tespit, doğru ret ve sağlayıcının bildirdiği token sayıları yer alır. Ağ hatası, bozuk yanıt veya süre aşımı yüzünden ölçülemeyen fotoğraflar ayrı sayılır.
+
 ### Oda videosu tarama (Seçenek A+)
 
 **Tara** sayfasında odayı seç. MP4, MOV, WebM, MKV, AVI veya M4V dosyasını seçip ya da alana sürükleyip **Yükle ve tara** düğmesine bas. Varsayılan yükleme sınırı **100 MB**. Tarama videonun ilk **30 saniyesini** kapsar. Çekim sırasında kamerayı yavaşça hareket ettir.
 
 1. **Kare seçimi.** `POST /observations/video`, `room_id` ve `video` form alanlarını alır. Video yerelde saklanır. FFmpeg saniyede 2 kare örnekler. İlk 60 adaydan bulanık veya birbirine çok benzeyen kareler elenir ve en fazla 10 anahtar kare seçilir. Geçici JPEG dosyaları hata durumunda da silinir.
 2. **Toplu işleme.** Worker, yüklü Ollama modelini boşaltır. YOLOE tüm kareleri tarar. Ardından gerekirse H2+ modelleri sırayla çalışır. Derinlik modeli yalnızca tespit yapılan kareleri işler. Her aşamanın sonunda ilgili model boşaltılır. Geometri ve DINOv2 eşleştirmesi tamamlandığında `Vision.unload()` çağrılır.
-3. **Görsel doğrulama.** VLM gerekirse belirsiz konumları kontrol eder. Kitap sırtlarını okumak için kitaplık ve kitapların en geniş alanı kapladığı en fazla üç kare seçilir. Alanlar eşitse daha net kareye öncelik verilir.
+3. **Görsel doğrulama.** Açıksa önce referansla arama yapılır. VLM gerekirse belirsiz konumları kontrol eder. Kitap sırtlarını okumak için kitaplık ve kitapların en geniş alanı kapladığı en fazla üç kare seçilir. Alanlar eşitse daha net kareye öncelik verilir.
 4. **Oylama.** Her eşya için en çok oy alan konumun en güvenilir tespiti kaydedilir. Konumu belirsiz tespitler oylamaya katılmaz. En yüksek oy sayısında eşitlik varsa o eşya için kayıt oluşturulmaz.
 
 Arayüz, işi `GET /observations/{obs_id}` ile izler ve sonuçları `GET /observations/{obs_id}/sightings` ile alır. **3/5 kare**, taranan beş anahtar karenin üçünde aynı konumun bulunduğunu gösterir. Bu sayılar sırasıyla `detail.video_frames` ve `detail.video_total_frames` alanlarında saklanır.
@@ -400,7 +428,18 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`1739 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`1837 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+
+### Referansla bulut araması
+
+Bu sürümün koduyla, `data/benim_esyam` altındaki 7 geliştirme setinde ve `deepseek-flash` ile ölçüldü (231 fotoğraf ve eşya çifti, yaklaşık 263 bin token):
+
+| | Doğru | Yanlış |
+| --- | --- | --- |
+| Yerel DINOv2 (eşik 0,35) | 13/21 | 0/210 |
+| Yerel, kaçırınca referansla arama | **19/21** | 0/210 |
+
+Yanıtlar her çalıştırmada birebir aynı değildir: aynı istemlerle yapılan ön denemede sonuç 20/21 doğru ve 1/210 yanlıştı. İkinci adım olmadan yanlışlar 14/210 oluyordu, çoğu birbirine benzeyen siyah farelerdi. İstemler bu setlerde ayarlandı. Ayara girmeyen kendi eşyalarımızla yapılan sınavda 14/14 doğru ve 1/263 yanlış çıktı, ancak üç eşyanın referansı aynı videodan geliyordu. Modelin kutusu yer hesabına yeter ama yerel dedektörünki kadar sıkı değildir, kanıt karesinde biraz kayabilir. Gerçek bir oda videosunda 18 çağrı ve 18 bin token kullanıldı.
 
 ### Mobilyaya ikinci bakış
 
@@ -538,4 +577,5 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev A9** — TV ünitesini televizyondan bulma, halıyı yataktan ayırma, eşyayı zayıf kanıtla oda değiştirmeme.
 - [x] **Görev A10** — Videonun net ve farklı karelerinden oda kurma, iki çözünürlükte mobilya bulma ve onaydan sonra aynı videoyu tarama.
 - [x] **Görev A11** — Fotoğraf ve video taramasında mobilyaya ikinci bakış, ölçümde `--tek-bakis` ile karşılaştırma.
+- [x] **Görev A12** — Yerelde bulunamayan kişisel eşyayı bulut VLM ile referans kesitlerinden arama ve ikinci kesitle doğrulama.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

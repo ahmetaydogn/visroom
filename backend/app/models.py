@@ -84,6 +84,7 @@ class ItemReference(Base):
     item_id: Mapped[int] = mapped_column(ForeignKey("items.id"), index=True)
     image_path: Mapped[str] = mapped_column(String(500))
     embedding = mapped_column(Vector(EMBED_DIM), nullable=True)  # worker doldurur
+    bbox: Mapped[list[float] | None] = mapped_column(JSON(none_as_null=True))  # özgün fotoğrafın koordinatları
     item: Mapped[Item] = relationship(back_populates="references")
 
 

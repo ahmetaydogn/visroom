@@ -542,9 +542,24 @@ def test_status_counts_and_defaults(home, client, db_session, redis_up):
         "processing_observations": 0, "max_upload_bytes": 20 * 1024 * 1024, "video_max_upload_bytes": 100 * 1024 * 1024,
         "video_max_seconds": 30,
         "llm_provider": "ollama", "vlm_provider": "ollama", "vlm_enabled": True, "vlm_missing_items_enabled": False,
+        "vlm_reference_search_enabled": False,
         "notebook_specialist_enabled": False, "video_delete_raw_after_process": False, "media_bytes": 0,
     }
     redis_up.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("provider, enabled, budget, active", [
+    ("ollama", True, 300, False), ("openai_compat", False, 300, False),
+    ("openai_compat", True, 300, True), ("openai_compat", True, 0, False),
+])
+def test_reference_search_status(client, redis_down, monkeypatch, provider, enabled, budget, active):
+    monkeypatch.setenv("VLM_REFERENCE_SEARCH_ENABLED", str(enabled))
+    monkeypatch.setenv("VLM_PROVIDER", provider)
+    monkeypatch.setenv("VLM_ENABLED", "false")
+    monkeypatch.setenv("VLM_BUDGET_SECONDS", str(budget))
+    monkeypatch.setenv("CLOUD_API_KEY", "örnek")
+    get_settings.cache_clear()
+    assert client.get("/status").json()["vlm_reference_search_enabled"] is active
 
 
 def test_status_on_empty_database(client, redis_down):

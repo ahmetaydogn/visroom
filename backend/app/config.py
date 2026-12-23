@@ -27,7 +27,8 @@ class Settings(BaseSettings):
     vlm_model: str = "qwen3-vl:4b-instruct"
     vlm_enabled: bool = True
     vlm_missing_items_enabled: bool = False
-    # Bir gözlemdeki tüm VLM çağrılarının (konum doğrulama, kitap sırtı, eksik eşya) ortak süresi (sn). Dolunca kalan
+    vlm_reference_search_enabled: bool = False
+    # Bir gözlemdeki tüm VLM çağrılarının (konum, kitap sırtı ve iki eşya araması) ortak süresi (sn). Dolunca kalan
     # çağrılar atlanır: iş süresi sınırı (900 sn) aşılıp hazır sonuçlar kaybolmasın. 0 bütün VLM çağrılarını atlar.
     vlm_budget_seconds: float = Field(default=300.0, ge=0.0)
     cloud_api_base_url: str = "https://openrouter.ai/api/v1"
@@ -88,6 +89,10 @@ class Settings(BaseSettings):
     @property
     def specialists_enabled(self) -> bool:
         return bool(self.notebook_specialist_weights or self.weak_openvocab_weights)
+
+    @property
+    def reference_search_active(self) -> bool:
+        return self.vlm_reference_search_enabled and self.vlm_provider == "openai_compat" and self.vlm_budget_seconds > 0
 
     @field_validator("ollama_url")
     @classmethod

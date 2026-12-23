@@ -8,17 +8,18 @@ import json
 import logging
 import math
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from typing import TypeVar
 
 import httpx
 import numpy as np
 from PIL import Image, ImageDraw
 
 from .. import cloud_ai
-from ..config import get_settings
+from ..config import Settings, get_settings
 from ..llm import strip_thinking
 from ..spatial import Box
 from ..textmatch import normalize
@@ -29,6 +30,7 @@ WIDE_STRIP_RATIO = 2.5  # daha geniş raf şeridi MAX_SIDE'a küçülünce sırt
 STRIP_OVERLAP = 0.18    # komşu parçaların ortak payı: kesim yerindeki sırt en az bir parçada bütün kalsın
 VLM_TIMEOUT = 180.0     # sn: tek isteğin üst sınırı (soğuk model yüklemesi ~164 sn ölçüldü)
 log = logging.getLogger(__name__)
+T = TypeVar("T")
 
 
 @dataclass
@@ -248,8 +250,132 @@ def crop_region(image: Image.Image, box: Box, pad_frac: float = 0.08, max_side: 
     right = min(image.width, math.ceil(box.x2 + dx))
     bottom = min(image.height, math.ceil(box.y2 + dy))
     if left >= right or top >= bottom:
-        raise ValueError("Kitap bölgesi görüntünün dışında veya boş")
+        raise ValueError("Kesit görüntünün dışında veya boş")
     return resize_for_inference(image.crop((left, top, right, bottom)), max_side)[0]
+
+
+def reference_sample(ordered: list[T]) -> list[T]:
+    """Sıralı referanslardan ilk ve son dahil en çok dört tanesini eşit aralıklarla seç."""
+    if len(ordered) <= 4:
+        return ordered
+    return [ordered[round(i * (len(ordered) - 1) / 3)] for i in range(4)]
+
+
+def _reference_json(text: str) -> dict:
+    if not isinstance(text, str):
+        raise ValueError("Referans yanıtı metin olmalı")
+    # Modeller JSON'u kod bloğuna sarabiliyor veya önüne bir cümle yazabiliyor. Liste geçerli yanıt değildir.
+    text = strip_thinking(text)
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or "[" in text[:start]:
+        raise ValueError("Referans yanıtında JSON nesnesi yok")
+    data = json.loads(text[start:end + 1])
+    if not isinstance(data, dict):
+        raise ValueError("Referans yanıtı JSON nesnesi olmalı")
+    return data
+
+
+def parse_reference_box(text: str, size: tuple[int, int]) -> Box | None:
+    """Geçerli ret için None, bozuk yanıt için ValueError. Kutuyu özgün fotoğrafa taşı."""
+    data = _reference_json(text)
+    if data.get("found") is False:
+        return None
+    confidence = data.get("confidence")
+    if data.get("found") is not True or type(confidence) not in (int, float) or not 0 <= confidence <= 100:
+        raise ValueError("Geçersiz tespit veya güven puanı")
+    if confidence < 80:
+        return None
+    coords = data.get("box")
+    # Kapalı aralık denetimi NaN ve sonsuz değerleri de dışlar. bool bir koordinat değildir.
+    if not isinstance(coords, list) or len(coords) != 4 or not all(
+        type(n) in (int, float) and 0 <= n <= 1000 for n in coords
+    ):
+        raise ValueError("Geçersiz referans kutusu")
+    x1, y1, x2, y2 = coords
+    if x2 <= x1 or y2 <= y1:
+        raise ValueError("Boş veya ters referans kutusu")
+    w, h = size
+    if (x2 - x1) * w / 1000 < 8 or (y2 - y1) * h / 1000 < 8:
+        return None
+    return Box(x1 * w / 1000, y1 * h / 1000, x2 * w / 1000, y2 * h / 1000)
+
+
+def parse_reference_match(text: str) -> bool:
+    same = _reference_json(text).get("same")
+    if type(same) is not bool:
+        raise ValueError("Referans karşılaştırması doğru veya yanlış olmalı")
+    return same
+
+
+class ReferenceSearchError(RuntimeError):
+    """Arama tamamlanamadı. Ölçümde geçerli bir ret olarak sayılmamalı."""
+
+
+def _reference_request(
+    s: Settings, parts: list[str | Image.Image], parse: Callable[[str], T], usage: cloud_ai.TokenUsage | None,
+) -> T:
+    """Yalnızca bozuk yanıtı aynı görsellerle bir kez daha dene. Ağ hatasını çağıran ele alır."""
+    content = [
+        {"type": "text", "text": part} if isinstance(part, str) else
+        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{_encode(part)}"}}
+        for part in parts
+    ]
+    for _ in range(2):
+        if vlm_budget_exhausted() or (timeout := _request_timeout()) <= 0:
+            raise ReferenceSearchError("VLM süre bütçesi doldu")
+        try:
+            text = cloud_ai.chat_completion(
+                [{"role": "user", "content": content}], model=s.cloud_vlm_model, temperature=0, max_tokens=1024,
+                timeout=timeout, settings=s, usage=usage,
+            )
+            if vlm_budget_exhausted():
+                raise ReferenceSearchError("VLM süre bütçesi doldu")
+            return parse(text)
+        except (ValueError, RecursionError):
+            continue
+    raise ReferenceSearchError("VLM'den geçerli yanıt alınamadı")
+
+
+def find_reference(
+    image: Image.Image, name: str, references: list[Image.Image], *, usage: cloud_ai.TokenUsage | None = None,
+) -> Box | None:
+    """Önce odada ara, sonra adayın kesitini aynı referanslarla doğrula. Yalnızca açık bulut izniyle çalışır."""
+    s = get_settings()
+    if not s.reference_search_active or not references or not name:
+        return None
+    if vlm_budget_exhausted():
+        raise ReferenceSearchError("VLM süre bütçesi doldu")
+    refs = reference_sample(references)
+    try:
+        box = _reference_request(s, [
+            f"REFERENCE: the user's own {name}.",
+            *(resize_for_inference(ref, 512)[0] for ref in refs),
+            "ROOM photo:",
+            resize_for_inference(image, 2048)[0],
+            f"Is this SAME individual {name} visible in the ROOM photo? The angle, distance and lighting may differ. "
+            f"Another {name} of a different color, shape, brand or pattern does NOT count: compare the details. "
+            "If you are not sure it is the same one, answer false. "
+            'Return ONLY JSON: {"found": true or false, "confidence": 0-100, "box": [x1, y1, x2, y2]} '
+            "where box is the object in the ROOM photo in 0-1000 normalized coordinates, or null if not found.",
+        ], lambda text: parse_reference_box(text, image.size), usage)
+        if box is None:
+            return None
+        same = _reference_request(s, [
+            f"REFERENCE photo(s) of the user's own {name}:",
+            *(resize_for_inference(ref, 768)[0] for ref in refs),
+            "CANDIDATE cut from another photo:",
+            crop_region(image, box, pad_frac=0.15, max_side=768),
+            f"Decide whether the CANDIDATE is the same individual {name} as the REFERENCE, not just the same kind "
+            "of object. First compare color, shape and proportions, lid or buttons, logo or pattern. "
+            "Ignore differences explained by angle, distance, blur or lighting. "
+            'Return ONLY JSON: {"differences": "short list of real differences or none", "same": true or false}',
+        ], parse_reference_match, usage)
+        return box if same is True else None
+    except (JobTimeoutException, ReferenceSearchError):
+        raise
+    except Exception as exc:
+        # Sağlayıcı yanıtında hassas veri olabilir.
+        raise ReferenceSearchError(f"Referans araması başarısız oldu ({type(exc).__name__})") from None
 
 
 def needs_vertical_rotation(image: Image.Image, min_ratio: float = 1.15) -> bool:

@@ -175,6 +175,16 @@ test("Bulut, kapalı ve bilinmeyen durumlar ayrı anlatılır", () => {
   for (const scan of [false, true]) assert.doesNotMatch(privacy(null, scan), /bu bilgisayarda|bulut/);
 });
 
+test("Yalnızca referansla arama açıkken de buluta gönderilen görseller açıklanır", () => {
+  const s = { vlm_provider: "openai_compat", vlm_enabled: false, vlm_missing_items_enabled: false };
+  assert.doesNotMatch(privacy(s, true), /referans/);
+  s.vlm_reference_search_enabled = true;
+  assert.equal(visualProvider(s), "openai_compat");
+  assert.match(privacy(s, true), /referans fotoğraflarından kesitler.*küçültülmüş tam görüntü/);
+  assert.match(privacy(s, true), /fotoğrafın tamamını kapsar/);
+  assert.doesNotMatch(privacy(s, true), /kitap sırtı|mobilya istemleri/);
+});
+
 test("Yükleme türü, oda ve bayt sınırları istekten önce denetlenir", () => {
   const status = { max_upload_bytes: 3, video_max_upload_bytes: 5 };
   for (const [file, path, key] of [

@@ -378,6 +378,7 @@ def test_embed_reference_stages(fake_pipeline, tmp_path, imgsz, sizes):
     assert all(call.args[1] == ["thermos", "bottle"] for call in v.detect.call_args_list)
     v.unload_detector.assert_called_once()
     assert v.embed.call_args.args[0][0].size == (40, 30)
+    assert ref.bbox == [0, 0, 40, 30]
     assert ref.embedding == [0.1, 0.2]
     v.unload.assert_called_once()
 
@@ -517,6 +518,7 @@ def test_embed_reference_crops_original_resolution(fake_pipeline, tmp_path, monk
     pipeline.embed_reference(1)
     assert v.detect.call_args.args[0].size == (100, 50)
     assert v.embed.call_args.args[0][0].size == (80, 120)  # (30-10)*4 x (40-10)*4
+    assert ref.bbox == [40, 40, 120, 160]
 
 
 def test_process_saves_bbox_in_original_coordinates(db_session, tmp_path, monkeypatch):

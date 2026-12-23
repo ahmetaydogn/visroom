@@ -38,7 +38,8 @@ from .vision import (
     scale_box, second_look, select_reference_box, select_shelf_with_fallback, with_depth, with_tv_stand,
 )
 from .vlm import (
-    ask_on, find_missing_items, has_vertical_spines, read_book_spines, vlm_budget, vlm_budget_exhausted,
+    ReferenceSearchError, ask_on, find_missing_items, find_reference, has_vertical_spines, read_book_spines,
+    reference_sample, vlm_budget, vlm_budget_exhausted,
 )
 
 log = logging.getLogger("visroom.worker")
@@ -57,6 +58,22 @@ def vision() -> Vision:
     return _vision
 
 
+def reference_target(v: Vision, image: Image.Image, prompts: list[str], s: Settings) -> tuple[Image.Image, Box]:
+    """Gömme ve ölçümde aynı kesiti kullan. Tespiti küçük görüntüde yap, özgün çözünürlükten kes."""
+    work_img, scale = resize_for_inference(image, s.max_image_side)
+    ref_imgsz = min(640, s.detect_imgsz)
+    dets = v.detect(work_img, prompts, imgsz=ref_imgsz)
+    if not dets and s.detect_imgsz != ref_imgsz:
+        dets = v.detect(work_img, prompts, imgsz=s.detect_imgsz)
+    best = select_reference_box(dets, work_img.size)
+    if best is not None:
+        box = scale_box(best, 1.0 / scale)
+        target = crop(image, box)
+        if target is not None:
+            return target, box
+    return image, Box(0, 0, image.width, image.height)
+
+
 def embed_reference(reference_id: int, setup_key: int | None = None) -> None:
     """Referans fotoğraftaki eşyayı kırp ve gömmesini kaydet."""
     s = get_settings()
@@ -70,17 +87,10 @@ def embed_reference(reference_id: int, setup_key: int | None = None) -> None:
                     return
                 image = open_image(ref.image_path)
                 unload_ollama_if_loaded(s.ollama_url)
-                # Tespit küçültülmüş görüntüde; DINOv2 kırpması orijinalden (küçük eşyada detay kaybolmasın).
-                work_img, scale = resize_for_inference(image, s.max_image_side)
-                prompts = prompt_list(ref.item.detector_prompt)
-                ref_imgsz = min(640, s.detect_imgsz)
-                dets = vision().detect(work_img, prompts, imgsz=ref_imgsz)
-                if not dets and s.detect_imgsz != ref_imgsz:
-                    dets = vision().detect(work_img, prompts, imgsz=s.detect_imgsz)
+                target, box = reference_target(vision(), image, prompt_list(ref.item.detector_prompt), s)
                 vision().unload_detector()
-                best = select_reference_box(dets, work_img.size)
-                target = crop(image, scale_box(best, 1.0 / scale)) if best is not None else None
-                ref.embedding = vision().embed([image if target is None else target])[0]
+                ref.embedding = vision().embed([target])[0]
+                ref.bbox = [box.x1, box.y1, box.x2, box.y2]
                 session.commit()
         except Exception:
             log.exception("referans %s gömmesi başarısız", reference_id)
@@ -240,6 +250,7 @@ class _Catalog:
     item_names: dict[int, str]
     item_prompts: dict[int, set[str]]
     refs: dict[int, list[list[float]]]
+    reference_items: list[Item]
     no_ref: list[Item]
     no_ref_owners: Counter[str]
     elsewhere: set[int]  # son bilinen yeri başka bir oda olan referanssız eşyalar
@@ -320,6 +331,9 @@ def _prepare_catalog(session, obs: Observation, s: Settings, seen_at: datetime) 
         furniture_groups=[group for group in furniture_groups if group],
         no_chain=set(anchor_owners) | extra_distractors, shelf_ids=shelf_ids,
         item_names={it.id: it.name for it in items}, item_prompts=item_prompts, refs=refs,
+        reference_items=[
+            it for it in tracked if it.id in refs and it.id not in book_ids
+        ] if s.reference_search_active else [],
         no_ref=no_ref, elsewhere={item_id for item_id, room_id in last_rooms.items() if room_id != obs.room_id},
         # Yine de istemin ortağıdır: gördüğümüz "bottle" onunki de olabilir, tek referanssız eşyaya verilmemeli.
         no_ref_owners=Counter(p for it in unembedded for p in item_prompts[it.id]),
@@ -528,6 +542,79 @@ def _read_frame_books(frame: _Frame, obs: Observation, catalog: _Catalog, missin
     ))
 
 
+def _reference_crops(item: Item, media_dir: str) -> list[Image.Image]:
+    """Yalnızca kayıtlı kutuyu gönder. Eski veya bozuk kayıtta tam fotoğrafa dönme."""
+    ready = []
+    for ref in item.references:
+        if not ref.bbox:
+            log.info("Referans %s için kutu yok, bulut aramasında atlandı", ref.id)
+        else:
+            ready.append(ref)
+    crops = []
+    for ref in reference_sample(sorted(ready, key=lambda r: r.id)):
+        try:
+            path = resolve_media_path(ref.image_path, media_dir)
+            if path is None or not isinstance(ref.bbox, list) or len(ref.bbox) != 4:
+                raise ValueError
+            with open_image(path) as image:
+                piece = crop(image, Box(*ref.bbox))
+            if piece is not None:
+                crops.append(piece)
+        except JobTimeoutException:
+            raise
+        except Exception as exc:
+            log.warning("Referans %s kesilemedi (%s)", ref.id, type(exc).__name__)
+    return crops
+
+
+def _find_references(
+    frames: list[_Frame], obs: Observation, catalog: _Catalog, s: Settings,
+    sharpness: Callable[[_Frame], float] | None = None,
+) -> None:
+    """Tüm karelerde kayıp olan her eşyayı, çapa görünen en net karelerden başlayarak ara."""
+    seen = {sg.item_id for frame in frames for sg in frame.sightings}
+    candidates = [it for it in catalog.reference_items if it.id not in seen]
+    eligible = [frame for frame in frames if frame.anchor_boxes]
+    if not candidates or not eligible or vlm_budget_exhausted():
+        return
+    if sharpness is not None:
+        if s.video_max_missing_vlm_frames <= 0:
+            return
+        eligible.sort(key=sharpness, reverse=True)
+        eligible = eligible[:s.video_max_missing_vlm_frames]
+    for item in candidates:
+        if vlm_budget_exhausted():
+            return
+        prompts = prompt_list(item.detector_prompt)
+        if not prompts or not (refs := _reference_crops(item, s.media_dir)):
+            continue
+        for frame in eligible:
+            if vlm_budget_exhausted():
+                return
+            try:
+                original = find_reference(frame.image, prompts[0], refs)
+            except ReferenceSearchError as exc:
+                log.warning("Gözlem %s, eşya %s atlandı (%s)", obs.id, item.id, exc)
+                break
+            if original is None:
+                continue
+            # Tespitler özgün, çapalar çalışma boyutunda. Önceki VLM tespitleri de kutularını tüketir.
+            if any(sg.bbox and box_iou(original, Box(*sg.bbox)) >= SAME_OBJECT_IOU for sg in frame.sightings):
+                continue
+            box = scale_box(original, 1.0 / frame.to_orig)
+            if any(box_iou(box, anchor) >= SAME_OBJECT_IOU for anchor in frame.anchor_boxes.values()):
+                continue
+            box = with_depth(box, frame.depth)
+            sg = _locate(
+                item.id, obs, box, frame.anchor_boxes, catalog.anchor_by_id, 0.70, frame.depth, frame.to_orig,
+                img_h=frame.work_img.height, seen_at=catalog.seen_at,
+            )
+            sg.detail = {**sg.detail, "source": "vlm_reference"}
+            frame.sightings.append(sg)
+            frame.uncertain.append((sg, box, prompts[0]))
+            break
+
+
 def _missing_items(
     frame: _Frame, catalog: _Catalog, located: set[int] | frozenset[int] = frozenset(),
 ) -> list[tuple[Item, str]]:
@@ -612,12 +699,16 @@ def _process_photo(session, obs: Observation, created: list[str] | None = None) 
     v.unload_depth()
     _match_frame(v, frame, catalog, obs, s.match_threshold)
 
-    # Eksik eşya taraması tek başına açıkken de önce Vision boşaltılır.
+    # İki arama da konum doğrulamasından bağımsız açılabilir.
     check_locations = s.vlm_enabled and bool(frame.uncertain or catalog.books)
-    if frame.anchor_boxes and (check_locations or (s.vlm_missing_items_enabled and _missing_items(frame, catalog))):
+    if frame.anchor_boxes and (
+        check_locations or catalog.reference_items or (s.vlm_missing_items_enabled and _missing_items(frame, catalog))
+    ):
         v.unload()
         with vlm_budget(s.vlm_budget_seconds):
-            if check_locations:
+            if catalog.reference_items:
+                _find_references([frame], obs, catalog, s)
+            if s.vlm_enabled:
                 _ask_vlm(frame.work_img, frame.uncertain, frame.anchor_boxes, catalog.anchor_by_id, frame.depth)
                 missing = _missing_books(frame, catalog)
                 if missing:
@@ -678,7 +769,7 @@ def _ask_video_locations(
 
 
 def _video_vlm(frames: list[_Frame], obs: Observation, catalog: _Catalog) -> None:
-    """Önce geometri oylaması, sonra yalnızca belirsiz eşyalar: konum doğrulama, kitap okuma, eksik eşya taraması."""
+    """Referansla bulunanlar da konum doğrulamasına ve kare oylamasına katılır."""
     s = get_settings()
     scores: dict[int, float] = {}
 
@@ -687,6 +778,8 @@ def _video_vlm(frames: list[_Frame], obs: Observation, catalog: _Catalog) -> Non
             scores[id(frame)] = sharpness_score(frame.image)
         return scores[id(frame)]
 
+    if catalog.reference_items:
+        _find_references(frames, obs, catalog, s, sharpness)
     if s.vlm_enabled:
         confirmed = confirmed_items([frame.sightings for frame in frames])
         _ask_video_locations(frames, catalog, confirmed, sharpness)
@@ -758,7 +851,7 @@ def _process_video(
         # DINOv2 dahil tüm modelleri VLM'den önce ve hata durumunda da boşalt.
         v.unload()
 
-    if s.vlm_enabled or s.vlm_missing_items_enabled:
+    if s.vlm_enabled or s.vlm_missing_items_enabled or catalog.reference_items:
         with vlm_budget(s.vlm_budget_seconds):
             _video_vlm(frames, obs, catalog)
     # VLM'in sonradan eklediği kutusuz tespitler de kendi karelerini korur.
@@ -903,8 +996,11 @@ def _ask_vlm(
         detail = {key: value for key, value in (sg.detail or {}).items() if key != "neighbors"}
         if near := _neighbor_names(box, anchor_boxes, anchor_by_id, aid, depth):
             detail["neighbors"] = near
-        sg.detail = {**detail, "source": "vlm"}
-        sg.confidence = float(sg.confidence) * 0.8
+        # Referansla iki adımda doğrulanan eşyanın sabit güvenini ve kimlik kaynağını koru.
+        if detail.get("source") != "vlm_reference":
+            detail["source"] = "vlm"
+            sg.confidence = float(sg.confidence) * 0.8
+        sg.detail = detail
 
 
 def _overlap(a, b) -> float:

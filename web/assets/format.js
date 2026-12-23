@@ -93,7 +93,8 @@ export function imageAllowed(url) {
 
 export function visualProvider(status) {
   if (!status) return null;
-  if (status.vlm_enabled === false && status.vlm_missing_items_enabled === false) return "off";
+  if (status.vlm_enabled === false && status.vlm_missing_items_enabled === false &&
+      !status.vlm_reference_search_enabled) return "off";
   return status.vlm_provider;
 }
 
@@ -107,7 +108,12 @@ export function privacy(status, scan = false) {
   const parts = [];
   if (status.vlm_enabled) parts.push("işaretli fotoğraf, video karesi veya kitap sırtı kırpımı");
   if (status.vlm_missing_items_enabled) parts.push("eksik eşya araması için küçültülmüş tam görüntü ile eşya ve mobilya istemleri");
-  return `Gerektiğinde buluta ${parts.join(" ve ")} gönderilir. Video dosyan bu bilgisayarda kalır.`;
+  if (status.vlm_reference_search_enabled) {
+    parts.push("kişisel eşya araması için referans fotoğraflarından kesitler, küçültülmüş tam görüntü, aday kesiti ve eşya türü");
+  }
+  const note = status.vlm_reference_search_enabled
+    ? " Eşya referansta bulunamazsa kesit fotoğrafın tamamını kapsar." : "";
+  return `Gerektiğinde buluta ${parts.join(" ve ")} gönderilir.${note} Video dosyan bu bilgisayarda kalır.`;
 }
 
 export function scanError(message = "") {

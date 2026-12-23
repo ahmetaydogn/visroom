@@ -11,7 +11,7 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, event, inspect, select, text
+from sqlalchemy import JSON, create_engine, event, inspect, select, text
 from sqlalchemy.orm import Session
 
 from app import db
@@ -64,9 +64,11 @@ def _assert_schema(eng):
     assert _indexes(eng) == INDEXES
     column = next(c for c in inspector.get_columns("sightings") if c["name"] == "evidence_path")
     assert column["nullable"] and column["type"].length == 500
+    bbox = next(c for c in inspector.get_columns("item_references") if c["name"] == "bbox")
+    assert bbox["nullable"] and isinstance(bbox["type"], JSON)
     with eng.connect() as connection:
         version = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert version == "0003_fk_indexes"
+        assert version == "0004_reference_bbox"
 
 
 def _seed(eng):
@@ -120,6 +122,7 @@ def test_init_stamps_legacy_database_without_data_loss(eng):
     # Güncel ORM ile doldurduktan sonra eski create_all şemasına dön.
     with eng.begin() as connection:
         connection.exec_driver_sql("ALTER TABLE sightings DROP COLUMN evidence_path")
+        connection.exec_driver_sql("ALTER TABLE item_references DROP COLUMN bbox")
         for name in FK_INDEXES:
             connection.exec_driver_sql(f"DROP INDEX {name}")
     assert "alembic_version" not in inspect(eng).get_table_names()
@@ -131,6 +134,7 @@ def test_init_stamps_legacy_database_without_data_loss(eng):
 
     _assert_schema(eng)
     before["sightings"] = [(*row, None) for row in before["sightings"]]
+    before["item_references"] = [(*row, None) for row in before["item_references"]]
     assert _snapshot(eng) == before
 
 
@@ -149,6 +153,9 @@ def test_upgrade_downgrade_upgrade(eng):
         cfg.attributes["connection"] = connection
         command.upgrade(cfg, "head")
         assert set(inspect(connection).get_table_names()) == TABLES | {"alembic_version"}
+        command.downgrade(cfg, "0003_fk_indexes")
+        assert _indexes(connection) == INDEXES
+        assert "bbox" not in {c["name"] for c in inspect(connection).get_columns("item_references")}
         command.downgrade(cfg, "0002_sighting_evidence")
         assert _indexes(connection) == {name: INDEXES[name] for name in INDEXES.keys() - FK_INDEXES.keys()}
         assert "evidence_path" in {c["name"] for c in inspect(connection).get_columns("sightings")}
@@ -169,6 +176,8 @@ def test_postgresql_sql_without_live_database():
     assert "CREATE EXTENSION IF NOT EXISTS vector" in sql
     assert "ALTER TABLE sightings ADD COLUMN evidence_path VARCHAR(500)" in sql
     assert "ALTER TABLE sightings DROP COLUMN evidence_path" in sql
+    assert "ALTER TABLE item_references ADD COLUMN bbox JSON" in sql
+    assert "ALTER TABLE item_references DROP COLUMN bbox" in sql
     assert sql.count("VECTOR(384)") == 2
     for name, (table, column) in FK_INDEXES.items():
         assert f"CREATE INDEX {name} ON {table} ({column})" in sql and f"DROP INDEX {name}" in sql
