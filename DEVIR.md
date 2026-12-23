@@ -1,3 +1,6 @@
+> [!WARNING]
+> **ARŞİV / TARİHSEL DEVİR BELGESİ (17.12.2026)** — Bu dosya yalnızca ilk kurulum tarihçesidir, güncel kurallar için uygulamayın! Güncel mimari, 5 dokunulmamış test seti (`test1`, `test2`, `test_coklu_aci`, `test_odalar`, `test_kitaplik`) ve kurallar için `AGENTS.md` / `README.md` dosyalarını okuyun.
+
 # Visroom: devir notu (17.12.2026)
 
 Bu belge, projeyi devralan bir geliştiricinin ya da yapay zekâ ajanının (Antigravity, Claude Code vb.) **nereden
