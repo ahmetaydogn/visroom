@@ -14,20 +14,21 @@ import numpy as np
 from PIL import ExifTags, Image
 from sqlalchemy import select, union_all
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from ..config import Settings, get_settings
 from ..db import SessionLocal
 from ..gpulock import gpu_lock, unload_ollama_if_loaded
 from ..media import mask_local_paths, resolve_media_path, save_evidence_image
-from ..models import Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Sighting, Stack
+from ..models import Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Room, Sighting, Stack
 from ..spatial import (
     SAME_OBJECT_IOU, Box, best_anchor, box_iou, count_books, group_stacks, inside_shelf, is_edge_clipped, is_shelf,
     merge_book_regions, neighbors, on_verified_surface, select_anchor_parts, shelf_band_boxes, shelf_level,
     support_chain, surface_undecided, vlm_candidate, x_overlap, y_overlap,
 )
 from ..textmatch import match_spine_titles, prompt_list, tokens
-from .matching import assign_greedy, compatible_item_costs, cosine_distance
+from ..whereabouts import latest_rooms
+from .matching import assign_greedy, compatible_item_costs, cosine_distance, stack_matches_room
 from .video import (
     confirmed_items, consolidate_video_sightings, extract_keyframes, read_creation_time, sharpness_score,
 )
@@ -99,6 +100,9 @@ def process_observation(observation_id: int) -> None:
         is_video = obs.source == ObservationSource.video
         created: list[str] = []
         try:
+            # Durum kare çıkarma ve GPU bekleyişi boyunca görünür olsun. Yarım kalan iş de buradan yeniden başlar.
+            obs.status, obs.error = "processing", None
+            session.commit()
             if is_video:
                 # Video çözme CPU ve disk işidir. Kilidi ancak kareler hazır olunca al, /ask boşuna beklemesin.
                 images = _extract_frames(obs, s)
@@ -221,6 +225,7 @@ class _Catalog:
     anchor_by_id: dict[int, Anchor]
     anchors_by_prompt: dict[str, list[Anchor]]
     stacks: list[Stack]
+    stack_rooms: dict[int, int] | None
     books: list[Item]
     prompt_owners: Counter[str]
     main_prompts: list[str]
@@ -261,9 +266,12 @@ def _shelf_ids(anchor_by_id: dict[int, Anchor]) -> set[int]:
 def _prepare_catalog(session, obs: Observation, s: Settings, seen_at: datetime) -> _Catalog:
     # Sabit sıra: ortak istemli çapa gruplarında kutuyu hangisinin alacağı sorgudan sorguya değişmesin.
     anchors = session.scalars(select(Anchor).where(Anchor.room_id == obs.room_id).order_by(Anchor.id)).all()
-    items = session.scalars(select(Item).order_by(Item.id)).all()
-    stacks = session.scalars(select(Stack).order_by(Stack.id)).all()
+    items = session.scalars(select(Item).options(selectinload(Item.references)).order_by(Item.id)).all()
+    stacks = session.scalars(select(Stack).options(selectinload(Stack.members)).order_by(Stack.id)).all()
     stack_item_ids = {m.item_id for st in stacks for m in st.members}
+    stack_rooms = None
+    if stack_item_ids and session.scalar(select(Room.id).offset(1).limit(1)) is not None:
+        stack_rooms = latest_rooms(session, stack_item_ids)
     # "open notebook" bir kitap istemi değildir.
     books = [it for it in items if it.id in stack_item_ids or {"book", "books"}.intersection(tokens(it.detector_prompt))]
 
@@ -291,7 +299,7 @@ def _prepare_catalog(session, obs: Observation, s: Settings, seen_at: datetime) 
     unembedded = [it for it in tracked if it.id not in refs and it.id not in book_ids]
     anchor_by_id = {a.id: a for a in anchors}
     return _Catalog(
-        seen_at=seen_at,
+        seen_at=seen_at, stack_rooms=stack_rooms,
         anchor_by_id=anchor_by_id, anchors_by_prompt=anchors_by_prompt, stacks=stacks, books=books,
         prompt_owners=prompt_owners, main_prompts=sorted(prompts | extra_distractors), support_only=support_only,
         no_chain=anchor_prompts | extra_distractors, shelf_ids=_shelf_ids(anchor_by_id),
@@ -461,6 +469,12 @@ def _match_frame(v: Vision, frame: _Frame, catalog: _Catalog, obs: Observation, 
             continue  # emin değiliz, kaydetme
         if stack_sizes[size] > 1 or len(matches) > 1:
             log.warning("gözlem %s: yığın %s atlandı, %d kitaplık birden çok yığın var", obs.id, st.id, size)
+            continue
+        if not stack_matches_room([m.item_id for m in st.members], obs.room_id, catalog.stack_rooms):
+            log.warning(
+                "gözlem %s: yığın %s sayıyla eşleştirilmedi, üyelerin çoğunluğu son olarak bu odada görülmedi",
+                obs.id, st.id,
+            )
             continue
         for member, det_idx in zip(st.members, matches[0]):  # ikisi de üstten alta sıralı
             sg = _locate(

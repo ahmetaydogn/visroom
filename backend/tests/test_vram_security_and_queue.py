@@ -541,9 +541,18 @@ def test_job_timeout_during_vlm_fails_observation_and_propagates(scene):
 
 def test_job_timeout_while_saving_error_is_not_swallowed(scene, monkeypatch):
     scene.v.detect.side_effect = RuntimeError("model hatası")
-    monkeypatch.setattr(scene.session, "commit", Mock(side_effect=JobTimeoutException("süre doldu")))
+    commit = scene.session.commit
+
+    def fail_saving_error():
+        if scene.obs.status == "processing":
+            return commit()
+        assert scene.obs.status == "failed"
+        raise JobTimeoutException("süre doldu")
+
+    monkeypatch.setattr(scene.session, "commit", fail_saving_error)
     with pytest.raises(JobTimeoutException):
         pipeline.process_observation(scene.obs.id)
+    assert scene.v.detect.called
 
 
 @pytest.mark.parametrize("name", ["pipeline", "vlm", "vision", "speech"])
@@ -863,7 +872,7 @@ def test_observation_sightings_query_count_is_constant(client, home):
         return rows, len(statements)
 
     rows, single = queries()
-    assert [row["item"] for row in rows] == ["termos"] and single == 3  # görülmeler, eşyalar, çapalar
+    assert [row["item"] for row in rows] == ["termos"] and single == 2  # gözlem denetimi, eşya ve çapayla görülmeler
     for i in range(5):
         anchor = Anchor(room_id=home.room.id, name=f"sehpa {i}", detector_prompt="stool")
         item = Item(name=f"eşya {i}", detector_prompt="cup")

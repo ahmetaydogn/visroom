@@ -31,7 +31,7 @@ Visroom, oda fotoğraflarından ve videolarından eşyaları tanır, konumların
 
 Hedef donanım **RTX 4060 (8 GB VRAM)**. Bellek planında YOLOE-26s için yaklaşık 1 GB, Depth Anything ve DINOv2 için toplam yaklaşık 1 GB, Whisper için yaklaşık 2 GB, yerel LLM için yaklaşık 3 GB ve VLM için yaklaşık 3,5 GB VRAM öngörülür. Worker, bir sonraki modeli yüklemeden önce önceki modeli bellekten çıkarır.
 
-Worker ile yerel `/ask` istekleri GPU'yu sırayla kullanmak için Redis'teki `visroom:gpu_lock` kilidini paylaşır. Worker, görüntü işleme veya CUDA ile ses tanıma öncesinde Ollama'da yüklü model varsa boşaltır. Ollama aynı anda tek model tutar (`OLLAMA_MAX_LOADED_MODELS=1`) ve boşta kalan modeli iki dakika sonra bellekten çıkarır (`OLLAMA_KEEP_ALIVE=2m`). Bulut LLM çağrıları GPU kilidi almaz.
+Worker ile yerel dil modeli çağrıları GPU'yu sırayla kullanmak için Redis'teki `visroom:gpu_lock` kilidini paylaşır. Worker, görüntü işleme veya CUDA ile ses tanıma öncesinde Ollama'da yüklü model varsa boşaltır. Ollama aynı anda tek model tutar (`OLLAMA_MAX_LOADED_MODELS=1`) ve boşta kalan modeli iki dakika sonra bellekten çıkarır (`OLLAMA_KEEP_ALIVE=2m`). Hızlı yanıtlar ve bulut LLM çağrıları GPU kilidi almaz.
 
 ## Nasıl çalışır
 
@@ -44,7 +44,7 @@ Worker ile yerel `/ask` istekleri GPU'yu sırayla kullanmak için Redis'teki `vi
 
 ### Görsel kanıt ve referanslar
 
-Tarama sonuçlarında yeşil çerçeve eşyayı, turkuaz çerçeve çapayı gösterir. Eksik eşya taraması kutu vermediyse yalnızca çapa ve eşya adı işaretlenir. Videoda her eşya için en çok oy alan konumun en güvenilir karesi kullanılır. Görsele tıklayarak yeni sekmede açabilirsiniz.
+Tarama sonuçlarında yeşil çerçeve eşyayı, turkuaz çerçeve çapayı gösterir. Eksik eşya taraması kutu vermediyse yalnızca çapa ve eşya adı işaretlenir. Videoda her eşya için en çok oy alan konumun en güvenilir karesi kullanılır. Görsele dokunarak büyütebilirsin.
 
 `/ask` ve `/voice/ask` yanıtlarındaki `evidences` listesi, son konumu bilinen her eşya için `evidence_url` ve `reference_urls` içerir. Son kayıt elle veya sesle girildiyse ya da kanıtı yoksa `evidence_url` boştur. Bu görseller ve adresleri LLM'e gönderilmez.
 
@@ -52,6 +52,8 @@ Tarama sonuçlarında yeşil çerçeve eşyayı, turkuaz çerçeve çapayı gös
 - `GET /items/{item_id}/references/{ref_id}/image` EXIF yönü düzeltilmiş, en fazla 480 piksellik JPEG önizlemesi sunar. Referans listesindeki `image_url` bu adrese gider.
 
 ### Kitaplık ve kitap sırtı okuma
+
+Kitap sayısıyla eşleştirme için aynı boyda tek bir kayıtlı yığın ve görüntüde tek bir aday gerekir. Birden çok oda varsa ayrıca kitapların yarısından fazlasının son bilinen konumu taranan odada olmalıdır. Örneğin dört kitapta en az üçü gerekir. Konumu bilinmeyen kitaplar toplam sayıya dahildir. Çoğunluk yoksa sistem uyarı yazar ve VLM açıksa kitapları sırt yazısından tanımayı dener.
 
 Kitaplıkta (`shelf=True`) yatay düzlem aranmaz. `spatial.py`, örtüşen bir parçanın maskesiyle mevcut birleşik maskenin ortanca derinliklerini karşılaştırır. Fark, görüntünün derinlik aralığının %25'ini aşmıyorsa parçaları birleştirir. Derinlik veya kullanılabilir maske yoksa kutuların örtüşmesi yeterlidir. Yakın çekimde kitaplığın yalnızca üst kısmı tespit edilirse sistem `imgsz=640` ile tespiti yeniden dener.
 
@@ -66,6 +68,90 @@ VLM, katalog başlıklarını görmeden raf şeritlerindeki ve yığınlardaki k
 | Eşya (`item`) | Termos (`thermos`) | Takip edilen nesne. Kimliğini ayırt etmek için referans fotoğrafları eklenebilir. |
 | Yığın (`stack`) | 1. Oblomov, 2. Devlet | Üstten alta sıralanan kitaplar. İlk sıradaki kitap en üsttedir. |
 | Görülme (`sighting`) | Termos, çalışma masasının üstünde, 14.05 | Fotoğraf, video, elle bildirim veya sesli konum notundan oluşturulan kayıt. |
+
+## Web arayüzü
+
+Visroom sayfası derleme gerektirmez. FastAPI kabuğu ve tüm CSS ve JavaScript dosyalarını yerelden sunar. Tarayıcı dış kaynaktan dosya yüklemez. Üst çubukta dil ve görsel modellerinin nerede çalıştığını görebilirsin. Ayrıntıları açarsan kuyrukları, işleyicileri ve medya alanını da görürsün.
+
+1. **Odalar** (`#/odalar`) bölümünde ilk odanı ekle. Odayı açıp masa, kitaplık gibi sabit mobilyaları çapa olarak tanımla. Türkçe tür seçtiğinde tespit kelimesi doldurulur. Kitap yığınlarını Odalar sayfasına üstten alta yaz.
+2. **Eşyalarım** (`#/`) bölümünde **Eşya ekle** ile ad, takma adlar, isteğe bağlı referans fotoğrafı ve ilk konumu kaydet. Bir eşyaya dokunarak geçmişini, en sık görüldüğü yerleri ve referanslarını aç. **Konum bildir** ile oda, çapa, ilişki ve varsa raf seç veya bir cümle yaz.
+3. **Tara** (`#/tara`) bölümünde her odanın yanında mobilya sayısını görürsün. Tek oda varsa seçili gelir. Birden çok odan varsa her ziyarette odayı seç. Düğmedeki oda adını kontrol edip fotoğrafı veya videoyu yükle. Taramayı geçmişten yeniden açabilirsin. Yarıda kalmış işler ayrıca işaretlenir.
+4. **Eşyalarım** sayfasında “Termosum nerede?” veya “Masanın üstünde ne var?” diye sor. Çizimde yeşil köşeler eşyaları, camgöbeği çerçeve çapayı gösterir. Çizim temsilidir. Eşyanın mobilyayla ilişkisi son konum kaydından gelir. En az yedi günlük kayıtların çizimleri yalnızca konturla ve yaş bilgisiyle gösterilir. Hatalı kaydı **Yeri yanlış** ile silebilirsin.
+
+Eşya, oda ve tarama ayrıntılarının adresleri sırasıyla `#/esya/{id}`, `#/odalar/{id}` ve `#/tara/{id}` biçimindedir. Geri tuşunu kullanabilir veya sayfayı yenileyebilirsin. Bağlı kayıtları da silen işlemler için arayüz sayıları gösterip ikinci kez onay ister.
+
+Eşya sayfasında **Son görüldüğü yer** bölümünde varsa o kaydın kanıt karesine dokunarak büyütebilirsin. Konum geçmişindeki küçük kare de yerinde kalır.
+
+Elle bildirimde, sesli notta, eşya ve yığın eklerken yalnızca eşyanın şimdi bulunduğu odayı belirt. “Yatak odası kumandası” veya “salon sehpası” gibi kayıtlı eşya ve mobilya adlarının içindeki oda adları ayrıca sayılmaz.
+
+- Birden çok farklı oda belirtirsen API kayıt yapmadan HTTP 422 ve `detail.code="multiple_rooms"` döndürür. Bu kural oda seçmediğin sesli notlarda da geçerlidir. Mesaj odaları cümledeki sırayla listeler ve konum alanında, bu alan yoksa form sonunda görünür. Yeniden gönderme düğmesi çıkmaz.
+- Tek bir oda belirtirsen ve bu oda seçtiğinden farklıysa API kayıt yapmadan HTTP 422 ve `detail.code="room_mismatch"` döndürür. Yanıtta iki odanın da adı ve kimliği bulunur. Oda alanındaki düğmeyle söylediğin odayı seçip tek dokunuşla yeniden gönderebilirsin.
+
+## API ile kayıt yönetimi
+
+### Hızlı yanıt ve sistem durumu
+
+Birden çok odan varsa hızlı yanıt ve dil modeline verilen olgular, son konumu ve en sık görülen her yeri odasıyla belirtir. İki odada da “masa” kayıtlıysa “Masanın üstünde ne var?” sorusuna “Salonda: anahtar. Yatak odasında: termos.” gibi bir yanıt alırsın. İki odanın kanıtları da gelir. “Salondaki masanın üstünde ne var?” yalnızca salonu getirir. Farklı adlı mobilyalar arasında tahmin yapılmaz.
+
+`POST /ask` ve `POST /voice/ask`, “Termosum nerede?” gibi tek eşyanın son yerini soran basit soruları dil modeli çağırmadan yanıtlar. `quick=true` ise aynı soruyu `POST /ask` üzerinden `{"question":"Termosum nerede?","use_llm":true}` gövdesiyle dil modeline de sorabilirsiniz. “Masanın üstünde ne var?” gibi tek bir çapadaki eşyaları listeleyen sorularda her zaman son konum kayıtları kullanılır. Bu durumda `quick=false` döner ve `use_llm` sonucu değiştirmez.
+
+`GET /status` kayıt ve tarama sayılarını, kuyruk uzunluklarını, worker sayısını, yükleme sınırlarını, etkin model ayarlarını ve medya klasörünün boyutunu bayt olarak döndürür. Redis'e ulaşılamazsa `redis_ok=false` olur. `queue_visroom`, `queue_voice` ve `workers` alanları `null` döner. Yanıtta anahtar, bağlantı adresi veya dosya yolu bulunmaz.
+
+### Listeler ve tarama takibi
+
+| İstek | Sonuç |
+| --- | --- |
+| `GET /rooms`, `GET /rooms/{id}/anchors` | Odalar ve seçilen odanın çapaları |
+| `GET /items`, `GET /items/overview` | Eşya listesi veya son konum, konum sayısı, referans önizlemesi ve gömme bekleyen referans sayısıyla özet |
+| `GET /items/{id}/whereabouts`, `GET /items/{id}/sightings` | Son ve en sık görülen yerler veya konumu bilinen kayıtların geçmişi |
+| `GET /stacks` | Yığınlar ve üstten alta sıralı üyeleri |
+| `GET /observations` | Son gözlemler, oda adı, bilinen konum sayısı ve `preview_url`. `room_id` odayı seçer, `scans_only=true` yalnızca fotoğraf ve videoları getirir. |
+| `GET /observations/{id}`, `GET /observations/{id}/image` | Gözlem durumu veya yalnızca fotoğraflar için en fazla 960 piksellik JPEG önizlemesi |
+| `GET /observations/{id}/sightings` | Konumu belirsiz tespitler dahil gözlemin sonuçları |
+
+Gözlem listesi ve eşya geçmişi en yeni kayıttan başlar. `limit` varsayılan olarak 20, izin verilen aralık 1–200'dür. `offset` atlanacak kayıt sayısıdır ve 0'dan başlar.
+
+`preview_url` fotoğrafta JPEG önizlemesine gider. Videoda, konumu bilinen ve kanıtı bulunan kayıtlar arasından güven puanı en yüksek olanın `/sightings/{id}/evidence` adresine gider. Önizleme yoksa `null` döner.
+
+Konumlarda, geçmişte, tarama sonuçlarında, sesli notta ve soru kanıtlarında `title` ekranda gösterilen “Masanın üstünde” gibi çekimli başlıktır. `text` kısa konum metnini korur. `last_seen` ve `most_frequent` içindeki `shelf_level` rafı alttan başlayarak 1’den itibaren belirtir. Kat bilinmiyorsa `null` döner.
+
+Fotoğraf ve video yüklemeleri önce kuyrukta bekler (`queued`). Worker işi alınca `processing`, başarıyla bitirince `done`, hata olursa `failed` görünür. Hata açıklaması `error` alanındadır. Oluşturulmasının üzerinden **altı saatten fazla** geçen bir gözlem hâlâ `queued` veya `processing` ise liste ve ayrıntıda `stalled=true` döner. Bu işaret durumu değiştirmez ve otomatik yeniden deneme başlatmaz.
+
+### Kısmi düzenleme
+
+`PATCH` isteklerinde yalnızca değiştirmek istediğiniz alanları JSON olarak gönderin. Başarılı yanıt güncel kayıttır. Boş gövde, boş ad veya istem, bu iki alanda `null` ve tanımsız alanlar HTTP 422 döndürür. Kayıt bulunamazsa HTTP 404 döner.
+
+| İstek | Alanlar ve etkileri |
+| --- | --- |
+| `PATCH /rooms/{id}` | `name`. Adı başka oda kullanıyorsa HTTP 409 döner. |
+| `PATCH /anchors/{id}` | `name`, `detector_prompt`, `shelf_levels`. Raf sayısı en az 1'dir. `{"shelf_levels":null}` raf sayısını kaldırır. |
+| `PATCH /items/{id}` | `name`, `detector_prompt`, `aliases`. Takma adları metin listesi olarak gönderin. Boş ve yinelenen adlar elenir. `{"aliases":[]}` listeyi temizler. |
+
+Eşyanın tespit istemi değişince kayıt işleminden sonra referanslar yeniden gömme kuyruğuna alınır. Yeni gömmeler yazılana kadar eskileri kullanılır. İlk Redis bağlantı hatasında döngü durur. Düzenleme korunur ve kuyruğa girmeyen referans sayısı günlüğe yazılır.
+
+### Silme
+
+Başarıda `{"deleted":1}` gibi silinen kimlik döner. Kayıt yoksa HTTP 404 döner. Oda, çapa, eşya veya gözleme bağlı kayıtlar varsa API hiçbir satırı veya dosyayı değiştirmeden HTTP 409 döndürür. Örneğin bir eşyanın bağlı kayıtlarını aşağıdaki yanıttan kontrol edebilirsiniz.
+
+```json
+{"detail":{"code":"has_dependents","message":"Bağlı kayıtlar var. Birlikte silmek için cascade=true gönderin.","counts":{"sightings":3,"references":1,"stacks":2}}}
+```
+
+`counts` yalnızca sıfırdan büyük sayıları içerir. Bağlı kayıtları da silmek için aynı isteğe `?cascade=true` ekleyin. Örneğin `DELETE /items/1?cascade=true` eşyanın konumlarını, referanslarını ve yığın üyeliklerini de kaldırır.
+
+| İstek | Silme kapsamı |
+| --- | --- |
+| `DELETE /rooms/{id}` | Oda, çapaları, gözlemleri ve bu çapalara veya gözlemlere bağlı tüm konumlar. Eşyalar kalır. |
+| `DELETE /anchors/{id}` | Çapa ve ona bağlı konumlar. Gözlemler kalır. |
+| `DELETE /items/{id}` | Eşya ve bağlı kayıtları. `stacks` üye olduğu yığın sayısıdır. Kalan üyeler 1'den başlayarak sıralanır, boşalan yığın silinir. |
+| `DELETE /observations/{id}` | Gözlem, kendi medya dosyası ve konumları. |
+| `DELETE /stacks/{id}` | Yığın ve üyelikler. Kitaplar ve konumlar kalır, `stack_id` boşalır. `cascade` gerekmez. |
+| `DELETE /sightings/{id}` | Tek konum ve varsa kanıt karesi. Son konum silinirse önceki geçerli kayıt kullanılır. |
+| `DELETE /items/{item_id}/references/{ref_id}` | Seçilen referans ve fotoğrafı. |
+
+**Süren tarama** varsa oda, çapa, eşya ve yığın silme işlemleri `cascade=true` verilse bile HTTP 409 ve `detail.code="scan_active"` döndürür. Gözlem silmede yalnızca hedef gözlemin durumu kontrol edilir. Tam altı saatte koruma sürer. `stalled=true` olan gözlem silmeyi engellemez.
+
+Veritabanı değişiklikleri tek işlemde kaydedilir. Ardından yalnızca `MEDIA_DIR` içinde kalan ve hiçbir kaydın kullanmadığı dosyalar silinir. Referans fotoğrafı ancak kendi kaydı da silinirse kaldırılır. Dosya silinemezse kayıt işlemi geçerli kalır ve uyarı günlüğe yazılır.
 
 ## Çalıştırma
 
@@ -142,7 +228,7 @@ Değişiklikleri `docker compose up -d worker` ile uygulayın.
 
 ### Oda videosu tarama (Seçenek A+)
 
-Odayı seçin. Web arayüzünün 4. bölümünde MP4, MOV, WebM, MKV, AVI veya M4V dosyasını seçip **Videoyu yükle ve tara** düğmesine basın. Varsayılan yükleme sınırı **100 MB**. Tarama videonun ilk **30 saniyesini** kapsar. Çekim sırasında kamerayı yavaşça hareket ettirin.
+**Tara** sayfasında odayı seç. MP4, MOV, WebM, MKV, AVI veya M4V dosyasını seçip ya da alana sürükleyip **Yükle ve tara** düğmesine bas. Varsayılan yükleme sınırı **100 MB**. Tarama videonun ilk **30 saniyesini** kapsar. Çekim sırasında kamerayı yavaşça hareket ettir.
 
 1. **Kare seçimi.** `POST /observations/video`, `room_id` ve `video` form alanlarını alır. Video yerelde saklanır. FFmpeg saniyede 2 kare örnekler. İlk 60 adaydan bulanık veya birbirine çok benzeyen kareler elenir ve en fazla 10 anahtar kare seçilir. Geçici JPEG dosyaları hata durumunda da silinir.
 2. **Toplu işleme.** Worker, yüklü Ollama modelini boşaltır. YOLOE tüm kareleri tarar. Ardından gerekirse H2+ modelleri sırayla çalışır. Derinlik modeli yalnızca tespit yapılan kareleri işler. Her aşamanın sonunda ilgili model boşaltılır. Geometri ve DINOv2 eşleştirmesi tamamlandığında `Vision.unload()` çağrılır.
@@ -172,10 +258,10 @@ Süresi dolmuş bir kaydın dosyası diskte zaten yoksa komut yalnızca kayıtta
 
 ### Sesli soru ve konum notu
 
-Web arayüzünün 5. bölümünde **Mikrofonla sor** veya **Sesli konum notu** düğmesine basın. Konuşmanız bitince aynı düğmeye tekrar basın. Mikrofon kapanır ve algılanan metin sonuçla birlikte görünür. Mikrofon yerine en fazla **20 MB** boyutunda WAV, MP3, M4A, OGG, WebM, FLAC, Opus, AAC veya MP4 dosyası seçebilirsiniz.
+**Eşyalarım** sayfasında soru kutusundaki mikrofonu kullan. Not eklemek için **Ses dosyası veya konum notu** bölümünü aç. **Söylediğim oda** seçili gelir. **Sesli konum notu** düğmesine basıp “Anahtar salondaki masanın üstünde” gibi bir cümle söyle. Konuşman bitince aynı düğmeye tekrar bas. Mikrofon kapanır ve algılanan metin sonuçla birlikte görünür. Mikrofon yerine en fazla **20 MB** boyutunda WAV, MP3, M4A, OGG, WebM, FLAC, Opus, AAC veya MP4 dosyası seçebilirsin.
 
 - `POST /voice/ask`, “Termosum nerede?” gibi soruları `/ask` ile aynı akışta yanıtlar.
-- `POST /voice/note`, “Termosum çalışma masasının üstünde” gibi bir bildirimden yeni konum kaydı oluşturur. Arayüz, 1. bölümde seçilen odayı gönderir. `room_id` verilmezse API sırasıyla söylenen oda adını, çapaların işaret ettiği tek odayı ve varsa kayıtlı tek odayı değerlendirir. Tek bir eşya, oda, çapa ve ilişki belirlenemezse HTTP 422 döndürür ve kayıt oluşturmaz.
+- `POST /voice/note` varsayılan olarak `room_id` olmadan gönderilir. API sırasıyla söylenen oda adını, çapaların işaret ettiği tek odayı ve varsa kayıtlı tek odayı değerlendirir. Odayı listeden seçersen arayüz `room_id` gönderir. Tek bir eşya, oda, çapa ve ilişki belirlenemezse API HTTP 422 döndürür ve kayıt oluşturmaz.
 
 API sesi geçici olarak kaydeder. Redis kuyruğuna dosya yolunu ve varsa kayıtlı adlardan oluşturulan ipucunu gönderir. Başarı, hata ve zaman aşımı durumlarında geçici dosyayı siler.
 
@@ -194,6 +280,8 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 pytest -W error
 ```
+
+Güncel Node kuruluysa Python paketi arayüzün DOM gerektirmeyen testlerini de çalıştırır. Node yoksa yalnızca bu adım atlanır. Ayrı çalıştırmak için proje kökünde `node --test backend/tests/web.test.mjs` komutunu kullan. Uygulamanın çalışması için Node gerekmez.
 
 Uygulamayı çalıştırmak için pgvector destekli PostgreSQL, Redis ve yerel modeller için Ollama gerekir. Docker imajında FFmpeg hazırdır. Docker dışında ses ve video işlemek için worker'ın `ffmpeg` komutuna erişebilmesi gerekir.
 
@@ -244,7 +332,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API ve göç testlerinde `pytest -W error` sonucu **`1270 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`1596 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### 3B konum ve H2 defter uzmanı
 
@@ -322,6 +410,8 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 │   ├── alembic.ini           # Alembic yapılandırması
 │   ├── app/
 │   │   ├── main.py           # FastAPI uç noktaları
+│   │   ├── ui_reads.py       # Arayüz listeleri ve sayaçları
+│   │   ├── removal.py        # Bağlı kayıtlar, tarama koruması ve silme sonrası dosya temizliği
 │   │   ├── models.py         # Veritabanı modelleri
 │   │   ├── spatial.py        # Konum ve destek ilişkileri
 │   │   ├── media.py          # JPEG önizlemeleri ve işaretli kanıt kareleri
@@ -331,7 +421,8 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 │   │   ├── llm.py            # Kayıtlara dayalı yanıtlar
 │   │   └── worker/           # Görüntü, video ve ses işleme
 │   └── tests/                # Birim ve API testleri
-├── web/index.html            # Web arayüzü
+├── web/index.html            # Arayüz kabuğu
+├── web/assets/               # app.css, ekranlar, ortak ES modülleri ve oda çizimleri
 ├── docs/images/              # H2 defter uzmanının ÖNCE/SONRA görselleri
 ├── scripts/                  # Deneme ve soru betikleri
 ├── docker-compose.yml        # Yerel servisler
@@ -353,4 +444,9 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev 6.2 (D10)** — Tarama ve soru yanıtlarında kanıt karesi, HEIC dahil JPEG referans önizlemeleri.
 - [x] **Görev 6.3** — İsteğe bağlı ham video temizliği ve süreye göre güvenli medya saklama.
 - [x] **Görev 6.4** — README.md görsel ÖNCE/SONRA vitrini.
+- [x] **Görev A1 ve A2** — Arayüz için liste ve durum uçları, hızlı yanıt, kısmi düzenleme ve bağlı kayıtları koruyan silme işlemleri.
+- [x] **Görev A3** — Derlemesiz web arayüzü, yaşayan oda çizimi, bulucu çerçeve ve tarama takibi.
+- [x] **Görev A4** — Çekimli konum başlıkları, sayısal raf katı ve video kanıtından önizleme.
+- [x] **Görev A5** — Çok odalı konum kaydı, oda bazında yanıtlar, yığın doğrulaması ve taramada açık oda seçimi.
+- [x] **Görev A6** — Birden çok farklı oda geçen konum cümlelerinde kaydı engelleme.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

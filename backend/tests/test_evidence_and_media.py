@@ -188,6 +188,8 @@ def test_commit_failure_only_removes_new_evidence(worker, db_session, scene, roo
     commit = db_session.commit
 
     def fail_once():
+        if obs.status == "processing":
+            return commit()
         db_session.flush()
         assert len(list(folder.glob("*.jpg"))) == 3
         monkeypatch.setattr(db_session, "commit", commit)
@@ -336,7 +338,8 @@ class TestMediaAPI:
         first, second = answer["evidences"]
         assert first == {
             "item_id": item.id, "item_name": item.name, "text": last["text"], "seen_at": last["seen_at"],
-            "sighting_id": sg.id, "evidence_url": url,
+            "title": "Masanın üstünde",
+            "sighting_id": sg.id, "evidence_url": url, "room_name": "Oda",
             "reference_urls": [f"/items/{item.id}/references/{ref.id}/image" for ref in refs],
         }
         assert second["sighting_id"] == other.id and second["evidence_url"] is None
@@ -350,16 +353,21 @@ class TestMediaAPI:
         # Daha yeni sesli/elle bildirilen konuma eski fotoğraf eklenmemeli.
         latest = _add_sighting(db_session, manual, desk, item)
         post.side_effect = httpx.ConnectError("çevrimdışı")
-        fallback = (await client.post("/ask", json={"question": "Termos nerede?"})).json()
+        fallback = (await client.post("/ask", json={"question": "Termos nerede?", "use_llm": True})).json()
+        assert "LLM'e ulaşılamadı" in fallback["answer"]
         card, = fallback["evidences"]
         assert card["sighting_id"] == latest.id and card["evidence_url"] is None
         assert card["reference_urls"] == first["reference_urls"]
 
 
-def test_web_evidence_uses_safe_dom():
-    html = (main.WEB_DIR / "index.html").read_text(encoding="utf-8")
-    assert "innerHTML" not in html
-    for part in ('id="evidences"', 'id="photoEvidences"', 'id="videoEvidences"', 'createElement("img")',
-                 'img.loading = "lazy"', 'link.target = "_blank"', "ref.image_url", "row.evidence_url",
-                 "row.reference_urls", "showEvidences(r.evidences)"):
-        assert part in html
+def test_web_evidence_uses_safe_dom(web):
+    dom = web("dom")
+    assert dom.index("if (!imageAllowed(url))") < dom.index("img.src = url")
+    for part in ('el("img")', 'img.loading = "lazy"', 'el("dialog", "viewer")', 'dialog.showModal()',
+                 "row.evidence_url", "row.reference_urls", "img.onerror"):
+        assert part in dom
+    assert "_blank" not in dom and "window.open" not in dom
+    assert "imageLink(ref.image_url" in web("item") and "previewImage(obs.preview_url" in web("scans")
+    assert "result.evidences" in web("home")
+    for screen in ("home", "scan", "item"):
+        assert "sighting(ctx, row," in web(screen)

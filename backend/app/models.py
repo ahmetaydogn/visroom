@@ -10,7 +10,7 @@ Sighting  : bir eşyanın bir gözlemde nerede görüldüğü. "Son görüldü" 
 """
 
 import enum
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import JSON, DateTime, Enum, Float, ForeignKey, Integer, String
@@ -20,10 +20,18 @@ from .config import get_settings
 from .db import Base
 
 EMBED_DIM = get_settings().embed_dim
+ACTIVE_STATUSES = frozenset({"queued", "processing"})  # worker bu gözlemlerin dosyasına hâlâ ihtiyaç duyar
 
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def is_stalled(status: str, created_at: datetime) -> bool:
+    """Altı saati aşan aktif gözlemi yarıda kalmış say. SQLite saat dilimini saklamaz."""
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    return status in ACTIVE_STATUSES and created_at < utcnow() - timedelta(hours=6)
 
 
 class Relation(str, enum.Enum):
@@ -100,7 +108,7 @@ class Observation(Base):
     room_id: Mapped[int | None] = mapped_column(ForeignKey("rooms.id"))
     source: Mapped[ObservationSource] = mapped_column(Enum(ObservationSource))
     image_path: Mapped[str | None] = mapped_column(String(500))
-    status: Mapped[str] = mapped_column(String(20), default="queued")  # queued/done/failed
+    status: Mapped[str] = mapped_column(String(20), default="queued")  # queued → processing → done/failed
     error: Mapped[str | None] = mapped_column(String(1000))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 

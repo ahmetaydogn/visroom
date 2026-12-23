@@ -1,7 +1,8 @@
 """Soru cevaplama: önce veritabanından olguları çıkar, sonra seçilen LLM ile cümleye çevir.
 
 Küçük (3-4B) bir model için tool-calling yerine "önce getir, sonra yaz" yaklaşımı daha güvenilir.
-Sağlayıcıya ulaşılamazsa olguların kendisi döner.
+Sağlayıcıya ulaşılamazsa olguların kendisi döner. Tek eşyanın son yerini veya bir çapadaki eşyaları soran basit
+sorular LLM'e hiç gitmeden şablonla yanıtlanır (`whereabouts.py`).
 
 `prepare_answer` yalnızca veritabanını okur, `complete_answer` yalnızca GPU'yu veya ağı bekler. API ikisinin arasında
 oturumu kapatır: uzun süren bir model çağrısı veritabanı havuzundan bağlantı tutmaz.
@@ -18,10 +19,13 @@ from sqlalchemy.orm import Session
 from . import cloud_ai
 from .config import get_settings
 from .gpulock import GpuBusyError, gpu_lock
-from .models import Item
+from .models import Item, Room
 from .schemas import reference_image_url
-from .textmatch import find_items
-from .whereabouts import fact_sheet, last_seen
+from .textmatch import find_items, room_mentions
+from .whereabouts import (
+    Place, anchor_contents, asks_contents, fact_sheet, find_anchor_queries, format_contents_answer, format_quick_answer,
+    is_simple_location_question, last_seen,
+)
 
 log = logging.getLogger("visroom.llm")
 
@@ -55,33 +59,75 @@ class PreparedAnswer:
     items: list[int]
     facts: str
     evidences: list[dict]
-    fallback: str  # LLM'siz verilecek hazır yanıt
+    fallback: str  # LLM'e ulaşılamazsa verilecek olgu metni
+    template: str | None = None  # doluysa LLM hiç çağrılmaz, bu hazır yanıt verilir
+    llm_optional: bool = False  # hazır yanıt istenirse LLM'e yeniden yazdırılabilir (AskOut.quick)
 
 
-def prepare_answer(session: Session, question: str) -> PreparedAnswer:
-    """Sorudaki eşyaların olgularını, kanıtlarını ve LLM'siz hazır yanıtını veritabanından topla."""
-    items = session.scalars(select(Item)).all()
-    ids = find_items(question, [(i.id, [i.name, *(i.aliases or [])]) for i in items])
+def _with_places(places: list[tuple[Item, Place | None]], facts: list[str], **template) -> PreparedAnswer:
+    """Eşyaların olgularını ve son konum kanıtlarını tek yanıtta topla."""
+    evidences = [
+        # Görseller ve adresleri yalnızca istemciye gider.
+        {
+            "item_id": item.id, "item_name": item.name, "sighting_id": last.sighting_id,
+            "title": last.title,
+            "text": last.text, "room_name": last.room_name, "seen_at": last.seen_at, "evidence_url": last.evidence_url,
+            "reference_urls": [reference_image_url(item.id, rid) for rid in sorted(r.id for r in item.references)],
+        }
+        for item, last in places if last is not None
+    ]
+    # Kullanıcıya madde işaretsiz göster.
+    fallback = "\n".join(sheet.removeprefix("- ") for sheet in facts)
+    return PreparedAnswer([item.id for item, _ in places], "\n".join(facts), evidences, fallback, **template)
+
+
+def _prepare_contents(
+    session: Session, question: str, items: list[Item], catalog: list[tuple[int, list[str]]],
+    rooms: dict[int, str], named_rooms: dict[int, frozenset[int]],
+) -> PreparedAnswer | None:
+    """Adaş çapaları oda sırasıyla yanıtla. Kanıtlar da aynı sırada olsun."""
+    queries = find_anchor_queries(session, question, rooms, named_rooms)
+    if not queries or find_items(question, catalog, exclude=queries[0].words):
+        return None
+    contents = anchor_contents(session, queries, items)
+    lines, places = [], []
+    for query in queries:
+        rows = contents[query.anchor_id]
+        places.extend(rows)
+        lines.append(format_contents_answer(
+            query, [(item.name, last.relation) for item, last in rows], grouped=len(queries) > 1,
+        ))
+    facts = [fact_sheet(session, item, last, include_room=len(rooms) > 1) for item, last in places]
+    return _with_places(places, facts, template=" ".join(lines))
+
+
+def prepare_answer(session: Session, question: str, *, allow_quick: bool = False) -> PreparedAnswer:
+    """Sorudaki eşyaların olgularını, kanıtlarını ve LLM'siz yedek yanıtını veritabanından topla.
+    allow_quick: tek eşyanın son konumunu soran basit soruda LLM yerine şablon yanıt hazırlanır.
+    Bir çapadaki eşyaları soran ters sorgu her zaman şablonla yanıtlanır."""
+    items = session.scalars(select(Item).order_by(Item.id)).all()
+    catalog = [(i.id, [i.name, *(i.aliases or [])]) for i in items]
+    rooms = {r.id: r.name for r in session.scalars(select(Room)).all()}
+    named_rooms = room_mentions(question, rooms.items(), (n for _, names in catalog for n in names))
+    ids = find_items(question, catalog, exclude=frozenset().union(*named_rooms.values()))
+    # "Masanın üstünde ne var?" sorusundaki "masanın" kayıtlı "masa lambası"na da uyar, yine de çapa sorulmuştur.
+    if not ids or asks_contents(question):
+        contents = _prepare_contents(session, question, items, catalog, rooms, named_rooms)
+        if contents is not None:
+            return contents
     if not ids:
         return PreparedAnswer([], "", [], "Bu soruda kayıtlı bir eşya bulamadım.")
 
     by_id = {i.id: i for i in items}
-    sheets, evidences = [], []
-    for item_id in ids:
-        item = by_id[item_id]
-        last = last_seen(session, item_id)
-        sheets.append(fact_sheet(session, item, last))
-        if last is None:
-            continue
-        # Görseller ve adresleri yalnızca istemciye gider.
-        evidences.append({
-            "item_id": item.id, "item_name": item.name, "sighting_id": last.sighting_id,
-            "text": last.text, "seen_at": last.seen_at, "evidence_url": last.evidence_url,
-            "reference_urls": [reference_image_url(item.id, rid) for rid in sorted(r.id for r in item.references)],
-        })
-    # Kullanıcıya madde işaretsiz göster.
-    fallback = "\n".join(sheet.removeprefix("- ") for sheet in sheets)
-    return PreparedAnswer(ids, "\n".join(sheets), evidences, fallback)
+    places = [(by_id[item_id], last_seen(session, item_id)) for item_id in ids]
+    multiple = len(rooms) > 1
+    facts = [fact_sheet(session, item, last, include_room=multiple) for item, last in places]
+    if allow_quick and len(places) == 1:
+        item, last = places[0]
+        if is_simple_location_question(question, [item.name, *(item.aliases or [])]):
+            text = format_quick_answer(item.name, last, include_room=multiple)
+            return _with_places(places, facts, template=text, llm_optional=True)
+    return _with_places(places, facts)
 
 
 def _generate(messages: list[dict]) -> str:
@@ -104,7 +150,13 @@ def _generate(messages: list[dict]) -> str:
 
 
 def complete_answer(question: str, prepared: PreparedAnswer) -> dict:
-    """Hazırlanan olguları seçilen LLM'e cümleye çevirt. Veritabanına dokunmaz."""
+    """Hazırlanan olguları seçilen LLM'e cümleye çevirt. Veritabanına dokunmaz.
+    Hazır yanıt varsa GPU kilidi alınmaz ve hiçbir sağlayıcıya istek gitmez."""
+    if prepared.template is not None:
+        return {
+            "answer": prepared.template, "items": prepared.items, "facts": prepared.facts,
+            "evidences": prepared.evidences, "quick": prepared.llm_optional,
+        }
     text = prepared.fallback
     if prepared.items:
         messages = [

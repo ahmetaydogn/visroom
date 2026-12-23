@@ -32,7 +32,21 @@ def test_strip_thinking():
 # --- Görev 1.3: veritabanı sorguları (bellekte SQLite) ---
 
 from app.models import Anchor, Item, Observation, ObservationSource, Relation, Room, Sighting  # noqa: E402
-from app.whereabouts import last_seen, most_frequent  # noqa: E402
+from app.whereabouts import last_seen, most_frequent, place_title  # noqa: E402
+
+
+def test_place_titles_keep_turkish_case_and_stack_order():
+    assert place_title(Relation.on, "çalışma masası") == "Çalışma masasının üstünde"
+    assert place_title(Relation.under, "ince sehpa") == "İnce sehpanın altında"
+    assert place_title(Relation.next_to, "ışık") == "Işığın yanında"
+    assert place_title(Relation.near, "TV") == "TV yakınında"
+    assert place_title(Relation.inside, "raf 2", {"shelf_level": 3}) == "Raf 2, alttan 3. raf"
+    assert place_title(Relation.on, "masa", {"neighbors": ["koltuk"]}) == "Masanın üstünde, koltuğun yanında"
+    for position in (1, 2, 4):
+        detail = {"shelf_level": 1, "stack_position": position, "stack_size": 4}
+        assert place_title(Relation.inside, "kitaplık", detail) == (
+            f"Kitaplıkta alttan 1. raf, yığında üstten {position}. sıra"
+        )
 
 
 def _seed(session):

@@ -331,7 +331,7 @@ class TestVoiceAPI:
         monkeypatch.setattr(main.llm, "complete_answer", answer)
         r = await client.post("/voice/ask", files=_audio(name, mime))
         assert r.status_code == 200
-        assert r.json() == {"transcript": "Termosum nerede?", **result, "evidences": []}
+        assert r.json() == {"transcript": "Termosum nerede?", **result, "evidences": [], "quick": False}
 
     async def test_ask_unknown_item_uses_existing_answer(self, client, transcribe):
         transcribe.return_value = "Anahtar nerede?"
@@ -387,7 +387,7 @@ class TestVoiceAPI:
         assert r.json() == {
             "transcript": transcribe.return_value, "sighting_id": sg.id, "item_id": item.id, "item_name": "termos",
             "room_id": room.id, "anchor_id": desk.id, "anchor_name": "masa", "relation": "on",
-            "detail": {}, "text": "masa üstünde",
+            "detail": {}, "text": "masa üstünde", "title": "Masanın üstünde",
         }
         where = (await client.get(f"/items/{item.id}/whereabouts")).json()
         assert where["last_seen"]["text"] == "masa üstünde"
@@ -404,6 +404,7 @@ class TestVoiceAPI:
         assert (data["room_id"], data["anchor_id"], data["relation"]) == (room.id, shelf.id, "inside")
         assert data["detail"] == {"shelf_level": 2}
         assert data["text"] == "kitaplık, alttan 2. raf"
+        assert data["title"] == "Kitaplıkta alttan 2. raf"
 
     @pytest.mark.parametrize("explicit_name", [True, False])
     async def test_note_resolves_room_by_name_or_anchor(self, client, catalog, db_session, transcribe, explicit_name):
@@ -467,9 +468,12 @@ class TestVoiceAPI:
         assert db_session.query(Observation).one().source == ObservationSource.manual
 
 
-def test_voice_web_controls():
-    html = (main.WEB_DIR / "index.html").read_text(encoding="utf-8")
-    assert "innerHTML" not in html
-    assert "/voice/ask" in html and "/voice/note" in html
-    assert "MediaRecorder" in html and 'id="voiceFile"' in html
-    assert "stream.getTracks()" in html and ".stop()" in html
+def test_voice_web_controls(web):
+    voice, home = web("voice"), web("home")
+    assert 'note ? "/voice/note" : "/voice/ask"' in voice
+    assert "new MediaRecorder(stream)" in voice and 'type: "file", accept: "audio/*' in home
+    assert "stream.getTracks().forEach(track => track.stop())" in voice
+    assert 'signal.addEventListener("abort", abort' in voice and "recorder.stop()" in voice
+    assert "finally {" in voice and voice.index("release();", voice.index("finally {")) > 0
+    assert "voice(true, recordNote)" in home and "voice(false, recordAsk)" in home
+    assert "voice(false)" in home and "voice(true)" in home and "sendVoice(ctx" in home

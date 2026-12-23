@@ -217,6 +217,39 @@ def _covers(outer: tuple[int, int], inner: tuple[int, int]) -> bool:
     return outer != inner and outer[0] <= inner[0] and inner[1] <= outer[1]
 
 
+def room_mentions(
+    text: str, rooms: Iterable[tuple[int, str]], other_names: Iterable[str] = (),
+) -> dict[int, frozenset[int]]:
+    """Tam oda adlarını ve sözcük sıralarını bul. "Yatak" tek başına "yatak odası" sayılmaz.
+    Daha uzun adın içindeki oda ayrı bir yer belirtmez. Aynı oda ayrıca söylenmiş olabilir."""
+    words, suffixes = _split(text)
+    candidates = []
+    for room_id, name in rooms:
+        parts = tokens(name)  # "oda 1" ile "oda 2" için kısa sözcükler de gereklidir.
+        if not parts:
+            continue
+        for start in range(len(words) - len(parts) + 1):
+            end = start + len(parts)
+            if words[start:end - 1] == parts[:-1] and _matches(words[end - 1], parts[-1]):
+                # "Oda" sözcüğünün kendi sonundaki "da" bir ek değildir.
+                ending = words[end] if end in suffixes else words[end - 1].removeprefix(parts[-1])
+                explicit = re.search(r"[dt][ae](?:ki)?$", ending) is not None
+                candidates.append((room_id, (start, end), explicit))
+    if not candidates:
+        return {}
+    protected = {span for name in other_names for span in _name_spans(words, suffixes, name)}
+    found: dict[int, set[int]] = {}
+    for room_id, span, explicit in candidates:
+        if any(_covers(other, span) for _, other, _ in candidates):
+            continue
+        start, end = span
+        # "Salon masası" mobilya, "salondaki masa" ise oda ve mobilyadır.
+        if not explicit and any(_covers(other, span) for other in protected):
+            continue
+        found.setdefault(room_id, set()).update(range(start, end))
+    return {key: frozenset(indices) for key, indices in found.items()}
+
+
 def find_items(
     question: str, items: list[tuple[int, list[str]]], min_score: float = 0.5, *,
     exclude: Collection[int] = (), longest: bool = False,
@@ -388,12 +421,15 @@ def _select_placement(words: Sequence[str], suffixes: Collection[int], mentions:
 
 
 def parse_placement(
-    text: str, anchors: Sequence[tuple[int, str]], item_names: Sequence[str] = (),
+    text: str, anchors: Sequence[tuple[int, str]], item_names: Sequence[str] = (), *, exclude: Collection[int] = (),
 ) -> Placement | None:
     """Cümledeki asıl çapayı, ilişkiyi ve komşuları bul. Belirsizse None: yanlış konum kaydedilmesin.
     'Termos koltuğun yanındaki masanın üstünde' -> masa, on, ['koltuk'].
     item_names verilirse 'masa lambam koltuğun yanında' içindeki 'masa' komşu sayılmaz."""
     words, suffixes = _split(text)
+    # "Yatak odasındaki masanın yanında" derken yatak ayrıca komşu sayılmaz.
+    for i in exclude:
+        words[i] = ""
     mentions = _anchor_mentions(words, suffixes, anchors, ignore=())
     placement = _select_placement(words, suffixes, mentions)
     if placement is None:

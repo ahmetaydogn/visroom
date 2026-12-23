@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
@@ -8,17 +9,22 @@ from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlparse
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from redis import Redis
+from redis.backoff import NoBackoff
 from redis.exceptions import RedisError
+from redis.retry import Retry
+from rq import Queue, Worker
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session
 from starlette.datastructures import Headers
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from . import jobs, llm
+from . import jobs, llm, removal, ui_reads
 from .config import get_settings
 from .db import get_session, init_db
 from .media import MediaReadError, render_jpeg_thumbnail, resolve_media_path
@@ -26,19 +32,22 @@ from .models import (
     Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Room, Sighting, Stack, StackMember,
 )
 from .schemas import (
-    AliasList, AnchorIn, AnchorOut, AskIn, AskOut, DetectorPrompt, ItemName, ItemOut, ItemReferenceOut,
-    ManualSightingIn, ObservationOut, PlaceOut, RoomIn, RoomOut, StackIn, StackOut, VoiceAskOut, VoiceNoteOut,
-    WhereaboutsOut, reference_image_url,
+    AliasList, AnchorIn, AnchorOut, AnchorPatch, AskIn, AskOut, DetectorPrompt, ItemName, ItemOut, ItemPatch,
+    ItemReferenceOut, ItemOverviewOut, ItemSightingOut, ManualSightingIn, ObservationListOut, ObservationOut,
+    ObservationSightingOut, PlaceOut, RoomIn, RoomOut, RoomPatch, StackIn, StackListOut, StackOut, SystemStatusOut,
+    VoiceAskOut, VoiceNoteOut, WhereaboutsOut, reference_image_url,
 )
 from .spatial import describe
-from .textmatch import find_items, name_key, parse_placement, parse_relation, parse_shelf_level
-from .whereabouts import last_seen, most_frequent
+from .textmatch import find_items, name_key, parse_placement, parse_relation, parse_shelf_level, room_mentions
+from .whereabouts import last_seen, most_frequent, place_title
 
 log = logging.getLogger("visroom.api")
 
 QUEUE_DOWN = "iş kuyruğuna ulaşılamadı"
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1"})
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+PageLimit = Annotated[int, Query(ge=1, le=200)]
+PageOffset = Annotated[int, Query(ge=0)]
 
 
 def _is_local_origin(origin: str) -> bool:
@@ -83,9 +92,29 @@ if not WEB_DIR.exists():  # docker içinde
     WEB_DIR = Path("/srv/web")
 
 
+class WebAssets(StaticFiles):
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        # Windows kayıt defterindeki uzantı eşlemeleri modül yüklemeyi bozmamalı.
+        mime = {".js": "text/javascript", ".css": "text/css"}.get(Path(path).suffix.lower())
+        if mime and response.status_code == 200:
+            response.headers["Content-Type"] = f"{mime}; charset=utf-8"
+        return response
+
+
+app.mount("/assets", WebAssets(directory=WEB_DIR / "assets", check_dir=False), name="assets")
+
+
 @app.get("/", include_in_schema=False)
 def index() -> FileResponse:
-    return FileResponse(WEB_DIR / "index.html")
+    return FileResponse(WEB_DIR / "index.html", media_type="text/html", headers={
+        "Cache-Control": "no-cache",
+        "Content-Security-Policy": (
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; "
+            "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+        ),
+    })
 
 
 ALLOWED_UPLOAD_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"})
@@ -206,22 +235,92 @@ def _transcribe_upload(audio: UploadFile, request: Request) -> str:
     return transcript
 
 
+# --- sistem durumu ---
+def _queue_status() -> dict[str, bool | int | None]:
+    """Kuyruk uzunlukları ve worker sayısı. Redis'e ulaşılamaması da gösterilecek bir durumdur, hata değildir."""
+    try:
+        # Durum şeridi beklemesin: redis-py varsayılan olarak artan aralıklarla yeniden dener.
+        with Redis.from_url(
+            get_settings().redis_url, socket_connect_timeout=1, socket_timeout=2, retry=Retry(NoBackoff(), 0),
+        ) as conn:
+            return {
+                "queue_visroom": Queue(jobs.QUEUE_NAME, connection=conn).count,
+                "queue_voice": Queue(jobs.VOICE_QUEUE, connection=conn).count,
+                "workers": len(Worker.all(connection=conn)),  # count(), kapanmış worker'ın kalıntısını da sayar
+                "redis_ok": True,
+            }
+    except Exception as e:  # bozuk REDIS_URL ValueError verir, ayrıntısı parola içerebilir
+        log.warning("kuyruk durumu okunamadı (%s)", type(e).__name__)
+        return {"queue_visroom": None, "queue_voice": None, "workers": None, "redis_ok": False}
+
+
+def _media_bytes(media_dir: str | Path) -> int:
+    """Medya klasöründeki dosyaların toplam boyutu. Bağlantılar izlenmez, okunamayan dosya ve klasör atlanır."""
+    total = 0
+    for folder, subfolders, names in os.walk(Path(media_dir).resolve()):
+        if Path(folder).resolve() != Path(folder):  # os.walk Windows dizin bağlantılarına (junction) girer
+            subfolders.clear()
+            continue
+        for name in names:
+            path = Path(folder, name)
+            try:
+                if not path.is_symlink():
+                    total += path.stat().st_size
+            except OSError:  # sayım sırasında silinmiş olabilir
+                continue
+    return total
+
+
+@app.get("/status", response_model=SystemStatusOut)
+def system_status(request: Request):
+    """Kayıt sayıları, kuyruk, seçili sağlayıcılar ve disk kullanımı. Gizli ayar ve dosya yolu döndürmez."""
+    with _short_session(request) as db:
+        counts = ui_reads.row_counts(db)
+    s = get_settings()
+    return SystemStatusOut(
+        **counts, **_queue_status(), llm_provider=s.llm_provider, vlm_provider=s.vlm_provider,
+        vlm_enabled=s.vlm_enabled, vlm_missing_items_enabled=s.vlm_missing_items_enabled,
+        notebook_specialist_enabled=bool(s.notebook_specialist_weights.strip()),
+        max_upload_bytes=MAX_UPLOAD_BYTES, video_max_upload_bytes=s.video_max_upload_bytes,
+        video_delete_raw_after_process=s.video_delete_raw_after_process, media_bytes=_media_bytes(s.media_dir),
+    )
+
+
 # --- odalar ve çapalar ---
+def _commit_change(db: Session, conflict: str = "kayıt başka bir işlemle çakıştı") -> None:
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, conflict) from None
+
+
 @app.post("/rooms", response_model=RoomOut)
 def create_room(body: RoomIn, db: Session = Depends(get_session)):
     room = Room(name=body.name)
     db.add(room)
-    try:
-        db.commit()
-    except IntegrityError:  # oda adı benzersiz
-        db.rollback()
-        raise HTTPException(409, f"bu adla bir oda zaten var: {body.name}") from None
+    _commit_change(db, f"bu adla bir oda zaten var: {body.name}")
     return room
+
+
+@app.patch("/rooms/{room_id}", response_model=RoomOut)
+def edit_room(room_id: int, body: RoomPatch, db: Session = Depends(get_session)):
+    room = db.get(Room, room_id, with_for_update=True)
+    if room is None:
+        raise HTTPException(404, "oda yok")
+    room.name = body.name
+    _commit_change(db, f"bu adla bir oda zaten var: {body.name}")
+    return room
+
+
+@app.delete("/rooms/{room_id}")
+def delete_room(room_id: int, cascade: bool = False, db: Session = Depends(get_session)):
+    return removal.delete_room(db, room_id, cascade, get_settings().media_dir)
 
 
 @app.get("/rooms", response_model=list[RoomOut])
 def list_rooms(db: Session = Depends(get_session)):
-    return db.scalars(select(Room)).all()
+    return ui_reads.rooms(db)
 
 
 @app.post("/rooms/{room_id}/anchors", response_model=AnchorOut)
@@ -236,7 +335,23 @@ def create_anchor(room_id: int, body: AnchorIn, db: Session = Depends(get_sessio
 
 @app.get("/rooms/{room_id}/anchors", response_model=list[AnchorOut])
 def list_anchors(room_id: int, db: Session = Depends(get_session)):
-    return db.scalars(select(Anchor).where(Anchor.room_id == room_id)).all()
+    return ui_reads.anchors(db, room_id)
+
+
+@app.patch("/anchors/{anchor_id}", response_model=AnchorOut)
+def edit_anchor(anchor_id: int, body: AnchorPatch, db: Session = Depends(get_session)):
+    anchor = db.get(Anchor, anchor_id, with_for_update=True)
+    if anchor is None:
+        raise HTTPException(404, "çapa yok")
+    for key, value in body.model_dump(exclude_unset=True).items():
+        setattr(anchor, key, value)
+    _commit_change(db)
+    return anchor
+
+
+@app.delete("/anchors/{anchor_id}")
+def delete_anchor(anchor_id: int, cascade: bool = False, db: Session = Depends(get_session)):
+    return removal.delete_anchor(db, anchor_id, cascade, get_settings().media_dir)
 
 
 # --- eşyalar ---
@@ -284,7 +399,42 @@ def create_item(
 
 @app.get("/items", response_model=list[ItemOut])
 def list_items(db: Session = Depends(get_session)):
-    return db.scalars(select(Item)).all()
+    return ui_reads.items(db)
+
+
+@app.get("/items/overview", response_model=list[ItemOverviewOut])
+def items_overview(db: Session = Depends(get_session)):
+    return ui_reads.items_overview(db)
+
+
+@app.patch("/items/{item_id}", response_model=ItemOut)
+def edit_item(item_id: int, body: ItemPatch, db: Session = Depends(get_session)):
+    item = db.get(Item, item_id, with_for_update=True)
+    if item is None:
+        raise HTTPException(404, "eşya yok")
+    ref_ids = []
+    if body.detector_prompt is not None and body.detector_prompt != item.detector_prompt:
+        refs = select(ItemReference.id).where(ItemReference.item_id == item_id).order_by(ItemReference.id)
+        ref_ids = db.scalars(refs).all()
+    for key, value in body.model_dump(exclude_unset=True).items():
+        setattr(item, key, value)
+    _commit_change(db)
+    # İlk kayıttan farklı olarak kuyruk hatasında düzenleme ve mevcut gömmeler korunur.
+    for index, ref_id in enumerate(ref_ids):
+        try:
+            jobs.enqueue_reference(ref_id)
+        except (RedisError, OSError) as e:
+            log.warning("eşya %s için %s referans yeniden gömme kuyruğuna eklenemedi (%s)",
+                        item_id, len(ref_ids) - index, type(e).__name__)
+            break
+        except ValueError as e:
+            log.warning("referans %s yeniden gömme kuyruğuna eklenemedi (%s)", ref_id, type(e).__name__)
+    return item
+
+
+@app.delete("/items/{item_id}")
+def delete_item(item_id: int, cascade: bool = False, db: Session = Depends(get_session)):
+    return removal.delete_item(db, item_id, cascade, get_settings().media_dir)
 
 
 def _enqueue_reference(db: Session, ref: ItemReference, created: list[tuple[type, int]]) -> None:
@@ -329,13 +479,17 @@ def reference_image(item_id: int, ref_id: int, db: Session = Depends(get_session
     ref = db.get(ItemReference, ref_id)
     if ref is None or ref.item_id != item_id or db.get(Item, item_id) is None:
         raise HTTPException(404, "referans yok")
-    path = resolve_media_path(ref.image_path, get_settings().media_dir)
+    return _photo_preview(ref.image_path, "referans fotoğrafı", max_side=480)
+
+
+def _photo_preview(image_path: str | None, label: str, max_side: int) -> Response:
+    path = resolve_media_path(image_path, get_settings().media_dir)
     if path is None:
-        raise HTTPException(404, "referans fotoğrafı yok")
+        raise HTTPException(404, f"{label} yok")
     try:
-        data = render_jpeg_thumbnail(path, max_side=480)
+        data = render_jpeg_thumbnail(path, max_side=max_side)
     except MediaReadError:
-        raise HTTPException(404, "referans fotoğrafı okunamadı") from None
+        raise HTTPException(404, f"{label} okunamadı") from None
     return Response(data, media_type="image/jpeg", headers=IMAGE_HEADERS)
 
 
@@ -360,16 +514,21 @@ def add_reference(item_id: int, image: UploadFile = File(...), db: Session = Dep
 @app.delete("/items/{item_id}/references/{ref_id}")
 def delete_reference(item_id: int, ref_id: int, db: Session = Depends(get_session)):
     """Önce kayıt, sonra dosya silinir: commit başarısız olursa fotoğraf yerinde kalır."""
-    if not db.get(Item, item_id):
-        raise HTTPException(404, "eşya yok")
-    ref = db.get(ItemReference, ref_id)
-    if ref is None or ref.item_id != item_id:
-        raise HTTPException(404, "referans yok")
-    image_path = ref.image_path
-    db.delete(ref)
-    db.commit()
-    Path(image_path).unlink(missing_ok=True)
-    return {"deleted": ref_id}
+    return removal.delete_reference(db, item_id, ref_id, get_settings().media_dir)
+
+
+def _placement_room_mentions(
+    text: str, rooms: dict[int, str], other_names: list[str],
+) -> dict[int, frozenset[int]]:
+    spoken = room_mentions(text, rooms.items(), other_names)
+    if len(spoken) > 1:
+        ordered = sorted(spoken, key=lambda room_id: min(spoken[room_id]))
+        names = ", ".join(rooms[room_id] for room_id in ordered)
+        raise HTTPException(422, {
+            "code": "multiple_rooms",
+            "message": f"Cümlede birden çok oda geçiyor: {names}. Yalnızca eşyanın şimdi bulunduğu odayı yaz.",
+        })
+    return spoken
 
 
 def _manual_sighting(
@@ -379,7 +538,8 @@ def _manual_sighting(
     """Elle veya sesle bildirilen konumu hazırla. İşlemi çağıran tamamlar. Oda veya çapa yoksa 404.
     Çapası ya da ilişkisi belirsiz konum hiç yazılmaz (422): yanlış konum, konum olmamasından kötüdür.
     Açıkça verilen anchor_id ve relation cümleden önceliklidir."""
-    if db.get(Room, body.room_id) is None:
+    room = db.get(Room, body.room_id)
+    if room is None:
         raise HTTPException(404, "oda yok")
     anchor: Anchor | None = None
     if body.anchor_id is not None:
@@ -396,8 +556,19 @@ def _manual_sighting(
         if anchor is not None:  # Seçilen çapanın adaşları cümleyi belirsizleştirmesin.
             anchors = [a for a in anchors if a.id == anchor.id or name_key(a.name) != name_key(anchor.name)]
         item = db.get(Item, item_id)
+        item_names = [item.name, *(item.aliases or [])]
+        rooms = dict(db.execute(select(Room.id, Room.name)).all())
+        spoken = _placement_room_mentions(body.text, rooms, [*item_names, *(a.name for a in anchors)])
+        if spoken and room.id not in spoken:
+            target = next(iter(spoken))
+            raise HTTPException(422, {
+                "code": "room_mismatch", "spoken_room_id": target, "spoken_room_name": rooms[target],
+                "selected_room_id": room.id, "selected_room_name": room.name,
+                "message": f"“{rooms[target]}” dedin ama seçili oda “{room.name}”. Konum kaydedilmedi.",
+            })
+        room_words = spoken.get(room.id, ())
         placement = parse_placement(
-            body.text, [(a.id, a.name) for a in anchors], item_names=[item.name, *(item.aliases or [])],
+            body.text, [(a.id, a.name) for a in anchors], item_names=item_names, exclude=room_words,
         )
         if placement is not None and (anchor is None or anchor.id == placement.anchor_id):
             anchor = db.get(Anchor, placement.anchor_id)
@@ -406,7 +577,7 @@ def _manual_sighting(
                 detail["neighbors"] = placement.neighbors
         elif anchor is not None and relation is None:
             # "üstünde" seçilen çapaya aittir. Cümlede bir çapa adı geçiyorsa ilişki başkasının olabilir.
-            if not find_items(body.text, [(a.id, [a.name]) for a in anchors], min_score=1.0):
+            if not find_items(body.text, [(a.id, [a.name]) for a in anchors], min_score=1.0, exclude=room_words):
                 relation = parse_relation(body.text)
     if anchor is None or relation is None:
         if body.text:
@@ -440,6 +611,15 @@ def add_manual_sighting(item_id: int, body: ManualSightingIn, db: Session = Depe
     return {"id": sg.id, "anchor_id": sg.anchor_id, "relation": sg.relation}
 
 
+@app.get("/items/{item_id}/sightings", response_model=list[ItemSightingOut])
+def item_sightings(
+    item_id: int, limit: PageLimit = 20, offset: PageOffset = 0, db: Session = Depends(get_session),
+):
+    if not db.get(Item, item_id):
+        raise HTTPException(404, "eşya yok")
+    return ui_reads.item_sightings(db, item_id, limit, offset)
+
+
 @app.get("/items/{item_id}/whereabouts", response_model=WhereaboutsOut)
 def whereabouts(item_id: int, db: Session = Depends(get_session)):
     item = db.get(Item, item_id)
@@ -454,6 +634,16 @@ def whereabouts(item_id: int, db: Session = Depends(get_session)):
 
 
 # --- kitap yığınları ---
+@app.get("/stacks", response_model=list[StackListOut])
+def list_stacks(db: Session = Depends(get_session)):
+    return ui_reads.stacks(db)
+
+
+@app.delete("/stacks/{stack_id}")
+def delete_stack(stack_id: int, db: Session = Depends(get_session)):
+    return removal.delete_stack(db, stack_id)
+
+
 @app.post("/stacks", response_model=StackOut)
 def create_stack(body: StackIn, db: Session = Depends(get_session)):
     """Kitap yığını. Boş başlık ya da aynı kitap iki kez geçerse 400 (StackMember birincil anahtarı çakışırdı → 500).
@@ -531,12 +721,34 @@ def upload_video(room_id: int = Form(...), video: UploadFile = File(...), db: Se
     return _queue_observation(db, room_id, ObservationSource.video, path)
 
 
+@app.get("/observations", response_model=list[ObservationListOut])
+def list_observations(
+    limit: PageLimit = 20, offset: PageOffset = 0, room_id: int | None = None, scans_only: bool = False,
+    db: Session = Depends(get_session),
+):
+    """Son gözlemler, en yeni önce."""
+    return ui_reads.observations(db, limit, offset, room_id, scans_only)
+
+
 @app.get("/observations/{obs_id}", response_model=ObservationOut)
 def get_observation(obs_id: int, db: Session = Depends(get_session)):
     obs = db.get(Observation, obs_id)
     if not obs:
         raise HTTPException(404, "gözlem yok")
     return obs
+
+
+@app.delete("/observations/{obs_id}")
+def delete_observation(obs_id: int, cascade: bool = False, db: Session = Depends(get_session)):
+    return removal.delete_observation(db, obs_id, cascade, get_settings().media_dir)
+
+
+@app.get("/observations/{obs_id}/image")
+def observation_image(obs_id: int, db: Session = Depends(get_session)) -> Response:
+    obs = get_observation(obs_id, db)
+    if obs.source != ObservationSource.photo:
+        raise HTTPException(404, "gözlem fotoğrafı yok")
+    return _photo_preview(obs.image_path, "gözlem fotoğrafı", max_side=960)
 
 
 @app.get("/sightings/{sighting_id}/evidence")
@@ -548,39 +760,32 @@ def sighting_evidence(sighting_id: int, db: Session = Depends(get_session)) -> F
     return FileResponse(path, media_type="image/jpeg", headers=IMAGE_HEADERS)
 
 
-@app.get("/observations/{obs_id}/sightings")
+@app.delete("/sightings/{sighting_id}")
+def delete_sighting(sighting_id: int, db: Session = Depends(get_session)):
+    """Yanlış konumu sil: eşyanın son görüldüğü yer bir önceki kayda döner.
+    Kanıt karesi de silinir. Başka bir kayıt kullanıyorsa veya referans fotoğrafıysa dosyaya dokunulmaz."""
+    return removal.delete_sighting(db, sighting_id, get_settings().media_dir)
+
+
+@app.get("/observations/{obs_id}/sightings", response_model=list[ObservationSightingOut])
 def observation_sightings(obs_id: int, db: Session = Depends(get_session)):
     """Bu gözlemde hangi eşyanın nerede bulunduğunu göster."""
-    rows = db.scalars(
-        select(Sighting).where(Sighting.observation_id == obs_id)
-        .options(selectinload(Sighting.item), selectinload(Sighting.anchor))
-    ).all()
-    return [
-        {
-            "sighting_id": s.id,
-            "evidence_url": f"/sightings/{s.id}/evidence" if s.evidence_path else None,
-            "item": s.item.name,
-            "anchor": s.anchor.name if s.anchor else None,
-            "relation": s.relation,
-            "detail": s.detail,
-            "text": describe(s.relation, s.anchor.name if s.anchor else None, s.detail),
-            "confidence": round(s.confidence, 3),
-            "bbox": [round(v) for v in s.bbox] if s.bbox else None,
-        }
-        for s in rows
-    ]
+    get_observation(obs_id, db)
+    return ui_reads.observation_sightings(db, obs_id)
 
 
 # --- soru cevap ---
-def _answer(request: Request, question: str) -> dict:
+def _answer(request: Request, question: str, use_llm: bool = False) -> dict:
     with _short_session(request) as db:
-        prepared = llm.prepare_answer(db, question)
+        prepared = llm.prepare_answer(db, question, allow_quick=not use_llm)
     return llm.complete_answer(question, prepared)  # GPU veya ağ beklenirken oturum kapalı
 
 
 @app.post("/ask", response_model=AskOut)
 def ask(body: AskIn, request: Request):
-    return _answer(request, body.question)
+    """Tek eşyanın yerini soran basit soruya LLM'siz hazır yanıt verilir (quick=true). use_llm=true gönderilirse
+    aynı soruyu LLM yanıtlar. "Masanın üstünde ne var?" sorusu her durumda LLM'siz yanıtlanır."""
+    return _answer(request, body.question, body.use_llm)
 
 
 @app.post("/voice/ask", response_model=VoiceAskOut)
@@ -589,19 +794,18 @@ def voice_ask(request: Request, audio: UploadFile = File(...)):
     return {"transcript": transcript, **_answer(request, transcript)}
 
 
-def _infer_voice_room(db: Session, transcript: str) -> int:
-    rooms = db.scalars(select(Room)).all()
-    matched_rooms = find_items(transcript, [(r.id, [r.name]) for r in rooms], min_score=1.0, longest=True)
+def _infer_voice_room(
+    transcript: str, rooms: dict[int, str], anchors: list[Anchor], matched_rooms: dict[int, frozenset[int]],
+) -> int:
     if len(matched_rooms) == 1:
-        return matched_rooms[0]
+        return next(iter(matched_rooms))
 
-    anchors = db.scalars(select(Anchor)).all()
     matched_anchors = find_items(transcript, [(a.id, [a.name]) for a in anchors], min_score=1.0, longest=True)
     room_ids = {a.room_id for a in anchors if a.id in matched_anchors}
     if len(room_ids) == 1:
         return room_ids.pop()
     if len(rooms) == 1:
-        return rooms[0].id
+        return next(iter(rooms))
     raise HTTPException(422, f"hangi oda olduğu anlaşılamadı; oda seçin veya oda adını söyleyin: {transcript}")
 
 
@@ -615,16 +819,23 @@ def voice_note(request: Request, audio: UploadFile = File(...), room_id: int | N
 def _save_voice_note(db: Session, transcript: str, room_id: int | None) -> VoiceNoteOut:
     # Çapa sözcükleri eşya aramasına girmez: "Anahtar masanın üstünde" "masa lambası"na yazılmasın.
     # Farklı odalardaki adaş çapalar bu aşamada tek sayılır. Asıl çapayı oda belli olunca _manual_sighting seçer.
-    anchors = select(Anchor).order_by(Anchor.id)
+    query = select(Anchor).order_by(Anchor.id)
     if room_id is not None:
-        anchors = anchors.where(Anchor.room_id == room_id)
-    anchor_names = {name_key(a.name): (a.id, a.name) for a in db.scalars(anchors)}
-    placement = parse_placement(transcript, list(anchor_names.values()))
+        query = query.where(Anchor.room_id == room_id)
+    anchors = db.scalars(query).all()
+    anchor_names = {name_key(a.name): (a.id, a.name) for a in anchors}
     items = db.scalars(select(Item)).all()
+    catalog = [(it.id, [it.name, *(it.aliases or [])]) for it in items]
+    rooms = dict(db.execute(select(Room.id, Room.name)).all())
+    spoken = _placement_room_mentions(
+        transcript, rooms, [*(a.name for a in anchors), *(n for _, names in catalog for n in names)],
+    )
+    room_words = frozenset().union(*spoken.values())
+    placement = parse_placement(transcript, list(anchor_names.values()), exclude=room_words)
     # Yazma yolunda adın tamamı geçmeli. Kısmi eşleşme yalnızca /ask içindir.
     matched_items = find_items(
-        transcript, [(it.id, [it.name, *(it.aliases or [])]) for it in items], min_score=1.0,
-        exclude=placement.anchor_tokens if placement else (), longest=True,
+        transcript, catalog, min_score=1.0,
+        exclude=room_words | placement.anchor_tokens if placement else room_words, longest=True,
     )
     if not matched_items:
         raise HTTPException(422, f"seste kayıtlı bir eşya bulunamadı: {transcript}")
@@ -633,7 +844,7 @@ def _save_voice_note(db: Session, transcript: str, room_id: int | None) -> Voice
     item = db.get(Item, matched_items[0])
 
     # Elle bildirimle aynı oda kontrolü ve konum ayrıştırması kullanılır.
-    resolved_room_id = room_id if room_id is not None else _infer_voice_room(db, transcript)
+    resolved_room_id = room_id if room_id is not None else _infer_voice_room(transcript, rooms, anchors, spoken)
     sg = _manual_sighting(
         db, item.id, ManualSightingIn(room_id=resolved_room_id, text=transcript), source=ObservationSource.voice,
     )
@@ -643,4 +854,5 @@ def _save_voice_note(db: Session, transcript: str, room_id: int | None) -> Voice
         transcript=transcript, sighting_id=sg.id, item_id=item.id, item_name=item.name,
         room_id=resolved_room_id, anchor_id=sg.anchor_id, anchor_name=anchor.name,
         relation=sg.relation, detail=sg.detail, text=describe(sg.relation, anchor.name, sg.detail),
+        title=place_title(sg.relation, anchor.name, sg.detail),
     )

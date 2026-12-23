@@ -1,9 +1,16 @@
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Self
 
-from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints
+from pydantic import (
+    AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, computed_field,
+    field_serializer, field_validator, model_validator,
+)
+from pydantic.json_schema import SkipJsonSchema
 
-from .models import Relation
+from .config import get_settings
+from .media import mask_local_paths
+from .models import ObservationSource, Relation, is_stalled
+from .textmatch import name_key
 
 # models.py sütun sınırları. PostgreSQL uzun değeri 500 ile reddetmeden önce 422 dönülür.
 ITEM_NAME_MAX = 200
@@ -35,6 +42,8 @@ ItemName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1,
 DetectorPrompt = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80), SingleLine]
 AliasList = Annotated[str, AfterValidator(_alias_list), SingleLine]  # virgülle ayrılmış takma adlar
 BookTitle = Annotated[str, AfterValidator(_max_item_name), SingleLine]  # boş başlığı create_stack 400 ile reddeder
+Alias = Annotated[str, StringConstraints(strip_whitespace=True, max_length=ITEM_NAME_MAX), SingleLine]
+ShelfLevels = Annotated[int, Field(ge=1)]
 
 
 class RoomIn(BaseModel):
@@ -51,7 +60,52 @@ class RoomOut(BaseModel):
 class AnchorIn(BaseModel):
     name: Name                       # "çalışma masası"
     detector_prompt: DetectorPrompt  # "desk" ya da eşanlamlılar: "desk, table"
-    shelf_levels: int | None = Field(default=None, ge=1)
+    shelf_levels: ShelfLevels | None = None
+
+
+class _Patch(BaseModel):
+    model_config = ConfigDict(extra="forbid", json_schema_extra={"minProperties": 1})
+
+    @model_validator(mode="after")
+    def check_changes(self) -> Self:
+        if not self.model_fields_set:
+            raise ValueError("en az bir alan gönderin")
+        return self
+
+
+class RoomPatch(_Patch):
+    name: Name
+
+
+class _DetectorPatch(_Patch):
+    # Gönderilmeyen alan modelde None kalır. İstekte ve OpenAPI'de açık null yalnızca raf sayısına aittir.
+    detector_prompt: DetectorPrompt | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+
+    @field_validator("name", "detector_prompt", check_fields=False)
+    @classmethod
+    def reject_null(cls, value: str | None) -> str:
+        if value is None:
+            raise ValueError("null olamaz")
+        return value
+
+
+class AnchorPatch(_DetectorPatch):
+    name: Name | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    shelf_levels: ShelfLevels | None = None
+
+
+class ItemPatch(_DetectorPatch):
+    name: ItemName | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    aliases: list[Alias] = Field(default_factory=list)
+
+    @field_validator("aliases")
+    @classmethod
+    def unique_aliases(cls, values: list[str]) -> list[str]:
+        names = {}
+        for value in values:
+            if key := name_key(value):
+                names.setdefault(key, value)
+        return list(names.values())
 
 
 class AnchorOut(BaseModel):
@@ -103,23 +157,126 @@ class StackOut(BaseModel):
     item_ids: list[int]
 
 
+class StackMemberOut(BaseModel):
+    item_id: int
+    item_name: str
+    position: int
+
+
+class StackListOut(BaseModel):
+    id: int
+    name: str
+    members: list[StackMemberOut]
+
+
 class ObservationOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
     room_id: int | None
+    source: ObservationSource
     status: str
     error: str | None
     created_at: datetime
+
+    @computed_field
+    @property
+    def stalled(self) -> bool:
+        return is_stalled(self.status, self.created_at)
+
+    @field_serializer("error")
+    def safe_error(self, value: str | None) -> str | None:
+        # Eski kayıtlardaki hata metni de yerel yolu açığa çıkarmasın.
+        return mask_local_paths(value, get_settings().media_dir) if value else value
+
+
+class ObservationListOut(ObservationOut):
+    room_name: str | None
+    sighting_count: int
+    preview_url: str | None
+
+
+class ObservationSightingOut(BaseModel):
+    sighting_id: int
+    item_id: int
+    item: str
+    anchor_id: int | None
+    anchor: str | None
+    seen_at: datetime
+    evidence_url: str | None
+    relation: Relation | None
+    detail: dict
+    text: str
+    title: str
+    confidence: float
+    bbox: list[int] | None
+
+
+class SystemStatusOut(BaseModel):
+    """Tek bakışta sistem durumu. API anahtarı, bağlantı adresi ve yerel dosya yolu buraya EKLENMEZ."""
+    rooms: int
+    anchors: int
+    items: int
+    references: int
+    observations: int
+    sightings: int
+    queued_observations: int
+    processing_observations: int
+    max_upload_bytes: int
+    video_max_upload_bytes: int
+    redis_ok: bool                   # False: kuyruğa ulaşılamıyor, aşağıdaki üç alan bilinmiyor
+    queue_visroom: int | None        # bekleyen fotoğraf, video ve referans işleri
+    queue_voice: int | None
+    workers: int | None
+    llm_provider: str
+    vlm_provider: str
+    vlm_enabled: bool
+    vlm_missing_items_enabled: bool
+    notebook_specialist_enabled: bool
+    video_delete_raw_after_process: bool
+    media_bytes: int
 
 
 class PlaceOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     text: str
+    title: str
+    shelf_level: int | None
     anchor_id: int | None
+    anchor_name: str | None
+    room_id: int | None
+    room_name: str | None
+    relation: Relation | None
+    source: ObservationSource | None
     seen_at: datetime | None
     count: int | None = None
     sighting_id: int | None = None
     evidence_url: str | None = None
+
+
+class ItemOverviewOut(BaseModel):
+    item: ItemOut
+    last_seen: PlaceOut | None
+    sighting_count: int
+    reference_count: int
+    pending_reference_count: int
+    reference_url: str | None
+
+
+class ItemSightingOut(BaseModel):
+    sighting_id: int
+    observation_id: int
+    seen_at: datetime
+    text: str
+    title: str
+    relation: Relation
+    anchor_id: int
+    anchor_name: str
+    room_id: int
+    room_name: str
+    detail: dict
+    confidence: float
+    source: ObservationSource
+    evidence_url: str | None
 
 
 class WhereaboutsOut(BaseModel):
@@ -130,13 +287,16 @@ class WhereaboutsOut(BaseModel):
 
 class AskIn(BaseModel):
     question: str
+    use_llm: bool = False            # True: tek eşyalı basit soruda da hazır şablon yerine LLM yanıtlar
 
 
 class EvidenceOut(BaseModel):
     item_id: int
     item_name: str
+    room_name: str | None
     sighting_id: int
     text: str
+    title: str
     seen_at: datetime | None = None
     evidence_url: str | None = None
     reference_urls: list[str] = []
@@ -147,6 +307,9 @@ class AskOut(BaseModel):
     items: list[int]
     facts: str
     evidences: list[EvidenceOut] = []
+    # True: LLM'siz hazır yanıt, istenirse use_llm ile dil modeline yeniden sorulabilir.
+    # "Masanın üstünde ne var?" yanıtı da LLM'sizdir ama use_llm onu değiştirmez, bu yüzden False kalır.
+    quick: bool = False
 
 
 class VoiceAskOut(AskOut):
@@ -164,3 +327,4 @@ class VoiceNoteOut(BaseModel):
     relation: Relation
     detail: dict
     text: str
+    title: str

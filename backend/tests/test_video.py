@@ -492,12 +492,14 @@ class TestVideoAPI:
         assert rows[0]["detail"] == {"video_frames": 2, "video_total_frames": 3}
 
 
-def test_video_web_controls():
-    html = (main.WEB_DIR / "index.html").read_text(encoding="utf-8")
-    assert "innerHTML" not in html
-    assert 'uploadScan("video", "Video", "/observations/video", "video", 450)' in html
-    assert "i < attempts" in html
-    assert "taraması zaman aşımına uğradı" in html
-    for part in ('id="video"', 'id="uploadVideoBtn"', 'id="videoStatus"', 'onclick="uploadVideo()"',
-                 '"/observations/video"', "`/observations/${obs.id}`", "`/observations/${obs.id}/sightings`"):
-        assert part in html
+def test_video_web_controls(web):
+    scan, api, detail = web("scans"), web("api"), web("scan")
+    assert 'accept: photos + "," + videos' in scan and "drop.ondrop" in scan
+    assert scan.index("scanUpload(file.files[0]") < scan.index("await ctx.api(path, body)")
+    assert 'video ? "/observations/video" : "/observations"' in api
+    assert 'body.append(video ? "video" : "image", file)' in api
+    assert "video_max_upload_bytes" in api and "max_upload_bytes" in api
+    assert "attempts = 450" in api and "i < attempts" in api and "zaman aşımına uğradı" in api
+    assert "scans_only=true" in scan and "poll(" in scan and "poll(" in detail
+    assert "`/observations/${ctx.id}`" in detail and 'ctx.api(path + "/sightings")' in detail
+    assert "obs.stalled" in scan and "Yarıda kalmış" in scan

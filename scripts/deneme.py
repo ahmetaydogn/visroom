@@ -76,10 +76,10 @@ def setup(c: httpx.Client) -> int:
 def wait_for(c: httpx.Client, obs: dict) -> dict:
     """Gözlem işlenene kadar bekle. Worker kapalıysa sonsuza kadar değil."""
     deadline = time.monotonic() + POLL_TIMEOUT
-    while obs["status"] == "queued":
+    while obs["status"] in ("queued", "processing"):
         if time.monotonic() >= deadline:
             sys.exit(f"HATA: gözlem {obs['id']} {POLL_TIMEOUT:.0f} sn içinde işlenmedi. "
-                     "Worker çalışıyor mu? Bakmak için: docker compose logs worker")
+                     "Tarama arka planda sürebilir. Worker çalışıyor mu? Bakmak için: docker compose logs worker")
         time.sleep(POLL_INTERVAL)
         obs = checked(c.get(f"/observations/{obs['id']}"))
     return obs

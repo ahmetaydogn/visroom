@@ -3,6 +3,13 @@
 from __future__ import annotations
 
 
+def stack_matches_room(member_ids: list[int], room_id: int | None, last_rooms: dict[int, int] | None) -> bool:
+    """Tek odada (None) eski sayım yeterli. Çok odada bilinmeyenler de çoğunluk hesabına dahildir."""
+    if last_rooms is None:
+        return True
+    return room_id is not None and sum(last_rooms.get(i) == room_id for i in member_ids) * 2 > len(member_ids)
+
+
 def cosine_distance(a: list[float], b: list[float]) -> float:
     dot = sum(x * y for x, y in zip(a, b))
     na = sum(x * x for x in a) ** 0.5

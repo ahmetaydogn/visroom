@@ -14,11 +14,10 @@ from sqlalchemy.orm import Session, load_only
 from .config import get_settings
 from .db import SessionLocal
 from .media import resolve_media_path
-from .models import ItemReference, Observation, Sighting
+from .models import ACTIVE_STATUSES, ItemReference, Observation, Sighting
 
 log = logging.getLogger(__name__)
 
-ACTIVE_STATUSES = frozenset({"queued", "processing"})  # worker bu gözlemlerin dosyasına hâlâ ihtiyaç duyar
 ORPHAN_FOLDERS = ("voice", "evidence")  # yarıda kesilen işlerin dosya bırakabildiği klasörler, başkasına bakılmaz
 ORPHAN_MIN_AGE = 3600  # sn: worker kanıtı commit'ten önce yazar, süren bir işin dosyası sahipsiz sanılmasın
 

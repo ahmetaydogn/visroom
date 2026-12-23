@@ -1,11 +1,18 @@
 import os
 import sys
+from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from unittest import mock  # noqa: E402
 
 import pytest  # noqa: E402
+
+
+@pytest.fixture
+def web():
+    assets = Path(__file__).resolve().parents[2] / "web" / "assets"
+    return lambda module: (assets / f"{module}.js").read_text(encoding="utf-8")
 
 
 @pytest.fixture(autouse=True)

@@ -128,6 +128,8 @@ def test_failed_video_keeps_raw(video, db_session, monkeypatch, failure):
         commit = db_session.commit
 
         def fail_once():
+            if video.status == "processing":
+                return commit()
             db_session.flush()
             assert raw.exists() and video.status == "done"
             monkeypatch.setattr(db_session, "commit", commit)
