@@ -17,6 +17,11 @@ from .vision import _free_cuda
 
 log = logging.getLogger("visroom.worker.speech")
 
+
+class UnreadableAudioError(RuntimeError):
+    """Dosya geldi ama içinde çözülebilir ses yok, ör. konuşmadan kapatılmış bir kayıt. İşleyici arızası değildir."""
+
+
 DECODE_TIMEOUT = 60  # sn: API en çok whisper_timeout kadar bekler, bozuk bir dosya worker'ı tutmasın
 
 
@@ -65,14 +70,17 @@ def _decode_audio(audio_path: str) -> np.ndarray:
         raise RuntimeError("ses dosyası zaman aşımı nedeniyle çözülemedi") from None
     if proc.returncode != 0:
         log.warning("FFmpeg sesi çözemedi (kod %s): %s", proc.returncode, stderr_summary(proc))
-        raise RuntimeError("ses dosyası çözülemedi")
+        raise UnreadableAudioError("ses dosyası çözülemedi")
     return np.frombuffer(proc.stdout, dtype=np.float32)
 
 
 def transcribe_audio(audio_path: str, initial_prompt: str | None = None) -> str:
     if not Path(audio_path).is_file():
         raise FileNotFoundError(audio_path)
-    audio = _decode_audio(audio_path)
+    try:
+        audio = _decode_audio(audio_path)
+    except UnreadableAudioError:
+        return ""  # API "konuşma bulunamadı" der. Hata sayılsaydı kullanıcı işleyiciyi bozuk sanırdı.
     if audio.size == 0:
         return ""
 

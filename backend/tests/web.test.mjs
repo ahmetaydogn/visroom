@@ -771,6 +771,63 @@ test("Mikrofon izni geç verilse bile ekran kapandıktan sonra kayıt gönderilm
   assert.equal(closed, 2);
 });
 
+test("Konuşmadan kapatılan kayıt gönderilmez ve ne yapılacağı söylenir", async t => {
+  const oldNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const oldRecorder = globalThis.MediaRecorder;
+  t.after(() => {
+    if (oldNavigator) Object.defineProperty(globalThis, "navigator", oldNavigator);
+    else delete globalThis.navigator;
+    if (oldRecorder) globalThis.MediaRecorder = oldRecorder;
+    else delete globalThis.MediaRecorder;
+  });
+  const mediaDevices = { async getUserMedia() { return { getTracks: () => [] }; } };
+  Object.defineProperty(globalThis, "navigator", { value: { mediaDevices }, configurable: true });
+  let data;
+  globalThis.MediaRecorder = class {
+    state = "recording";
+    start() {}
+    stop() {
+      this.state = "inactive";
+      this.ondataavailable({ data });
+      this.onstop();
+    }
+  };
+  let now = 1000;
+  t.mock.method(performance, "now", () => now);
+  const button = { childNodes: [], getAttribute() {}, setAttribute() {}, removeAttribute() {}, replaceChildren() {} };
+  const sent = [];
+  const ctx = { signal: new AbortController().signal, api: async (path, body) => sent.push(body.get("audio").size) };
+  async function record(size, duration) {
+    data = new Blob([new Uint8Array(size)], { type: "audio/webm" });
+    const pending = sendVoice(ctx, {}, null, button, false, "");
+    await Promise.resolve();
+    await Promise.resolve();
+    now += duration;
+    button.onclick();
+    return pending;
+  }
+  for (const [size, duration] of [[36, 599], [0, 5000]]) {
+    await assert.rejects(record(size, duration), error => {
+      assert.match(error.message, /^Kayıt boş geldi\. Düğmeye bas, konuş/);
+      assert.deepEqual(error.fields, {});
+      return true;
+    });
+  }
+  assert.deepEqual(sent, []);
+  await record(5000, 600);
+  assert.deepEqual(sent, [5000]);
+});
+
+test("Sessiz kayıt işleyici arızası gibi gösterilmez", async t => {
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ detail: "seste anlaşılır konuşma bulunamadı" }, { status: 400 }));
+  await assert.rejects(request(new AbortController().signal, "/voice/ask", {}), error => {
+    assert.match(error.message, /^Kayıtta konuşma duyamadım\. Konuşup yeniden dene/);
+    assert.deepEqual(error.fields, {});
+    return true;
+  });
+});
+
 test("İstek iptalinden sonra gelen geç yanıt ekrana verilmez", async t => {
   const controller = new AbortController();
   t.mock.method(globalThis, "fetch", async (path, options) => {

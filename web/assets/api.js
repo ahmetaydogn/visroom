@@ -38,6 +38,7 @@ function responseError(status, detail) {
       ["cümlede", "Konumu anlayamadım. Mobilya adını ve konumu birlikte söyle veya yaz.", "text"],
       ["çapa bu", "Seçtiğin odadan bir mobilya seç.", "anchor_id"],
       ["raf katı", "Bu mobilyada böyle bir raf yok.", "shelf_level"],
+      ["seste anlaşılır", "Kayıtta konuşma duyamadım. Konuşup yeniden dene veya başka bir ses dosyası seç."],
       ["seste", "Sesi anlayamadım. Kayıtlı eşyanın tam adını söyle.", "audio"],
       ["hangi oda", "Hangi oda olduğunu anlayamadım. Odayı seç veya adını söyle.", "room_id"],
       ["birden çok eşya", "Tek bir eşyanın adını söyle.", "audio"],

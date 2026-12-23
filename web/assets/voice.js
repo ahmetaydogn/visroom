@@ -1,5 +1,8 @@
 import { checkFile, Feedback, requireRoom } from "./api.js";
 
+// Konuşmadan kapatılan kayıtta tarayıcı yalnızca dosya başlığını verir, ses kodlayıcısı bunu açamaz.
+const MIN_RECORDING_MS = 600;
+
 export const canRecord = () => !!(navigator.mediaDevices?.getUserMedia && window.MediaRecorder);
 
 async function recordVoice(button, output, signal) {
@@ -14,6 +17,7 @@ async function recordVoice(button, output, signal) {
     signal.throwIfAborted();
     const recorder = new MediaRecorder(stream);
     const chunks = [];
+    let started;
     await new Promise((resolve, reject) => {
       function stop() {
         button.disabled = true;
@@ -30,6 +34,7 @@ async function recordVoice(button, output, signal) {
         resolve();
       };
       recorder.start();
+      started = performance.now();
       signal.addEventListener("abort", abort, { once: true });
       button.textContent = "Durdur ve gönder";
       button.setAttribute("aria-label", button.textContent);
@@ -38,6 +43,7 @@ async function recordVoice(button, output, signal) {
       button.disabled = false;
       output.textContent = "Kayıt sürüyor…";
     });
+    if (!chunks.length || performance.now() - started < MIN_RECORDING_MS) return null;
     return new Blob(chunks, { type: chunks[0]?.type || recorder.mimeType });
   } finally {
     release();
@@ -60,6 +66,8 @@ export async function sendVoice(ctx, output, file, button, note, roomId) {
       ctx.signal.throwIfAborted();
       throw new Feedback("Kayıt yapılamadı. Mikrofon iznini kontrol et veya ses dosyası seç.");
     }
+    ctx.signal.throwIfAborted();
+    if (!audio) throw new Feedback("Kayıt boş geldi. Düğmeye bas, konuş, bitince aynı düğmeye yeniden bas.");
   }
   ctx.signal.throwIfAborted();
   checkFile(audio, ctx.status?.max_upload_bytes ?? 20 * 1024 * 1024, "audio");

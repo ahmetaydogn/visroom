@@ -70,10 +70,14 @@ def test_decode_audio_failure(monkeypatch):
         speech._decode_audio("bozuk.wav")
 
 
-def test_transcribe_empty_audio_skips_gpu_and_model(monkeypatch, tmp_path):
+@pytest.mark.parametrize("result", [
+    SimpleNamespace(returncode=0, stdout=b""),
+    SimpleNamespace(returncode=187, stderr=b"0x00 at pos 36 invalid as first byte of an EBML number"),  # yalnızca başlık
+])
+def test_transcribe_empty_audio_skips_gpu_and_model(monkeypatch, tmp_path, result):
     path = tmp_path / "boş.wav"
     path.touch()
-    monkeypatch.setattr(speech.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0, stdout=b"")))
+    monkeypatch.setattr(speech.subprocess, "run", Mock(return_value=result))
     lock = Mock()
     monkeypatch.setattr(speech, "gpu_lock", lock)
     monkeypatch.setitem(sys.modules, "faster_whisper", None)
