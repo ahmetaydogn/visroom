@@ -167,9 +167,11 @@ def test_scan_places_the_remote_on_the_tv_stand(salon):
     assert (row.anchor_id, row.relation.value) == (stand.id, "on")
 
 
-def test_rooms_without_a_tv_stand_are_scanned_as_before(salon):
+def test_room_without_a_tv_stand_only_rechecks_registered_furniture(salon):
     pipeline._process(salon.db, salon.obs)
-    assert all(imgsz is None and "tv" not in prompts for prompts, imgsz in salon.v.calls)
+    assert all("tv" not in prompts for prompts, _ in salon.v.calls)
+    assert [size for _, size in salon.v.calls] == [None, None, 640]
+    assert salon.v.calls[-1][0] == {"nightstand", "dresser", "cabinet", "carpet", "rug"}
 
 
 def test_two_tv_stands_are_ambiguous(salon):

@@ -151,6 +151,15 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   Aynı odadaki adaşlar veya farklı adlı birden fazla aday belirsiz kalır.
   Bulut LLM çağrısı GPU kilidi almaz. LLM ve VLM için ortak bulut istemcisi `backend/app/cloud_ai.py` dosyasındadır.
 - `backend/app/worker/`: GPU işleri (`vision.py` modeller, `pipeline.py` akış, `matching.py` eşleştirme).
+  `pipeline._detect_frame` fotoğraf ve seçilen her video karesi için ana geçiş, destek geçişi, mobilyaya ikinci bakış,
+  kesik kitaplık yedeği ve TV ünitesi sırasını izler. `vision.second_look` raflı çapaların ve eşyaların istemleri
+  çıkarıldıktan sonra kalan tüm çapa gruplarını tek geçişte arar. Uygun istem yoksa geçişi atla.
+  `detect_furniture` uzun kenarı en çok `LOW_RES_SIDE` olan görüntüde `imgsz=640` ile çalışır.
+  `carpet` ve `rug` yalnızca çeldiricidir. Kutular ve maskeler `_enlarge` ile çalışma boyutuna döner.
+  `merge_furniture` her çapanın eşanlamlıları içinde `box_iou >= SAME_OBJECT_IOU` ise güveni yüksek kutuyu,
+  eşitlikte ilk geçişi tutar. Farklı çapalara ait adayları `_match_frame` ayırır. Yatak onayı yalnızca
+  `bed` ikinci geçişe girdiyse uygulanır. `app.degerlendir` ve `app.kesfet` masa modunda `desk, table`,
+  `app.kesfet --oda` raf dışındaki çapa grupları için aynı `second_look` işlevini kullanır.
   Yığın sayısı eşleşmesi için tek aday gerekir. Çok odada `stack_matches_room` ayrıca tüm üyelerin
   yarısından fazlasının son bilinen konumunun taranan odada olmasını arar. Eşitlik veya yetersiz bilgi
   durumunda uyarı yazılır ve kitaplar sırt okumaya kalır. Katalog `latest_rooms` ile üye odalarını tek
@@ -186,8 +195,8 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   Seçenek A+ için `worker/video.py` FFmpeg ile saniyede 2 kare örnekler. İlk 60 adaydan netlik ve
   görüntü farkına göre en fazla 10 anahtar kare seçer. Geçici JPEG'ler hata durumunda da silinir.
   `select_keyframes` netlik eşiği için en az 5 karede 90. yüzdeliği, daha az karede veya yüzdelik sıfırsa en yüksek puanı kullanır.
-  `pipeline._process_video` GPU kilidi altında Ollama'yı bir kez boşaltır. Tüm karelerde YOLOE
-  ve kesik kitaplık yedeği → `unload_detector()` → isteğe bağlı H2+ → tespitli karelerde derinlik → `unload_depth()`
+  `pipeline._process_video` GPU kilidi altında Ollama'yı bir kez boşaltır. Tüm karelerde `_detect_frame`
+  → `unload_detector()` → isteğe bağlı H2+ → tespitli karelerde derinlik → `unload_depth()`
   → tüm karelerde geometri ve DINOv2 → `Vision.unload()` → gerekirse seçilen VLM sırasını izler.
   Kitap sırtları için kapsama alanına, eşitlikte netliğe göre en fazla 3 kare okunur.
   `consolidate_video_sightings` konumu belirsiz tespitleri ve en çok oyu eşit alan çelişkili
@@ -238,11 +247,11 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   (`MOVE_ROOM_CONFIDENCE`). Aynı odada veya ilk görülüşte eşik değişmez.
 - `worker/discovery.py` GPU kilidi altında yalnızca yerel YOLOE çalıştırır. Derinlik, gömme, VLM veya
   bulut çağrısı ekleme. `kinds.py` ve `places.js` içindeki ad, tespit istemi ve çizim türünü eş tut.
-  `detect_photo` ana geçişe ek olarak `LOW_RES_SIDE` boyutunda `imgsz=640` ile tüm mobilyaları arar.
+  `detect_photo` ana geçişe ek olarak `vision.detect_furniture` ile raflar dahil tüm mobilyaları arar.
   Bu geçişte yalnızca `carpet` ve `rug` çeldiricilerini ekle. Eşya istemlerini ana geçişte tut.
   Mobilya kutularını aynı ölçeğe getir ve `unique_boxes` ile tekilleştir. Desenli halı büyük
   karede yatak sanılıyor: oradaki yatak küçük karede onay ister, küçük karedeki yatak tek başına yeterlidir
-  (`_without_rug_beds`, 65 salon karesinde küçük geçiş hiç yanlış yatak vermedi). TV geçişi ayrıdır.
+  (`vision.without_rug_beds`, 65 salon karesinde küçük geçiş hiç yanlış yatak vermedi). TV geçişi ayrıdır.
   Eşya karesini seçerken kutu sayısını `MAX_ITEMS` ile sınırla. Eşitlikte en yüksek güven puanını kullan.
   Kitap ve klavye yalnızca çeldiricidir. Liste ve hazır seçim eşikleri `kinds.py` içinde tür bazındadır.
   Varsayılan 0,35 / 0,50, kitaplık 0,25 / 0,40, koltuk 0,30 / 0,50. TV ünitesi 0,30 ve dolap 0,40
@@ -268,7 +277,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   rollback sonrasında satırları okur. Hata durumunda yeni dosyaları kaldır ve taslağı koru.
 
 ## Komutlar
-GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **1720 passed**.
+GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **1739 passed**.
 Arayüz testlerini proje kökünde `node --test backend/tests/web.test.mjs` ile de çalıştırabilirsin.
 Node bulunmazsa pytest yalnızca bu adımı atlar.
 
@@ -283,6 +292,7 @@ python -m app.oda_kur_dene <klasör> [--limit N]
 # Konum doğruluğunu ölç (DB'ye yazmaz; klasörde beklenen.json gerekir). Git Bash'te başa MSYS_NO_PATHCONV=1 ekle.
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/ornek     # oda seti (ayar)
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar   # masa yakın çekim seti (ayar)
+docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar --tek-bakis  # yalnızca mobilyaya ikinci bakış kapalı
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar --no-specialist  # H2+ kapalı
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar --vlm   # + VLM yedeği
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar --vlm-missing  # eksik eşyalar ve kapsama
@@ -366,3 +376,4 @@ README.md'deki "Yol haritası" bölümüne bak ve aşama bitince işaretle.
 - [x] **Görev A8** — Ölçüme dayalı tür eşikleri, kayıtlı eşyaya referans ekleme ve kurulum sonrası oda takibi.
 - [x] **Görev A9** — TV ünitesini televizyondan bulma, halıyı yataktan ayırma, eşyayı zayıf kanıtla oda değiştirmeme.
 - [x] **Görev A10** — Videonun net ve farklı karelerinden oda kurma, iki çözünürlükte mobilya bulma ve onaydan sonra aynı videoyu tarama.
+- [x] **Görev A11** — Fotoğraf ve video taramasında mobilyaya ikinci bakış, ölçümde `--tek-bakis` ile karşılaştırma.

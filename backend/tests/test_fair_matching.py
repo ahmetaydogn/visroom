@@ -100,7 +100,9 @@ def run(db_session, tmp_path, monkeypatch):
         db_session.add(obs)
         db_session.commit()
 
-        def detect(img, prompts):
+        def detect(img, prompts, *, imgsz=None):
+            if imgsz is not None:
+                assert imgsz == 640 and prompts == ["carpet", "desk", "rug"]
             found = [Detection("desk", DESK, 0.9)]
             found += [Detection(p, box, conf) for (p, _, conf), box in zip(detections, SLOTS)]
             return [d for d in found if d.prompt in prompts]

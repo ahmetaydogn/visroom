@@ -43,6 +43,12 @@ Worker ile yerel dil modeli çağrıları GPU'yu sırayla kullanmak için Redis'
 5. **Görsel doğrulama.** Geometri “üstünde” ilişkisini doğrulayamazsa ve eşya raf dışı bir çapayla görüntüde örtüşüyorsa VLM, işaretli görüntü üzerinden evet/hayır sorusunu yanıtlar. Geometrinin doğruladığı ilişki için tekrar soru sorulmaz.
 6. **Kayıt ve yanıt.** Sistem konumu belirlenen eşyaları PostgreSQL'deki `sightings` tablosuna kaydeder. Soru geldiğinde `textmatch.py` eşya adını bulur, `whereabouts.py` son ve en sık görülen konumları getirir. `llm.py` bu bilgileri Türkçe bir yanıta dönüştürür. Dil modeline ulaşılamazsa kayıt bilgileri doğrudan gösterilir.
 
+### Taramada mobilyaya ikinci bakış
+
+YOLOE ilk geçişte masayı eksik tespit ederse üstündeki eşyaların konumu da yanlış çıkabilir. Bu yüzden ana ve destek geçişlerinden sonra odanın kayıtlı mobilyalarını her fotoğrafta ve seçilen her video karesinde bir kez daha arar. Görüntünün uzun kenarı en fazla 1280 piksele indirilir ve dedektör `imgsz=640` ile çalışır. Raflı çapalar ve eşyalarla paylaşılan istemler bu geçişe girmez. Uygun istem yoksa geçiş atlanır.
+
+Kutular ve maskeler ilk geçişin boyutuna döner. Aynı çapaya ait kutular en az %50 örtüşüyorsa (IoU ≥ 0,50) güven puanı yüksek olan kalır. Puanlar eşitse ilk geçiş kazanır. Desenli halıların yatak sanılmasını önlemek için `carpet` ve `rug` çeldirici olarak kullanılır. İlk geçişte bulunan yatak küçük görüntüde aynı yerde doğrulanmalıdır. Küçük görüntüde ilk kez bulunan yatak da kabul edilir.
+
 ### Görsel kanıt ve referanslar
 
 Tarama sonuçlarında yeşil çerçeve eşyayı, turkuaz çerçeve çapayı gösterir. Eksik eşya taraması kutu vermediyse yalnızca çapa ve eşya adı işaretlenir. Videoda her eşya için en çok oy alan konumun en güvenilir karesi kullanılır. Görsele dokunarak büyütebilirsin.
@@ -394,7 +400,18 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`1720 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`1739 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+
+### Mobilyaya ikinci bakış
+
+| Set | Tek bakış | İki bakış |
+| --- | --- | --- |
+| `data/masalar` (ayar, geometri) | 18/32 | **24/32** |
+| `data/masalar` (ayar, VLM ve eksik eşya taramasıyla toplam kapsama) | 28/37 | **33/37** |
+| `data/ornek` (ayar) | 13/13 | 13/13 |
+| `data/test1` (dokunulmamış) | 15/17 | 15/17 |
+
+Kapsama satırı aynı birleştirmeyi yapan ön deneyle, diğerleri bu sürümün koduyla ölçüldü. `data/odalar` klasöründen rastgele seçilen 70 fotoğrafta yatak dışındaki her mobilya türü en az eskisi kadar bulundu (komodin 55 → 64, masa 51 → 55, sandalye 51 → 55 fotoğraf). Yatakta küçük karede onay kuralı 3 tespiti eledi: gözle bakıldığında 2'si gerçek yatak, 1'i yanlıştı. Ek süre kare başına yaklaşık 0,2 saniyedir.
 
 ### 3B konum ve H2 defter uzmanı
 
@@ -453,10 +470,11 @@ DINOv2 eşleştirmesi 8 geliştirme seti ve 1.454 negatif kutu üzerinde değerl
 Değerlendirme araçları etiketleri `beklenen.json` dosyasından okur ve veritabanına yazmaz. İlgili veri klasörleri hazır olduğunda komutları worker içinde çalıştırın. Köşeli parantezler isteğe bağlı seçenekleri gösterir.
 
 ```bash
-python -m app.degerlendir /data/masalar [--no-specialist] [--vlm] [--vlm-missing]
+python -m app.degerlendir /data/masalar [--tek-bakis] [--no-specialist] [--vlm] [--vlm-missing]
 python -m app.degerlendir_kitaplik /data/kitaplik [--no-draw]
 ```
 
+- `app.degerlendir` ve `app.kesfet` masa modunda `desk` ile `table` için taramadaki ikinci bakışı kullanır. `app.kesfet --oda` raf dışındaki tüm çapa gruplarına bakar. Önceki davranışla karşılaştırmak için aynı ölçümü `app.degerlendir` ile bir kez de `--tek-bakis` ekleyerek çalıştır. Bu seçenek yalnızca mobilya geçişini kapatır.
 - `--no-specialist` temel dedektörü tek başına ölçmek için H2+ takviyelerini kapatır. `--vlm` belirsiz konumlarda görsel doğrulamayı açar.
 - `--vlm-missing` worker ayarından bağımsız olarak eksik eşya taramasını açar. Araç etiketsiz adayları da sorar, olası yanlış pozitifleri ve tüm beklenen eşyalar üzerinden toplam kapsamayı raporlar.
 - `app.degerlendir_kitaplik` raf katını ve yığın sırasını değerlendirir. `kitaplik_ozet.json` ve sonuç çizimlerini üretir. `--no-draw` çizimleri kapatır.
@@ -519,4 +537,5 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev A8** — Ölçüme dayalı tür eşikleri, kayıtlı eşyaya referans ekleme ve kurulum sonrası oda takibi.
 - [x] **Görev A9** — TV ünitesini televizyondan bulma, halıyı yataktan ayırma, eşyayı zayıf kanıtla oda değiştirmeme.
 - [x] **Görev A10** — Videonun net ve farklı karelerinden oda kurma, iki çözünürlükte mobilya bulma ve onaydan sonra aynı videoyu tarama.
+- [x] **Görev A11** — Fotoğraf ve video taramasında mobilyaya ikinci bakış, ölçümde `--tek-bakis` ile karşılaştırma.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

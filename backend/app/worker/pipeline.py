@@ -35,7 +35,7 @@ from .video import (
 )
 from .vision import (
     TV_STAND_PROMPTS, Detection, JobTimeoutException, Vision, crop, find_tv_stand, open_image, resize_for_inference,
-    scale_box, select_reference_box, select_shelf_with_fallback, with_depth, with_tv_stand,
+    scale_box, second_look, select_reference_box, select_shelf_with_fallback, with_depth, with_tv_stand,
 )
 from .vlm import (
     ask_on, find_missing_items, has_vertical_spines, read_book_spines, vlm_budget, vlm_budget_exhausted,
@@ -234,6 +234,7 @@ class _Catalog:
     prompt_owners: Counter[str]
     main_prompts: list[str]
     support_only: list[str]
+    furniture_groups: list[set[str]]
     no_chain: set[str]
     shelf_ids: set[int]
     item_names: dict[int, str]
@@ -281,10 +282,12 @@ def _prepare_catalog(session, obs: Observation, s: Settings, seen_at: datetime) 
     books = [it for it in items if it.id in stack_item_ids or {"book", "books"}.intersection(tokens(it.detector_prompt))]
 
     # Her çapa/eşya virgülle birden çok istem taşıyabilir ("bottle, plastic bottle").
-    prompt_owners = Counter(p for x in [*anchors, *items] for p in prompt_list(x.detector_prompt))
-    prompts = set(prompt_owners)
+    anchor_owners = Counter(p for a in anchors for p in prompt_list(a.detector_prompt))
+    item_owners = Counter(p for it in items for p in prompt_list(it.detector_prompt))
+    item_words = set(item_owners)
     if stacks or books:
-        prompts.update(("book", "books"))
+        item_words.update(("book", "books"))
+    prompts = set(anchor_owners) | item_words
     # Çeldiriciler (monitör, lamba) eşyalarla AYNI geçişte: monitör "laptop", lamba "microphone" kutusu olmasın.
     # Kullanıcının çapa/eşya istemiyle çakışanlar çeldirici sayılmaz (o istemin tespiti normal kullanılır).
     extra_distractors = {p for raw in s.distractor_prompts for p in prompt_list(raw)} - prompts
@@ -294,7 +297,11 @@ def _prepare_catalog(session, obs: Observation, s: Settings, seen_at: datetime) 
     anchors_by_prompt: dict[str, list[Anchor]] = defaultdict(list)
     for a in anchors:
         anchors_by_prompt[a.detector_prompt].append(a)
-    anchor_prompts = {p for a in anchors for p in prompt_list(a.detector_prompt)}
+    anchor_by_id = {a.id: a for a in anchors}
+    shelf_ids = _shelf_ids(anchor_by_id)
+    # Eşya (yığın üyeleri dahil) veya rafla paylaşılan istemlerin ilk kutularını koru.
+    shelf_words = {p for a in anchors if a.id in shelf_ids for p in prompt_list(a.detector_prompt)}
+    furniture_groups = [set(prompt_list(text)) - item_words - shelf_words for text in anchors_by_prompt]
     tracked = sorted((i for i in items if i.id not in stack_item_ids), key=lambda i: i.id)
     item_prompts = {it.id: set(prompt_list(it.detector_prompt)) for it in tracked}
     refs = {it.id: [list(r.embedding) for r in it.references if r.embedding is not None] for it in tracked}
@@ -302,15 +309,16 @@ def _prepare_catalog(session, obs: Observation, s: Settings, seen_at: datetime) 
     # Katalogda tek kitap olsa bile kutudan hangi kitap olduğu anlaşılamaz.
     book_ids = {it.id for it in books}
     unembedded = [it for it in tracked if it.id not in refs and it.id not in book_ids]
-    anchor_by_id = {a.id: a for a in anchors}
     # Referansı kayıtlı ama gömmesi bekleyen eşya genel kutu eşleştirmesine düşmez: kendi referansıyla tanınmalı.
     no_ref = [it for it in unembedded if not it.references]
     last_rooms = latest_rooms(session, [it.id for it in no_ref]) if no_ref else {}
     return _Catalog(
         seen_at=seen_at, stack_rooms=stack_rooms,
         anchor_by_id=anchor_by_id, anchors_by_prompt=anchors_by_prompt, stacks=stacks, books=books,
-        prompt_owners=prompt_owners, main_prompts=sorted(prompts | extra_distractors), support_only=support_only,
-        no_chain=anchor_prompts | extra_distractors, shelf_ids=_shelf_ids(anchor_by_id),
+        prompt_owners=anchor_owners + item_owners, main_prompts=sorted(prompts | extra_distractors),
+        support_only=support_only,
+        furniture_groups=[group for group in furniture_groups if group],
+        no_chain=set(anchor_owners) | extra_distractors, shelf_ids=shelf_ids,
         item_names={it.id: it.name for it in items}, item_prompts=item_prompts, refs=refs,
         no_ref=no_ref, elsewhere={item_id for item_id, room_id in last_rooms.items() if room_id != obs.room_id},
         # Yine de istemin ortağıdır: gördüğümüz "bottle" onunki de olabilir, tek referanssız eşyaya verilmemeli.
@@ -322,6 +330,8 @@ def _detect_frame(v: Vision, frame: _Frame, catalog: _Catalog) -> None:
     dets = v.detect(frame.work_img, catalog.main_prompts)
     if catalog.support_only:
         dets += v.detect(frame.work_img, catalog.support_only)
+    if catalog.furniture_groups:
+        dets = second_look(v, frame.work_img, dets, catalog.furniture_groups)
 
     # Yakın çekim yedeğini derinlik modelini yüklemeden, YOLOE hâlâ bellekteyken dene.
     for prompt, group in catalog.anchors_by_prompt.items():

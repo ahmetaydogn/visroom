@@ -69,7 +69,9 @@ def scene(db_session, tmp_path, monkeypatch):
     db_session.add(obs)
     db_session.commit()
 
-    def detect(image, prompts):
+    def detect(image, prompts, *, imgsz=None):
+        if imgsz is not None:
+            assert imgsz == 640 and prompts == ["carpet", "desk", "rug"]
         table = {"desk": (DESK, 0.9), "phone": (PHONE, 0.8), "cup": (CUP, 0.7)}
         return [Detection(p, *table[p]) for p in prompts if p in table]
 
@@ -91,6 +93,19 @@ def test_uncertain_sighting_not_saved_and_last_seen_kept(scene):
     assert [(s.item_id, s.relation) for s in new] == [(phone.id, Relation.on)]
     place = last_seen(session, cup.id)
     assert place.text == "çalışma masası üstünde" and place.anchor_id == desk.id
+
+
+def test_second_look_recovers_missing_desk_and_places_phone(scene):
+    session, obs, desk, phone, _ = scene
+    desk.detector_prompt = "desk, table"
+    v = pipeline.vision()
+    v.detect.side_effect = [[Detection("phone", PHONE, .8)], [], [Detection("table", DESK, .7)]]
+    pipeline._process(session, obs)
+    assert [c.kwargs for c in v.detect.call_args_list] == [{}, {}, {"imgsz": 640}]
+    assert v.detect.call_args.args[1] == ["carpet", "desk", "rug", "table"]
+    row = session.query(Sighting).filter_by(observation_id=obs.id).one()
+    assert (row.item_id, row.anchor_id, row.relation) == (phone.id, desk.id, Relation.on)
+    assert row.bbox == [10, 30, 30, 55]
 
 
 def test_vlm_yes_keeps_sighting(scene, monkeypatch):
@@ -197,11 +212,13 @@ def test_cropped_box_skips_fallback_for_desk_or_multiple_shelves(shelf_scene, le
         session.add(Anchor(room_id=obs.room_id, name="ikinci kitaplık", detector_prompt="bookshelf", shelf_levels=4))
     session.commit()
     v = pipeline.vision()
-    v.detect.side_effect = lambda image, prompts: (
+    v.detect.side_effect = lambda image, prompts, *, imgsz=None: (
         [Detection(anchor.detector_prompt, Box(0, 0, 260, 250), .9)] if anchor.detector_prompt in prompts else []
     )
     pipeline._process(session, obs)
-    assert all("imgsz" not in call.kwargs for call in v.detect.call_args_list)
+    # Kesik masa için de yalnızca normal mobilya geçişi var, kitaplık yedeği yok.
+    expected = [mock.call(mock.ANY, ["carpet", "desk", "rug"], imgsz=640)] if levels is None else []
+    assert [call for call in v.detect.call_args_list if "imgsz" in call.kwargs] == expected
 
 
 def test_book_stack_matching_count_saves_positions(shelf_scene):
@@ -276,9 +293,9 @@ def single_book_on_desk(shelf_scene, monkeypatch):
     session.add(book)
     session.commit()
     monkeypatch.setattr(pipeline.get_settings(), "vlm_enabled", True)
-    pipeline.vision().detect.side_effect = lambda img, prompts: (
+    pipeline.vision().detect.side_effect = lambda img, prompts, *, imgsz=None: (
         [Detection("desk", DESK, 0.9), Detection(book.detector_prompt, Box(10, 40, 60, 55), 0.8)]
-        if "desk" in prompts else []
+        if "desk" in prompts and imgsz is None else []
     )
     return session, obs, desk, book
 
@@ -323,8 +340,8 @@ def test_spines_on_desk(shelf_scene, monkeypatch, enabled):
     stack, (bottom, top) = make_stack(["Devlet", "Oblomov"])
     monkeypatch.setattr(pipeline.get_settings(), "vlm_enabled", enabled)
     v = pipeline.vision()
-    v.detect.side_effect = lambda img, prompts: (
-        [Detection("desk", DESK, 0.9), Detection("books", PHONE, 0.5)] if "desk" in prompts else []
+    v.detect.side_effect = lambda img, prompts, *, imgsz=None: (
+        [Detection("desk", DESK, 0.9), Detection("books", PHONE, 0.5)] if "desk" in prompts and imgsz is None else []
     )
     pipeline.read_book_spines.return_value = ["Oblomov", "Devlet", "Uydurma"]
     pipeline._process(session, obs)
@@ -352,9 +369,9 @@ def test_stack_needs_confirmed_support(shelf_scene, monkeypatch, answer):
     desk.shelf_levels, desk.detector_prompt = None, "desk"
     make_stack(["Devlet", "Oblomov"])
     v = pipeline.vision()
-    v.detect.side_effect = lambda img, prompts: (
+    v.detect.side_effect = lambda img, prompts, *, imgsz=None: (
         [Detection("desk", DESK, 0.9), Detection("books", Box(10, 50, 40, 95), 0.5)]
-        if "desk" in prompts else []
+        if "desk" in prompts and imgsz is None else []
     )
     monkeypatch.setattr(pipeline, "ask_on", mock.Mock(return_value=answer))
     pipeline.read_book_spines.return_value = ["Devlet", "Oblomov"]

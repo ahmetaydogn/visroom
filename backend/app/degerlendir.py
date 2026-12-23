@@ -2,7 +2,7 @@
 tespit (YOLOE) -> isteğe bağlı H2+ takviyesi -> derinlik -> çapa seçimi -> destek zinciri -> ilişki.
 
 Kullanım (worker konteynerinde, GPU ile):
-    docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar [--no-specialist] [--vlm] [--vlm-missing]
+    docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar [--tek-bakis] [--no-specialist] [--vlm] [--vlm-missing]
 
 Klasörde beklenen.json olmalı: {"foto.webp": {"tablet": "on", "shoe": "not_on", ...}, ...}
 Her eşya için en güvenli tespit değerlendirilir (pipeline da eşya başına tek tespit kaydeder).
@@ -25,7 +25,7 @@ from .config import get_settings
 from .models import Relation
 from .textmatch import prompt_list
 from .spatial import best_anchor, select_anchor_parts, support_chain, surface_mask, vlm_candidate
-from .worker.vision import Vision, open_image, resize_for_inference, with_depth
+from .worker.vision import Vision, open_image, resize_for_inference, second_look, with_depth
 from .worker.vlm import ask_on, find_missing_items
 
 ANCHOR_PROMPTS = ["desk", "table"]
@@ -41,6 +41,7 @@ def _font(size: int):
 
 def evaluate(
     folder: Path, use_vlm: bool = False, use_vlm_missing: bool = False, use_specialist: bool = True,
+    use_second_look: bool = True,
 ) -> None:
     s = get_settings()
     labels = json.loads((folder / "beklenen.json").read_text(encoding="utf-8"))
@@ -49,6 +50,7 @@ def evaluate(
     # "_istemler": eşya -> eşanlamlı istemler ("water bottle": "bottle, plastic bottle"). Yoksa eşyanın adı.
     syn = {k: prompt_list(labels.get("_istemler", {}).get(k, k)) for k in items}
     item_prompts = sorted({p for ps in syn.values() for p in ps})
+    furniture_groups = [set(ANCHOR_PROMPTS) - set(item_prompts)]
     prompts = sorted(set(ANCHOR_PROMPTS + OTHER_ANCHORS + item_prompts))
     # Çeldiriciler (monitör, lamba) eşyalarla aynı geçişte; çapa/eşya istemiyle çakışan çeldirici sayılmaz.
     distractors = sorted(set(s.distractor_prompts) - set(prompts))
@@ -72,7 +74,8 @@ def evaluate(
             # Tüm geometri, VLM ve çizim bu görüntünün koordinatlarında.
             img, _ = resize_for_inference(open_image(folder / photo), s.max_image_side)
             images[photo] = img
-            detections[photo] = v.detect(img, main_prompts) + v.detect(img, support_only)
+            dets = v.detect(img, main_prompts) + v.detect(img, support_only)
+            detections[photo] = second_look(v, img, dets, furniture_groups) if use_second_look else dets
     finally:
         v.unload_detector()
 
@@ -231,4 +234,5 @@ def _draw(path, img, dets, boxes, desk, depth, verdicts, names) -> None:
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     evaluate(Path(args[0] if args else "/data/masalar"), use_vlm="--vlm" in sys.argv,
-             use_vlm_missing="--vlm-missing" in sys.argv, use_specialist="--no-specialist" not in sys.argv)
+             use_vlm_missing="--vlm-missing" in sys.argv, use_specialist="--no-specialist" not in sys.argv,
+             use_second_look="--tek-bakis" not in sys.argv)

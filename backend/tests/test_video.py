@@ -213,6 +213,9 @@ def test_video_batches_models_then_vlm_and_saves_once(worker, db_session):
 
     def detect(image, prompts, *, imgsz=None):
         assert image.size == (200, 120)
+        if "carpet" in prompts:
+            assert imgsz == 640 and prompts == ["carpet", "desk", "rug"]
+            return [Detection("desk", Box(0, 50, 75, 100), 0.9)]
         if imgsz is not None:
             assert imgsz == 640 and prompts == ["bookshelf"]
             return [Detection("bookshelf", Box(80, 0, 200, 120), 0.8)]
@@ -240,10 +243,16 @@ def test_video_batches_models_then_vlm_and_saves_once(worker, db_session):
     )
     events = [call[0] for call in events_log.mock_calls]
     assert events == (
-        ["ollama"] + ["vision.detect"] * 9 + ["vision.unload_detector"]
+        ["ollama"] + ["vision.detect"] * 12 + ["vision.unload_detector"]
         + ["vision.depth_map"] * 3 + ["vision.unload_depth"]
         + ["vision.embed"] * 3 + ["vision.unload"] + ["ask"] * 2 + ["read"] * 3  # kupa yalnızca en net iki karede sorulur
     )
+    assert [(c.args[1], c.kwargs) for c in v.detect.call_args_list] == [
+        (["book", "books", "bookshelf", "cup", "desk", "phone"], {}),
+        (["keyboard"], {}),
+        (["carpet", "desk", "rug"], {"imgsz": 640}),
+        (["bookshelf"], {"imgsz": 640}),
+    ] * 3
     assert all(call.args[0][0].size == (40, 50) for call in v.embed.call_args_list)
     rows = db_session.query(Sighting).order_by(Sighting.item_id).all()
     assert [sg.item_id for sg in rows] == sorted([phone.id, cup.id, book.id])
@@ -273,13 +282,15 @@ def test_video_spines_only_three_largest_regions_preferring_sharp_frames(worker,
     desk = Detection("desk", Box(0, 40, 100, 100), 0.9)
     shelf = Detection("bookshelf", Box(0, 10, 70, 90), 0.8)
     books = Detection("books", Box(0, 5, 50, 95), 0.8)
-    v.detect.side_effect = [
+    main = [
         [desk], [desk, books], [shelf, Detection("books", shelf.box, 0.8)],
         [desk, Detection("books", Box(0, 5, 80, 95), 0.9)], [desk, books], [],
     ]
+    v.detect.side_effect = [result for frame in main for result in (frame, [])]
     read = Mock(return_value=[])
     monkeypatch.setattr(pipeline, "_read_book_spines", read)
     pipeline._process_video(db_session, obs)
+    assert [c.kwargs for c in v.detect.call_args_list] == [{}, {"imgsz": 640}] * len(images)
     assert v.depth_map.call_count == 5
     v.unload.assert_called_once()
     assert [id(call.args[0]) for call in read.call_args_list] == [id(images[i]) for i in [3, 2, 4]]
@@ -381,7 +392,12 @@ def test_photo_still_uses_single_image_without_video_metadata(worker, db_session
     extract.assert_not_called()
     pipeline.open_image.assert_called_once_with("oda.jpg")
     pipeline.gpu_lock.assert_called_once_with(timeout=pipeline.OBSERVATION_LOCK_TTL)
-    assert [call[0] for call in v.method_calls] == ["detect", "unload_detector", "depth_map", "unload_depth", "unload"]
+    assert [call[0] for call in v.method_calls] == [
+        "detect", "detect", "unload_detector", "depth_map", "unload_depth", "unload",
+    ]
+    assert [(c.args[1], c.kwargs) for c in v.detect.call_args_list] == [
+        (["desk", "phone"], {}), (["carpet", "desk", "rug"], {"imgsz": 640}),
+    ]
     sg = db_session.query(Sighting).one()
     assert sg.relation == Relation.on and sg.detail == {} and sg.confidence == pytest.approx(0.56)
 
@@ -480,12 +496,13 @@ class TestVideoAPI:
         ])
         db_session.commit()
         v.detect.side_effect = [
-            [Detection("desk", Box(0, 50, 100, 100), 0.9), Detection("phone", Box(10, 30, 30, 55), 0.8)],
-            [Detection("desk", Box(0, 50, 100, 100), 0.9), Detection("phone", Box(10, 30, 30, 55), 0.9)],
-            [],
+            [Detection("desk", Box(0, 50, 100, 100), 0.9), Detection("phone", Box(10, 30, 30, 55), 0.8)], [],
+            [Detection("desk", Box(0, 50, 100, 100), 0.9), Detection("phone", Box(10, 30, 30, 55), 0.9)], [],
+            [], [],
         ]
         obs_id = (await _upload(client)).json()["id"]
         pipeline.process_observation(obs_id)
+        assert [c.kwargs for c in v.detect.call_args_list] == [{}, {"imgsz": 640}] * 3
         assert (await client.get(f"/observations/{obs_id}")).json()["status"] == "done"
         rows = (await client.get(f"/observations/{obs_id}/sightings")).json()
         assert len(rows) == 1 and rows[0]["text"] == "masa üstünde"

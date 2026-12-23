@@ -147,8 +147,9 @@ def test_video_evidence_uses_each_winning_frame(worker, db_session, scene, root,
     obs.source = ObservationSource.video
     frames = [Image.new("RGB", (400, 240), color) for color in ("red", "blue", "yellow")]
     monkeypatch.setattr(pipeline, "extract_keyframes", Mock(return_value=frames))
-    worker.detect.side_effect = [_detections(0.6, 0.97), _detections(0.94, 0.65), _detections(0.8, 0.8)]
+    worker.detect.side_effect = [_detections(0.6, 0.97), [], _detections(0.94, 0.65), [], _detections(0.8, 0.8), []]
     pipeline._process_video(db_session, obs)
+    assert [c.kwargs for c in worker.detect.call_args_list] == [{}, {"imgsz": 640}] * len(frames)
     rows = {s.item_id: s for s in db_session.scalars(select(Sighting))}
     assert len(list((root / "evidence").glob("*.jpg"))) == len(rows) == 2
     for item, frame in [(thermos, frames[1]), (phone, frames[0])]:

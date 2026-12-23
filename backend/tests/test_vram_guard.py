@@ -536,7 +536,9 @@ def test_process_saves_bbox_in_original_coordinates(db_session, tmp_path, monkey
 
     seen_sizes = []
 
-    def detect(image, prompts):
+    def detect(image, prompts, *, imgsz=None):
+        if imgsz is not None:
+            assert imgsz == 640 and prompts == ["carpet", "desk", "rug"]
         seen_sizes.append(image.size)
         table = {"desk": (Box(0, 25, 100, 50), 0.9), "phone": (Box(10, 15, 30, 27), 0.8)}  # 100x50 koordinatı
         return [Detection(p, *table[p]) for p in prompts if p in table]
@@ -586,7 +588,9 @@ def test_process_distractors(db_session, tmp_path, monkeypatch):
     }
     calls = []
 
-    def detect(image, prompts):
+    def detect(image, prompts, *, imgsz=None):
+        if imgsz is not None:
+            assert imgsz == 640 and prompts == ["carpet", "desk", "rug"]
         calls.append(list(prompts))
         return [Detection(p, *table[p]) for p in prompts if p in table]
 
@@ -608,6 +612,7 @@ def test_process_distractors(db_session, tmp_path, monkeypatch):
 
     # Çeldiriciler ana geçişte; "lamp" kullanıcı istemi olarak bir kez; destek geçişinde çeldirici yok.
     assert calls[0] == sorted({"desk", "phone", "lamp", "computer monitor", "monitor", "desk lamp"})
+    assert calls[2:] == [["carpet", "desk", "rug"]]
     assert all(p not in {"computer monitor", "monitor", "desk lamp"} for c in calls[1:] for p in c)
     # Destek zinciri: eşyalar var, çeldiriciler yok.
     assert (40, 60, 120, 108) in chain_others and (300, 40, 340, 105) in chain_others
@@ -634,7 +639,9 @@ def test_process_small_image_bbox_unchanged(db_session, tmp_path, monkeypatch):
     db_session.add(obs)
     db_session.commit()
 
-    def detect(image, prompts):
+    def detect(image, prompts, *, imgsz=None):
+        if imgsz is not None:
+            assert imgsz == 640 and prompts == ["carpet", "desk", "rug"]
         assert image.size == (400, 200)
         table = {"desk": (Box(0, 100, 400, 200), 0.9), "phone": (Box(40, 60, 120, 108), 0.8)}
         return [Detection(p, *table[p]) for p in prompts if p in table]

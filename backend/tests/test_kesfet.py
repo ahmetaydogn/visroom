@@ -350,9 +350,9 @@ def scan_scene(tmp_path, monkeypatch):
     Image.new("RGB", (800, 600)).save(tmp_path / "oda.png")
 
     class FakeVision:
-        def detect(self, image, prompts):
+        def detect(self, image, prompts, *, imgsz=None):
             assert image.size == (400, 300)
-            events.append("detect")
+            events.append("detect" if imgsz is None else (imgsz, set(prompts)))
             return [obj for obj in objects if obj.prompt in prompts]
 
         def unload_detector(self):
@@ -391,7 +391,11 @@ def test_room_scan_outputs_and_all_books(tmp_path, scan_scene):
     draft = tmp_path / "beklenen_taslak.json"
     draft.write_bytes(b"eski")
     report = scan_folder(tmp_path, room_mode=True)
-    assert events == ["ollama", "detect", "detect", "depth", "unload"]
+    assert events == [
+        "ollama", "detect", "detect",
+        (640, {"desk", "table", "coffee table", "nightstand", "bed", "chair", "carpet", "rug"}),
+        "depth", "unload",
+    ]
     assert report["mod"] == "oda" and report["ayarlar"]["limit"] == 15
     assert json.loads((tmp_path / "kesif_ozet.json").read_text(encoding="utf-8")) == report
     assert draft.read_bytes() == b"eski"
@@ -464,13 +468,14 @@ def test_room_support_excludes_shelf_anchors_and_distractors(tmp_path, scan_scen
 
 
 def test_scan_default_keeps_desk_schema(tmp_path, scan_scene):
-    objects, _ = scan_scene
+    objects, events = scan_scene
     objects.extend([
         Detection("table", Box(0, 100, 180, 290), 0.8),
         Detection("bed", Box(200, 0, 390, 290), 0.7),
         Detection("shoe", Box(90, 220, 150, 280), 0.8),
     ])
     report = scan_folder(tmp_path)
+    assert events == ["ollama", "detect", "detect", (640, {"desk", "table", "carpet", "rug"}), "depth", "unload"]
     assert set(report) == {"klasor", "tarih", "ayarlar", "ozet", "secilenler", "kayitlar"}
     assert report["ayarlar"]["limit"] == 10 and "nightstand" not in report["ayarlar"]["istemler"]
     record, = report["kayitlar"]

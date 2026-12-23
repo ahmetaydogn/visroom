@@ -525,7 +525,7 @@ def scan_folder(
     guard_holdout_dir(folder)
     from .config import get_settings
     from .gpulock import unload_ollama_if_loaded
-    from .worker.vision import JobTimeoutException, Vision, open_image, resize_for_inference, with_depth
+    from .worker.vision import JobTimeoutException, Vision, open_image, resize_for_inference, second_look, with_depth
 
     s = get_settings()
     if limit is None:
@@ -541,6 +541,8 @@ def scan_folder(
     items = list(DEFAULT_ITEMS)
     syn = synonyms_for(items, DEFAULT_SYNONYMS)
     owner = prompt_to_item(syn)
+    groups = ROOM_ANCHOR_GROUPS if room_mode else {"desk": ANCHOR_PROMPTS}
+    furniture_groups = [set(words) - owner.keys() for key, words in groups.items() if key not in ROOM_SHELF_GROUPS]
     if room_mode:
         anchor_prompts = {p for group in ROOM_ANCHOR_GROUPS.values() for p in group}
     else:
@@ -566,6 +568,7 @@ def scan_folder(
         img, orig_size, scale = load(path)
         to_orig = 1.0 / scale
         dets = v.detect(img, prompts + distractors) + v.detect(img, support_only)
+        dets = second_look(v, img, dets, furniture_groups)
         depth = v.depth_map(img) if dets else None
         boxes = [with_depth(d.box, depth) for d in dets]
         anchors, metadata = _select_anchors(dets, boxes, depth, no_chain, room_mode, to_orig)

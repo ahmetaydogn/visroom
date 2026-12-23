@@ -257,7 +257,10 @@ def test_pipeline_batches_specialists_before_depth_and_matching(db_session, monk
     db_session.add(obs)
     db_session.commit()
 
-    def detect(image, prompts):
+    def detect(image, prompts, *, imgsz=None):
+        if imgsz is not None:
+            assert imgsz == 640 and prompts == ["carpet", "desk", "rug"]
+            return [Detection("desk", Box(0, 50, 100, 100), 0.95)]
         if prompts == ["keyboard"]:
             return []
         return [Detection("desk", Box(0, 50, 100, 100), 0.9)]
@@ -265,9 +268,10 @@ def test_pipeline_batches_specialists_before_depth_and_matching(db_session, monk
     def supplement(frames):
         assert len(frames) == n
         for i, (image, prompts, dets) in enumerate(frames):
-            assert image is v.detect.call_args_list[2 * i].args[0]
+            assert image is v.detect.call_args_list[3 * i].args[0]
             assert image.size == (100, 100) and prompts == ["desk", "microphone"]
             assert [d.prompt for d in dets] == ["desk"]
+            assert dets[0].conf == 0.95
             dets.append(_det("microphone"))
 
     v = Mock(spec=Vision)
@@ -284,7 +288,7 @@ def test_pipeline_batches_specialists_before_depth_and_matching(db_session, monk
     monkeypatch.setattr(pipeline, "extract_keyframes", Mock(return_value=images))
     pipeline.process_observation(obs.id)
     assert [c[0] for c in v.method_calls] == (
-        ["detect"] * (2 * n) + ["unload_detector", "supplement_weak_frames"]
+        ["detect"] * (3 * n) + ["unload_detector", "supplement_weak_frames"]
         + ["depth_map"] * n + ["unload_depth"] + ["embed"] * n + ["unload"]
     )
     row = db_session.query(Sighting).one()
@@ -301,7 +305,7 @@ def test_evaluate_batches_and_skips_empty_images(tmp_path, monkeypatch, enabled,
     images = [Image.new("RGB", (100, 100), (i, 0, 0)) for i in range(3)]
     s = Settings(notebook_specialist_weights="defter.pt" if enabled else "")
     v = Mock(spec=Vision)
-    v.detect.side_effect = [[_det("desk")], [], [], [], [], []]
+    v.detect.side_effect = [[_det("desk")]] + [[] for _ in range(8)]
     v.depth_map.return_value = None
     draw = Mock()
 
@@ -322,8 +326,11 @@ def test_evaluate_batches_and_skips_empty_images(tmp_path, monkeypatch, enabled,
         degerlendir.evaluate(tmp_path, use_specialist=False)
     active = enabled and use_specialist
     assert [c[0] for c in v.method_calls] == (
-        ["detect"] * 6 + ["unload_detector"] + (["supplement_weak_frames"] if active else [])
+        ["detect"] * 9 + ["unload_detector"] + (["supplement_weak_frames"] if active else [])
         + ["depth_map"] * (2 if active else 1) + ["unload_depth"] + ["draw"] * 3
     )
+    assert v.detect.call_args_list[2::3] == [
+        call(image, ["carpet", "desk", "rug", "table"], imgsz=640) for image in images
+    ]
     assert v.depth_map.call_args_list == [call(images[0])] + ([call(images[1])] if active else [])
     assert draw.call_args_list[1].args[2] == ([_det("notebook")] if active else [])

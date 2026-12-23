@@ -34,6 +34,9 @@ WEAK_OPENVOCAB_GROUPS: dict[str, frozenset[str]] = {
     "earbuds case": frozenset({"earbuds case", "earphone case", "airpods case", "charging case"}),
 }
 
+LOW_RES_SIDE = 1280  # TV ünitesi eşikleri bu boyutta ölçüldü, 2048 px'ten doğrudan geçişte iki kare kaçtı
+RUG_PROMPTS = frozenset({"carpet", "rug"})
+
 # TV ünitesi: 19 kelime 1280 px'te güvenilir sonuç vermedi. 640 px'te "tv" ve altındaki genel mobilya adları yeterli.
 TV_STAND_PROMPTS: frozenset[str] = frozenset({"tv stand", "tv cabinet"})
 TV_PROMPT = "tv"  # aynı 14 karede "television" 4, "tv" 14 kez bulundu
@@ -45,7 +48,6 @@ DESK_SIGNS = {"keyboard": 0.20, "mouse": 0.40}
 CHAIR_CONFIDENCE = 0.50
 TV_MIN_CONFIDENCE = 0.40
 TV_MIN_WIDTH = 0.10  # görüntü genişliğine oran
-LOW_RES_SIDE = 1280  # eşikler bu boyuta küçültülmüş görüntüde ölçüldü, 2048 px'ten doğrudan geçişte iki kare kaçtı
 TV_RIVAL_CONFIDENCE = 0.50  # televizyonu taşıyan gerçek mobilyada en çok 0,46, ekranlı masada en az 0,51 ölçüldü
 
 
@@ -298,6 +300,57 @@ def _free_cuda() -> None:
         return
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+def detect_furniture(v: Vision, image: Image.Image, prompts: set[str]) -> list[Detection]:
+    """Mobilyaları tek küçük geçişte ara. Halıları ele, kutu ve maskeleri çalışma boyutuna getir."""
+    targets = prompts - RUG_PROMPTS
+    if not targets:
+        return []
+    small, scale = resize_for_inference(image, LOW_RES_SIDE)
+    return [
+        replace(d, box=_enlarge(d.box, 1 / scale, image.size))
+        for d in v.detect(small, sorted(targets | RUG_PROMPTS), imgsz=640) if d.prompt in targets
+    ]
+
+
+def without_rug_beds(primary: list[Detection], small: list[Detection]) -> list[Detection]:
+    """Desenli halı büyük karede yatak sanılabiliyor. 65 salon karesinde küçük geçiş hiç yanlış yatak vermedi.
+    Bu yüzden büyük karedeki yatak küçük karede onay ister, küçük karedeki yatak tek başına yeterlidir."""
+    beds = [d.box for d in small if d.prompt == "bed"]
+    return [
+        d for d in primary if d.prompt != "bed" or any(box_iou(d.box, b) >= SAME_OBJECT_IOU for b in beds)
+    ]
+
+
+def merge_furniture(
+    primary: list[Detection], small: list[Detection], groups: list[set[str]],
+) -> list[Detection]:
+    """Her çapanın eşanlamlıları içinde en güvenli kutuları tut. Eşitlikte ilk geçiş önceliklidir."""
+    groups = [group - RUG_PROMPTS for group in groups]
+    prompts = set().union(*groups)
+    # Yatak ikinci geçişe girmediyse (ör. eşya istemiyse) ilk tespitine dokunma.
+    if "bed" in prompts:
+        primary = without_rug_beds(primary, small)
+    keep = {i for i, d in enumerate(primary) if d.prompt not in prompts}
+    dets = primary + small
+    for group in groups:
+        candidates = [i for i, d in enumerate(dets) if d.prompt in group]
+        chosen: list[Box] = []
+        for i in sorted(candidates, key=lambda i: -dets[i].conf):
+            if all(box_iou(dets[i].box, box) < SAME_OBJECT_IOU for box in chosen):
+                chosen.append(dets[i].box)
+                keep.add(i)
+    # Ortak bir istem bir çapa için elense bile başka çapanın adayı olabilir.
+    return [d for i, d in enumerate(dets) if i in keep]
+
+
+def second_look(
+    v: Vision, image: Image.Image, primary: list[Detection], groups: list[set[str]],
+) -> list[Detection]:
+    """Taramada ve ölçümde yalnızca uygun çapa istemlerine ikinci kez bak."""
+    small = detect_furniture(v, image, set().union(*groups))
+    return merge_furniture(primary, small, groups)
 
 
 def select_shelf_with_fallback(

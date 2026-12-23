@@ -255,10 +255,12 @@ def test_video_limits_sharp_frames_and_consolidates(scene, db_session, monkeypat
     frames = [Image.new("RGB", (200, 100), (score, 0, 0)) for score in (90, 10, 80, 20, 70, 30)]
     monkeypatch.setattr(pipeline, "extract_keyframes", Mock(return_value=frames))
     monkeypatch.setattr(pipeline, "sharpness_score", lambda image: image.getpixel((0, 0))[0])
-    v.detect.side_effect = [
+    main = [
         [SHELF], [DESK], [], [DESK], [DESK, Detection("headset", OFF_DESK, 0.8)], [DESK],
     ]
+    v.detect.side_effect = [result for frame in main for result in (frame, [])]
     pipeline._process_video(db_session, obs)
+    assert [c.kwargs for c in v.detect.call_args_list] == [{}, {"imgsz": 640}] * len(frames)
     if not enabled or not limit:
         pipeline.find_missing_items.assert_not_called()
         assert db_session.query(Sighting).count() == 0
@@ -283,7 +285,7 @@ def test_evaluation_reports_coverage_and_unexpected_items(tmp_path, monkeypatch,
     image = Image.new("RGB", (200, 100))
     v = Mock()
     v.depth_map.return_value = None
-    v.detect.side_effect = [[DESK, Detection("cup", Box(10, 50, 40, 95), 0.8)], [], [], []]
+    v.detect.side_effect = [[DESK, Detection("cup", Box(10, 50, 40, 95), 0.8)], [], [], [], [], []]
     monkeypatch.setattr(degerlendir, "Vision", lambda: v)
     monkeypatch.setattr(degerlendir, "open_image", Mock(return_value=image))
     monkeypatch.setattr(degerlendir, "_draw", Mock())
@@ -297,6 +299,7 @@ def test_evaluation_reports_coverage_and_unexpected_items(tmp_path, monkeypatch,
 
     monkeypatch.setattr(degerlendir, "find_missing_items", Mock(side_effect=scan))
     degerlendir.evaluate(tmp_path, use_vlm=use_vlm, use_vlm_missing=use_missing)
+    assert [c.kwargs for c in v.detect.call_args_list] == [{}, {}, {"imgsz": 640}] * 2
     out = capsys.readouterr().out
     assert "Konum doğruluğu (geometri): 0/1" in out
     assert ("Konum doğruluğu (geometri + VLM): 1/1" in out) == use_vlm
@@ -326,12 +329,13 @@ def test_evaluation_preserves_items_with_same_primary_prompt(tmp_path, monkeypat
     image = Image.new("RGB", (200, 100))
     v = Mock()
     v.depth_map.return_value = None
-    v.detect.side_effect = [[DESK], []]
+    v.detect.side_effect = [[DESK], [], []]
     monkeypatch.setattr(degerlendir, "Vision", lambda: v)
     monkeypatch.setattr(degerlendir, "open_image", Mock(return_value=image))
     monkeypatch.setattr(degerlendir, "_draw", Mock())
     scan = Mock(return_value={"red cup": "desk"})
     monkeypatch.setattr(degerlendir, "find_missing_items", scan)
     degerlendir.evaluate(tmp_path, use_vlm_missing=True)
+    assert [c.kwargs for c in v.detect.call_args_list] == [{}, {}, {"imgsz": 640}]
     scan.assert_called_once_with(image, ["blue cup", "red cup"], ["desk"])
     assert "Toplam kapsama doğruluğu (tüm beklenenler): 1/1" in capsys.readouterr().out

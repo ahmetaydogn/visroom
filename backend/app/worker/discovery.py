@@ -20,11 +20,12 @@ from ..kesfet import dedupe_room_anchors
 from ..kinds import ANCHOR_KINDS, DEFAULT_MIN_CONFIDENCE, ITEM_KINDS, Kind
 from ..media import mask_local_paths, open_media_image
 from ..models import Anchor, Item, ItemReference
-from ..spatial import SAME_OBJECT_IOU, Box, box_iou, is_edge_clipped
+from ..spatial import SAME_OBJECT_IOU, Box, is_edge_clipped
 from ..textmatch import prompt_list
 from .video import extract_keyframes, keyframe_options
 from .vision import (
-    LOW_RES_SIDE, TV_STAND_PROMPTS, Detection, Vision, find_tv_stand, resize_for_inference, scale_box, with_tv_stand,
+    TV_STAND_PROMPTS, Detection, Vision, detect_furniture, find_tv_stand, resize_for_inference, scale_box,
+    with_tv_stand, without_rug_beds,
 )
 
 MIN_ITEM_AREA = 0.001  # fotoğrafın binde birinden küçük kesitleri kullanıcı seçsin
@@ -56,7 +57,6 @@ ITEMS = prompt_owners(ITEM_KINDS)
 THRESHOLDS = {word: kind.min_confidence for word, kind in (ANCHORS | ITEMS).items()}
 THRESHOLDS.update(dict.fromkeys(DISTRACTORS, DEFAULT_MIN_CONFIDENCE))
 PROMPTS = sorted(THRESHOLDS)
-FURNITURE_PROMPTS = sorted([*ANCHORS, "carpet", "rug"])
 
 
 def unique_boxes(photo: PhotoDetections) -> list[Detection]:
@@ -148,26 +148,13 @@ def local_detector():
             vision.unload()
 
 
-def _without_rug_beds(primary: list[Detection], small: list[Detection]) -> list[Detection]:
-    """Desenli halı yalnızca büyük karede yatak sanılıyor: 65 salon karesinde 640 px geçişi hiç yanlış yatak vermedi.
-    Bu yüzden büyük karedeki yatak küçük karede onay ister, küçük karedeki yatak tek başına yeterlidir."""
-    beds = [d.box for d in small if d.prompt == "bed"]
-    return [
-        d for d in primary if d.prompt != "bed" or any(box_iou(d.box, b) >= SAME_OBJECT_IOU for b in beds)
-    ] + small
-
-
 def detect_photo(vision: Vision, path: Path) -> PhotoDetections:
     with open_media_image(path) as image:
         work, scale = resize_for_inference(image, get_settings().max_image_side)
         primary = vision.detect(work, PROMPTS)
-        small, factor = resize_for_inference(work, LOW_RES_SIDE)
-        furniture = [
-            Detection(d.prompt, scale_box(d.box, 1 / factor), d.conf)
-            for d in vision.detect(small, FURNITURE_PROMPTS, imgsz=640) if d.prompt in ANCHORS
-        ]
+        furniture = detect_furniture(vision, work, set(ANCHORS))
         found = with_tv_stand(
-            _without_rug_beds(primary, furniture),
+            without_rug_beds(primary, furniture) + furniture,
             find_tv_stand(vision, work, "tv stand"), set(TV_STAND_PROMPTS),
             set(ANCHORS) - TV_STAND_PROMPTS,
         )
