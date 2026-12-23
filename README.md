@@ -109,6 +109,10 @@ Geliştirme fotoğraflarında ölçülen puanlara göre oda kurulumunda şu eşi
 | Sehpa | `stool` | 0,35 | 0,50 |
 | Diğer türler | `backend/app/kinds.py` | 0,35 | 0,50 |
 
+TV ünitesi kendi adından çok televizyondan bulunur: televizyonun hemen altındaki geniş mobilya ünite sayılır. Üstünde klavye veya fare, önünde sandalye duran mobilya çalışma masası kabul edilir. Aynı yöntem, odada tek bir TV ünitesi kayıtlıysa taramada da çalışır. Gerçek bir salonda kumandanın göründüğü 7 fotoğrafın 6'sında yer kendiliğinden doğru kaydedildi. Televizyonun kadraja girmediği karede kumanda yandaki mobilyaya yazıldı. Hepsi tek bir evden olduğu için başka evlerde sonuç farklı olabilir.
+
+Desenli halı yatak sanılmasın diye yatak önerisi düşük çözünürlükte bir kez daha doğrulanır. Referans fotoğrafı olmayan bir eşya, son görüldüğü odadan başka bir odaya ancak güçlü bir tespitle taşınır.
+
 Kadrajdan taşan mobilyalar hazır işaretlenebilir. Kenardan kesik, fotoğrafın binde birinden küçük veya kayıtlı bir eşyayla ortak kelime taşıyan eşyaları kendin işaretlersin. Termos türünde eşleşen kelime `thermos` ise önerilen ad **Termos**, diğer durumlarda **Su şişesi** olur. Her iki ad için de `thermos, bottle, water bottle` kullanılır.
 
 ## API ile kayıt yönetimi
@@ -386,7 +390,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`1668 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`1703 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### 3B konum ve H2 defter uzmanı
 
@@ -509,4 +513,5 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev A6** — Birden çok farklı oda geçen konum cümlelerinde kaydı engelleme.
 - [x] **Görev A7** — Fotoğraflardan yerel öneri, canlı oda önizlemesi, kullanıcı onayı ve isteğe bağlı tarama.
 - [x] **Görev A8** — Ölçüme dayalı tür eşikleri, kayıtlı eşyaya referans ekleme ve kurulum sonrası oda takibi.
+- [x] **Görev A9** — TV ünitesini televizyondan bulma, halıyı yataktan ayırma, eşyayı zayıf kanıtla oda değiştirmeme.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

@@ -49,8 +49,9 @@ ANCHOR_KINDS = (
     # En yüksek puanlı 4 orta sehpanın 4'ü de doğruydu.
     Kind("Orta sehpa", "coffee table", "coffeetable"),
     Kind("Komodin", "nightstand, dresser, cabinet", "nightstand"),
-    # Tek doğru TV ünitesi 0,43 aldı. Perde ve balkon kapısı dolap sanıldı.
-    # Bu iki türde puan ne olursa olsun kullanıcı seçsin.
+    # TV ünitesi kendi adıyla neredeyse bulunmuyor (tek doğru örnek 0,43). worker/vision.py onu televizyonun altındaki
+    # mobilyadan çıkarır: ayarda kullanılmayan 160 karede 5 öneriden 3'ü doğruydu, 2'si ekranlı masaydı.
+    # Dolap perde ve balkon kapısıyla karışıyor. Bu iki türde puan ne olursa olsun kullanıcı seçsin.
     Kind("TV ünitesi", "tv stand, tv cabinet", "tvstand", 0.30, None),
     Kind("Dolap", "closet, wardrobe", "wardrobe", 0.40, None),
 )

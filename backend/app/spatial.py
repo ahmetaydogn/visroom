@@ -639,6 +639,31 @@ def prefer_wider_shelf(current: Box, candidate: Box) -> bool:
     )
 
 
+def stands_on(obj: Box, furniture: Box) -> bool:
+    """Eşyanın alt orta noktası mobilyanın kutusunda mı? Kaba bir eleme sorusudur, konum kararı vermez."""
+    return furniture.x1 <= obj.cx <= furniture.x2 and furniture.y1 - 0.1 * furniture.h <= obj.y2 <= furniture.y2
+
+
+def stands_before(obj: Box, furniture: Box) -> bool:
+    """Nesne mobilyanın önünde mi: ortası onun hizasında, gövdesi mobilyayla örtüşüyor ve kameraya daha yakın basıyor."""
+    return furniture.x1 <= obj.cx <= furniture.x2 and obj.y1 < furniture.y2 < obj.y2
+
+
+def furniture_under_tv(tv: Box, candidates: list[Box]) -> list[int]:
+    """Televizyonu taşıyan mobilya olabilecek kutuların sıraları.
+    TV ünitesi kendi adıyla neredeyse hiç tespit edilmiyor, ama yeri bellidir: televizyonun hemen altında başlar,
+    onu enlemesine taşır ve aşağı doğru sürer. Yakın çekimde televizyonun ayakları ünitenin içine taşar, bu yüzden
+    üst kenar televizyonun alt yarısında da başlayabilir."""
+    if not tv.w or not tv.h:
+        return []
+    return [
+        i for i, box in enumerate(candidates)
+        if x_overlap(tv, box) > 0.6 * tv.w and box.w > 0.8 * tv.w
+        and tv.y1 + 0.5 * tv.h < box.y1 < tv.y2 + 0.35 * tv.h
+        and box.y2 > tv.y2 + 0.15 * tv.h
+    ]
+
+
 def is_shelf(levels: int | None) -> bool:
     """Çapa kitaplık mı? Eski kayıtlardaki 0 veya negatif raf sayısı kitaplık sayılmaz."""
     return levels is not None and levels >= 1

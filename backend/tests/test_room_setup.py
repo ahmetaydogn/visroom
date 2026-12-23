@@ -231,14 +231,19 @@ def test_lifecycle_local_only_original_scale_and_exif(api):
     assert api.client.post(path + "/confirm", json=request_body()).status_code == 409
     api.queue.enqueue.assert_called_once_with("app.worker.discovery.discover_room", draft["id"], job_timeout=600)
 
-    def inspect(image, prompts):
+    passes = []
+
+    def inspect(image, prompts, *, imgsz=None):
         assert image.size == (800, 600)
-        assert set(prompts) == set(discovery.PROMPTS)
+        # Önce bütün türler, sonra TV ünitesini bulan düşük çözünürlüklü geçiş.
+        assert "tv" in prompts if imgsz == 640 else set(prompts) == set(discovery.PROMPTS)
+        passes.append(imgsz)
         assert api.client.get(path).json()["status"] == "processing"
         return api.vision.detect.return_value
 
     api.vision.detect.side_effect = inspect
     discovery.discover_room(draft["id"])
+    assert passes == [None, 640] * 2
     api.lock.assert_called_once()
     api.unload.assert_called_once()
     api.vision.unload.assert_called_once()
@@ -628,7 +633,35 @@ def test_trial_has_no_db_or_draft_and_blocks_holdout(api, tmp_path, monkeypatch)
     (tmp_path / "_DOKUNMA.txt").touch()
     with pytest.raises(ValueError, match="dokunulmamış"):
         oda_kur_dene.scan_folder(folder)
-    api.vision.detect.assert_called_once()
+    assert [call.kwargs for call in api.vision.detect.call_args_list] == [{}, {"imgsz": 640}]  # ikinci fotoğrafa geçmedi
+
+
+def test_tv_stand_is_suggested_from_the_tv_above_it(api):
+    tv, unit = det("tv", .9, 200, 200, size=200), Detection("shelf", Box(180, 350, 480, 520), .3)
+    api.vision.detect.side_effect = lambda image, prompts, *, imgsz=None: (
+        [tv, unit] if imgsz == 640 else [Detection("cabinet", Box(185, 355, 480, 520), .41)]
+    )
+    path = "/room-drafts/" + upload(api).json()["id"]
+    discovery.discover_room(path.rsplit("/", 1)[1])
+    rows = api.client.get(path).json()["suggestions"]
+    # Aynı mobilya ayrıca "Komodin" diye önerilmez ve kullanıcı seçmeden eklenmez.
+    assert [(r["name"], r["selected"], r["detector_prompt"]) for r in rows] == [
+        ("TV ünitesi", False, "tv stand, tv cabinet")]
+
+
+@pytest.mark.parametrize("low, kept", [
+    ([det("bed", .3, size=300)], True),
+    ([det("carpet", .6, size=300)], False),  # büyük karede yatak sanılan desenli halı
+    ([det("bed", .9, 500, 400)], False),  # onay aynı yerden gelmeli
+    ([], False),
+])
+def test_bed_must_still_be_a_bed_at_low_resolution(api, low, kept):
+    bed, chair = det("bed", .62, size=300), det("chair", .9, 600)
+    api.vision.detect.side_effect = lambda image, prompts, *, imgsz=None: (
+        [bed, chair] if imgsz is None else [d for d in low if d.prompt in prompts])
+    path = "/room-drafts/" + upload(api).json()["id"]
+    discovery.discover_room(path.rsplit("/", 1)[1])
+    assert [r["name"] for r in api.client.get(path).json()["suggestions"]] == ["Sandalye"] + ["Yatak"] * kept
 
 
 def test_retention_cannot_erase_a_live_draft_photo(api):

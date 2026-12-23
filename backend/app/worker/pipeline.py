@@ -34,8 +34,8 @@ from .video import (
     confirmed_items, consolidate_video_sightings, extract_keyframes, read_creation_time, sharpness_score,
 )
 from .vision import (
-    Detection, JobTimeoutException, Vision, crop, open_image, resize_for_inference, scale_box, select_reference_box,
-    select_shelf_with_fallback, with_depth,
+    TV_STAND_PROMPTS, Detection, JobTimeoutException, Vision, crop, find_tv_stand, open_image, resize_for_inference,
+    scale_box, select_reference_box, select_shelf_with_fallback, with_depth, with_tv_stand,
 )
 from .vlm import (
     ask_on, find_missing_items, has_vertical_spines, read_book_spines, vlm_budget, vlm_budget_exhausted,
@@ -45,6 +45,7 @@ log = logging.getLogger("visroom.worker")
 _vision: Vision | None = None
 
 VIDEO_VLM_FRAMES = 2  # konumu belirsiz eşya başına VLM'e sorulan en net kare sayısı
+MOVE_ROOM_CONFIDENCE = 0.50  # referanssız eşyayı başka odaya taşımak için gereken tespit güveni
 CLOCK_TOLERANCE = timedelta(minutes=5)  # kamera ile sunucu saati arasındaki kabul edilen fark
 OBSERVATION_LOCK_TTL = 960  # sn: RQ iş süresinden (900) uzun, kilit iş bitmeden kendiliğinden düşmesin
 
@@ -240,6 +241,7 @@ class _Catalog:
     refs: dict[int, list[list[float]]]
     no_ref: list[Item]
     no_ref_owners: Counter[str]
+    elsewhere: set[int]  # son bilinen yeri başka bir oda olan referanssız eşyalar
 
 
 @dataclass
@@ -301,14 +303,16 @@ def _prepare_catalog(session, obs: Observation, s: Settings, seen_at: datetime) 
     book_ids = {it.id for it in books}
     unembedded = [it for it in tracked if it.id not in refs and it.id not in book_ids]
     anchor_by_id = {a.id: a for a in anchors}
+    # Referansı kayıtlı ama gömmesi bekleyen eşya genel kutu eşleştirmesine düşmez: kendi referansıyla tanınmalı.
+    no_ref = [it for it in unembedded if not it.references]
+    last_rooms = latest_rooms(session, [it.id for it in no_ref]) if no_ref else {}
     return _Catalog(
         seen_at=seen_at, stack_rooms=stack_rooms,
         anchor_by_id=anchor_by_id, anchors_by_prompt=anchors_by_prompt, stacks=stacks, books=books,
         prompt_owners=prompt_owners, main_prompts=sorted(prompts | extra_distractors), support_only=support_only,
         no_chain=anchor_prompts | extra_distractors, shelf_ids=_shelf_ids(anchor_by_id),
         item_names={it.id: it.name for it in items}, item_prompts=item_prompts, refs=refs,
-        # Referansı kayıtlı ama gömmesi bekleyen eşya genel kutu eşleştirmesine düşmez: kendi referansıyla tanınmalı.
-        no_ref=[it for it in unembedded if not it.references],
+        no_ref=no_ref, elsewhere={item_id for item_id, room_id in last_rooms.items() if room_id != obs.room_id},
         # Yine de istemin ortağıdır: gördüğümüz "bottle" onunki de olabilir, tek referanssız eşyaya verilmemeli.
         no_ref_owners=Counter(p for it in unembedded for p in item_prompts[it.id]),
     )
@@ -333,6 +337,16 @@ def _detect_frame(v: Vision, frame: _Frame, catalog: _Catalog) -> None:
             if all(catalog.prompt_owners[p] == 1 for p in shelf_prompts):
                 dets = [d for d in dets if d.prompt not in shelf_prompts]
             dets.extend(alt)
+
+    # TV ünitesi yalnızca odada kayıtlıysa aranır. İkinci bir ünitede televizyonun hangisinde durduğu bilinemez.
+    stands = [p for p in catalog.anchors_by_prompt if TV_STAND_PROMPTS.intersection(prompt_list(p))]
+    if len(stands) == 1 and len(catalog.anchors_by_prompt[stands[0]]) == 1:
+        own = prompt_list(stands[0])
+        # Eşyayla ortak istemin tespitlerine dokunma, yalnızca başka çapalara ait adlar ünitenin rakibidir.
+        others = {
+            p for text in catalog.anchors_by_prompt if text != stands[0] for p in prompt_list(text)
+        } - set().union(*catalog.item_prompts.values()) - set(own)
+        dets = with_tv_stand(dets, find_tv_stand(v, frame.work_img, own[0]), set(own), others)
     frame.dets = dets
 
 
@@ -450,7 +464,9 @@ def _match_frame(v: Vision, frame: _Frame, catalog: _Catalog, obs: Observation, 
     for it in catalog.no_ref:
         cand = [i for i, d in enumerate(dets) if i not in used and d.prompt in item_prompts[it.id]]
         unique = [i for i in cand if catalog.no_ref_owners[dets[i].prompt] == 1]
-        costs.update({(it.id, i): 1.0 - dets[i].conf for i in unique})
+        # Türü tutan herhangi bir nesne aday olur. Başka odada bilinen eşyayı zayıf bir benzerlik buraya taşımasın.
+        floor = MOVE_ROOM_CONFIDENCE if it.id in catalog.elsewhere else 0.0
+        costs.update({(it.id, i): 1.0 - dets[i].conf for i in unique if dets[i].conf >= floor})
         if cand and not unique:
             log.warning(
                 "gözlem %s: eşya %s atlandı, istemi (%s) referanssız başka bir eşyayla ortak; referans fotoğrafı ekleyin",

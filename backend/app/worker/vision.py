@@ -15,7 +15,10 @@ from PIL import Image, ImageOps
 
 from ..config import get_settings
 from ..media import open_media_image as open_image
-from ..spatial import Box, prefer_wider_shelf, select_anchor_parts, shelf_looks_cropped
+from ..spatial import (
+    SAME_OBJECT_IOU, Box, box_iou, furniture_under_tv, prefer_wider_shelf, select_anchor_parts, shelf_looks_cropped,
+    stands_before, stands_on,
+)
 
 try:
     from rq.timeouts import JobTimeoutException
@@ -30,6 +33,20 @@ WEAK_OPENVOCAB_GROUPS: dict[str, frozenset[str]] = {
     "microphone": frozenset({"microphone", "studio microphone", "condenser microphone", "desk microphone", "boom mic"}),
     "earbuds case": frozenset({"earbuds case", "earphone case", "airpods case", "charging case"}),
 }
+
+# TV ünitesi: 19 kelime 1280 px'te güvenilir sonuç vermedi. 640 px'te "tv" ve altındaki genel mobilya adları yeterli.
+TV_STAND_PROMPTS: frozenset[str] = frozenset({"tv stand", "tv cabinet"})
+TV_PROMPT = "tv"  # aynı 14 karede "television" 4, "tv" 14 kez bulundu
+TV_DECOYS = ("monitor", "remote control")  # masadaki ekran televizyon, ünitedeki kumanda fare sayılmasın
+TV_FURNITURE = ("cabinet", "desk", "shelf", "tv stand")
+# "tv" bilgisayar ekranını da buluyor. Üstünde klavye veya fare, önünde sandalye duran mobilya çalışma masasıdır.
+# Fare eşiği yüksek: uzaktaki kumanda 0,32 ile fare sanıldı. Klavye masada 0,24'e kadar düşebiliyor.
+DESK_SIGNS = {"keyboard": 0.20, "mouse": 0.40}
+CHAIR_CONFIDENCE = 0.50
+TV_MIN_CONFIDENCE = 0.40
+TV_MIN_WIDTH = 0.10  # görüntü genişliğine oran
+LOW_RES_SIDE = 1280  # eşikler bu boyuta küçültülmüş görüntüde ölçüldü, 2048 px'ten doğrudan geçişte iki kare kaçtı
+TV_RIVAL_CONFIDENCE = 0.50  # televizyonu taşıyan gerçek mobilyada en çok 0,46, ekranlı masada en az 0,51 ölçüldü
 
 
 def pad_square(image: Image.Image, color: tuple[int, int, int] = (128, 128, 128)) -> Image.Image:
@@ -301,6 +318,50 @@ def select_shelf_with_fallback(
             if prefer_wider_shelf(merged, candidate):
                 return candidate, alt
     return merged, []
+
+
+def find_tv_stand(v: Vision, image: Image.Image, label: str) -> Detection | None:
+    """TV ünitesini televizyonun altındaki mobilyadan çıkar. Güven televizyonunkidir: yeri belirleyen odur."""
+    small, scale = resize_for_inference(image, LOW_RES_SIDE)
+    dets = v.detect(small, [TV_PROMPT, *TV_DECOYS, *TV_FURNITURE, *DESK_SIGNS, "chair"], imgsz=640)
+    screens = [
+        d for d in dets
+        if d.prompt == TV_PROMPT and d.conf >= TV_MIN_CONFIDENCE and d.box.w >= TV_MIN_WIDTH * small.width
+    ]
+    signs = [d.box for d in dets if d.conf >= DESK_SIGNS.get(d.prompt, 2)]
+    chairs = [d.box for d in dets if d.prompt == "chair" and d.conf >= CHAIR_CONFIDENCE]
+    furniture = [
+        d for d in dets if d.prompt in TV_FURNITURE
+        and not any(stands_on(s, d.box) for s in signs) and not any(stands_before(c, d.box) for c in chairs)
+    ]
+    for screen in sorted(screens, key=lambda d: -d.conf):
+        if fits := furniture_under_tv(screen.box, [d.box for d in furniture]):
+            best = max(fits, key=lambda i: furniture[i].conf)
+            return Detection(label, _enlarge(furniture[best].box, 1 / scale, image.size), screen.conf)
+    return None
+
+
+def _enlarge(box: Box, factor: float, size: tuple[int, int]) -> Box:
+    """scale_box gibi, ama destek kuralının gerektirdiği maskeyi de asıl görüntünün boyutuna getir."""
+    if factor == 1.0:
+        return box
+    mask = box.mask
+    if mask is not None:
+        mask = np.asarray(Image.fromarray(mask).resize(size, Image.Resampling.NEAREST))
+    return replace(scale_box(box, factor), mask=mask)
+
+
+def with_tv_stand(
+    dets: list[Detection], stand: Detection | None, stand_prompts: set[str], other_anchors: set[str],
+) -> list[Detection]:
+    """Bulunan üniteyi tespitlere kat. Aynı mobilyaya verilen zayıf "cabinet" veya "desk" adı ünitenin yerini başka
+    bir çapaya kaptırmasın. O ad güçlüyse mobilya gerçekten odur (üstünde ekran duran çalışma masası), ünite eklenmez."""
+    if stand is None:
+        return dets
+    rivals = [d for d in dets if d.prompt in other_anchors and box_iou(d.box, stand.box) >= SAME_OBJECT_IOU]
+    if any(d.conf >= TV_RIVAL_CONFIDENCE for d in rivals):
+        return dets
+    return [d for d in dets if d.prompt not in stand_prompts and all(d is not r for r in rivals)] + [stand]
 
 
 def with_depth(box: Box, depth: np.ndarray | None) -> Box:

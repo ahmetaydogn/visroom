@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from PIL import Image
 from sqlalchemy import func, select
 
 from ..config import get_settings
@@ -16,13 +17,18 @@ from ..kesfet import dedupe_room_anchors
 from ..kinds import ANCHOR_KINDS, DEFAULT_MIN_CONFIDENCE, ITEM_KINDS, Kind
 from ..media import mask_local_paths, open_media_image
 from ..models import Anchor, Item, ItemReference
-from ..spatial import SAME_OBJECT_IOU, Box, is_edge_clipped
+from ..spatial import SAME_OBJECT_IOU, Box, box_iou, is_edge_clipped
 from ..textmatch import prompt_list
-from .vision import Detection, Vision, resize_for_inference, scale_box
+from .vision import (
+    LOW_RES_SIDE, TV_STAND_PROMPTS, Detection, Vision, find_tv_stand, resize_for_inference, scale_box, with_tv_stand,
+)
 
 MIN_ITEM_AREA = 0.001  # fotoğrafın binde birinden küçük kesitleri kullanıcı seçsin
 MAX_ITEMS = 3
 DISTRACTORS = {"monitor", "lamp", "keyboard", "person", "book", "television", "window", "door"}
+# Desenli halı büyük karede yatak sanılıyor. Aynı kare 640 px'te halı görünüyor: salonda 20 yanlış yatağın 20'si
+# elendi, gerçek yatakların 50'sinden 47'si kaldı. "carpet" istemini büyük kareye eklemek yalnızca 1/14 düzeltti.
+BED_CHECK = ["bed", "carpet", "rug", "sofa", "couch", "desk"]
 log = logging.getLogger(__name__)
 
 
@@ -138,11 +144,24 @@ def local_detector():
             vision.unload()
 
 
+def _without_rug_beds(vision: Vision, image: Image.Image, dets: list[Detection]) -> list[Detection]:
+    if not any(d.prompt == "bed" and d.conf >= THRESHOLDS["bed"] for d in dets):
+        return dets
+    small, scale = resize_for_inference(image, LOW_RES_SIDE)
+    beds = [scale_box(d.box, 1 / scale) for d in vision.detect(small, BED_CHECK, imgsz=640) if d.prompt == "bed"]
+    return [d for d in dets if d.prompt != "bed" or any(box_iou(d.box, b) >= SAME_OBJECT_IOU for b in beds)]
+
+
 def detect_photo(vision: Vision, path: Path) -> PhotoDetections:
     with open_media_image(path) as image:
         work, scale = resize_for_inference(image, get_settings().max_image_side)
+        found = with_tv_stand(
+            _without_rug_beds(vision, work, vision.detect(work, PROMPTS)),
+            find_tv_stand(vision, work, "tv stand"), set(TV_STAND_PROMPTS),
+            set(ANCHORS) - TV_STAND_PROMPTS,
+        )
         detections = []
-        for d in vision.detect(work, PROMPTS):
+        for d in found:
             b = scale_box(d.box, 1 / scale)
             # Maskeleri sonraki fotoğrafa taşıma.
             box = Box(max(0, b.x1), max(0, b.y1), min(image.width, b.x2), min(image.height, b.y2))
