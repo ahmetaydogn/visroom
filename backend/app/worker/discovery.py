@@ -1,9 +1,12 @@
 """Oda taslağı için yalnızca yerel YOLOE ile öneri üretimi."""
 
 import logging
+import uuid
 from collections import Counter, defaultdict
-from contextlib import contextmanager
+from collections.abc import Generator
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 
 from PIL import Image
@@ -11,7 +14,7 @@ from sqlalchemy import func, select
 
 from ..config import get_settings
 from ..db import SessionLocal
-from ..drafts import DraftFiles, SimilarItem, Suggestion
+from ..drafts import MAX_VIDEO_FRAMES, Draft, DraftFiles, Photo, SimilarItem, Suggestion
 from ..gpulock import gpu_lock, unload_ollama_if_loaded
 from ..kesfet import dedupe_room_anchors
 from ..kinds import ANCHOR_KINDS, DEFAULT_MIN_CONFIDENCE, ITEM_KINDS, Kind
@@ -19,6 +22,7 @@ from ..media import mask_local_paths, open_media_image
 from ..models import Anchor, Item, ItemReference
 from ..spatial import SAME_OBJECT_IOU, Box, box_iou, is_edge_clipped
 from ..textmatch import prompt_list
+from .video import extract_keyframes, keyframe_options
 from .vision import (
     LOW_RES_SIDE, TV_STAND_PROMPTS, Detection, Vision, find_tv_stand, resize_for_inference, scale_box, with_tv_stand,
 )
@@ -26,9 +30,6 @@ from .vision import (
 MIN_ITEM_AREA = 0.001  # fotoğrafın binde birinden küçük kesitleri kullanıcı seçsin
 MAX_ITEMS = 3
 DISTRACTORS = {"monitor", "lamp", "keyboard", "person", "book", "television", "window", "door"}
-# Desenli halı büyük karede yatak sanılıyor. Aynı kare 640 px'te halı görünüyor: salonda 20 yanlış yatağın 20'si
-# elendi, gerçek yatakların 50'sinden 47'si kaldı. "carpet" istemini büyük kareye eklemek yalnızca 1/14 düzeltti.
-BED_CHECK = ["bed", "carpet", "rug", "sofa", "couch", "desk"]
 log = logging.getLogger(__name__)
 
 
@@ -55,6 +56,7 @@ ITEMS = prompt_owners(ITEM_KINDS)
 THRESHOLDS = {word: kind.min_confidence for word, kind in (ANCHORS | ITEMS).items()}
 THRESHOLDS.update(dict.fromkeys(DISTRACTORS, DEFAULT_MIN_CONFIDENCE))
 PROMPTS = sorted(THRESHOLDS)
+FURNITURE_PROMPTS = sorted([*ANCHORS, "carpet", "rug"])
 
 
 def unique_boxes(photo: PhotoDetections) -> list[Detection]:
@@ -85,7 +87,7 @@ def select_suggestions(
     photos: list[PhotoDetections], existing_anchors: tuple[str, ...] = (),
     existing_items: tuple[tuple[int, str, str, int], ...] = (),
 ) -> list[Suggestion]:
-    """Her türde mobilya için en güvenli kutuyu, eşyalar için en kalabalık kareyi kullan."""
+    """Mobilyada en güvenli kutuyu, eşyada en çok kullanılabilir kesiti veren kareyi seç."""
     groups: dict[Kind, dict[int, list[Detection]]] = defaultdict(lambda: defaultdict(list))
     for index, photo in enumerate(photos):
         for detection in unique_boxes(photo):
@@ -99,7 +101,6 @@ def select_suggestions(
         if kind not in groups:
             continue
         frames = groups[kind]
-        crowded = max(frames, key=lambda i: (len(frames[i]), frames[i][0].conf))
         words = set(prompt_list(kind.detector_prompt))
         item = kind in ITEM_KINDS
         if item:
@@ -107,14 +108,18 @@ def select_suggestions(
                 SimilarItem(id=item_id, name=name, reference_count=count)
                 for item_id, name, prompt, count in existing_items if words.intersection(prompt_list(prompt))
             ]
-            index = crowded
+            index = max(frames, key=lambda i: (min(len(frames[i]), MAX_ITEMS), frames[i][0].conf))
             chosen = frames[index][:MAX_ITEMS]
+            seen_count, seen_photo_index = 1, None
         else:
             if words & occupied:
                 continue
             similar = []
             index = max(frames, key=lambda i: frames[i][0].conf)
+            crowded = max(frames, key=lambda i: (len(frames[i]), frames[i][0].conf))
             chosen = frames[index][:1]
+            seen_count = len(frames[crowded])
+            seen_photo_index = crowded if seen_count > len(frames[index]) else None
         names = Counter()
         for number, detection in enumerate(chosen, 1):
             box = detection.box
@@ -126,8 +131,7 @@ def select_suggestions(
                 detector_prompt=kind.detector_prompt, matched_prompt=detection.prompt,
                 photo_index=index, bbox=(box.x1, box.y1, box.x2, box.y2), confidence=detection.conf,
                 selected=not similar and _preselect(detection, photos[index], kind),
-                seen_count=1 if item else len(frames[crowded]),
-                seen_photo_index=crowded if len(frames[crowded]) > len(frames[index]) else None,
+                seen_count=seen_count, seen_photo_index=seen_photo_index,
                 similar_items=similar,
             ))
     return result
@@ -144,19 +148,26 @@ def local_detector():
             vision.unload()
 
 
-def _without_rug_beds(vision: Vision, image: Image.Image, dets: list[Detection]) -> list[Detection]:
-    if not any(d.prompt == "bed" and d.conf >= THRESHOLDS["bed"] for d in dets):
-        return dets
-    small, scale = resize_for_inference(image, LOW_RES_SIDE)
-    beds = [scale_box(d.box, 1 / scale) for d in vision.detect(small, BED_CHECK, imgsz=640) if d.prompt == "bed"]
-    return [d for d in dets if d.prompt != "bed" or any(box_iou(d.box, b) >= SAME_OBJECT_IOU for b in beds)]
+def _without_rug_beds(primary: list[Detection], small: list[Detection]) -> list[Detection]:
+    """Desenli halı yalnızca büyük karede yatak sanılıyor: 65 salon karesinde 640 px geçişi hiç yanlış yatak vermedi.
+    Bu yüzden büyük karedeki yatak küçük karede onay ister, küçük karedeki yatak tek başına yeterlidir."""
+    beds = [d.box for d in small if d.prompt == "bed"]
+    return [
+        d for d in primary if d.prompt != "bed" or any(box_iou(d.box, b) >= SAME_OBJECT_IOU for b in beds)
+    ] + small
 
 
 def detect_photo(vision: Vision, path: Path) -> PhotoDetections:
     with open_media_image(path) as image:
         work, scale = resize_for_inference(image, get_settings().max_image_side)
+        primary = vision.detect(work, PROMPTS)
+        small, factor = resize_for_inference(work, LOW_RES_SIDE)
+        furniture = [
+            Detection(d.prompt, scale_box(d.box, 1 / factor), d.conf)
+            for d in vision.detect(small, FURNITURE_PROMPTS, imgsz=640) if d.prompt in ANCHORS
+        ]
         found = with_tv_stand(
-            _without_rug_beds(vision, work, vision.detect(work, PROMPTS)),
+            _without_rug_beds(primary, furniture),
             find_tv_stand(vision, work, "tv stand"), set(TV_STAND_PROMPTS),
             set(ANCHORS) - TV_STAND_PROMPTS,
         )
@@ -169,6 +180,30 @@ def detect_photo(vision: Vision, path: Path) -> PhotoDetections:
         return PhotoDetections(image.width, image.height, detections)
 
 
+def _save_video_frames(files: DraftFiles, draft: Draft) -> Draft:
+    """Karelerin hepsi hazır olana kadar taslakta hiçbirini yayımlama."""
+    options = keyframe_options(get_settings(), limit=MAX_VIDEO_FRAMES)
+    frames = extract_keyframes(files.file(draft.video), stream=True, **options)
+    photos = []
+    with ExitStack() as rollback, ExitStack() as resources:
+        if isinstance(frames, Generator):
+            resources.callback(frames.close)  # Erken çıkışta FFmpeg'in geçici klasörünü de kaldır.
+        for frame in islice(frames, max(0, options["max_frames"])):
+            with closing(frame):
+                files.file("draft.json")  # Çıkarma sırasında iptal edildiyse klasörü yeniden oluşturma.
+                path = files.directory / f"{uuid.uuid4().hex}.jpg"
+                with path.open("xb") as out:
+                    rollback.callback(path.unlink, missing_ok=True)
+                    frame.save(out, "JPEG", quality=92)
+                photos.append(Photo(filename=path.name, width=frame.width, height=frame.height))
+        if not photos:
+            raise RuntimeError("Videodan okunabilir kare çıkarılamadı.")
+        updated = draft.model_copy(update={"photos": photos})
+        files.save(updated, update=True)
+        rollback.pop_all()
+        return updated
+
+
 def discover_room(draft_id: str) -> None:
     try:
         files = DraftFiles(get_settings().media_dir, draft_id)
@@ -176,10 +211,12 @@ def discover_room(draft_id: str) -> None:
         if draft.status != "queued":
             return
         draft.status = "processing"
-        files.save(draft)
+        files.save(draft, update=True)
     except FileNotFoundError:
         return  # Sırada beklerken iptal edildi.
     try:
+        if draft.video:
+            draft = _save_video_frames(files, draft)
         with local_detector() as vision:
             photos = [detect_photo(vision, files.file(p.filename)) for p in draft.photos]
         with SessionLocal() as session:
@@ -192,10 +229,16 @@ def discover_room(draft_id: str) -> None:
         draft.suggestions = select_suggestions(photos, anchors, items)
         draft.status = "done"
     except Exception as exc:
+        if not (files.directory / "draft.json").is_file():
+            return  # İptal edildi. Açık dosyaların kapanması klasör temizliğinden uzun sürebilir.
         log.exception("Oda önerileri hazırlanamadı")
         draft.status = "failed"
-        draft.error = mask_local_paths(str(exc) or "Fotoğraflar işlenemedi.", files.root)[:1000]
+        if draft.video:
+            draft.error = ("Video kareleri işlenemedi." if draft.photos else
+                           "Videodan okunabilir kare çıkarılamadı. Başka bir video dene.")
+        else:
+            draft.error = mask_local_paths(str(exc) or "Fotoğraflar işlenemedi.", files.root)[:1000]
     try:
-        files.save(draft)
+        files.save(draft, update=True)
     except FileNotFoundError:
         pass  # İş sürerken iptal edilen taslak geri gelmesin.

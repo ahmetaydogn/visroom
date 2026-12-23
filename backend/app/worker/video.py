@@ -7,12 +7,14 @@ import logging
 import subprocess
 import tempfile
 from collections import defaultdict
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
+from ..config import Settings
 from ..models import Relation, Sighting
 from .vision import open_image
 
@@ -96,12 +98,29 @@ def select_keyframes(
     return sorted(selected)
 
 
+def keyframe_options(settings: Settings, *, limit: int | None = None) -> dict[str, float | int]:
+    """Tarama ve kurulum aynı adayları puanlar. Kurulum yalnızca seçim sayısını sınırlayabilir."""
+    count = settings.video_max_frames
+    return {
+        "fps": settings.video_sample_fps, "max_candidates": settings.video_max_candidates,
+        "max_frames": count if limit is None else min(count, limit),
+        "min_diff": settings.video_min_frame_diff, "min_sharpness_ratio": settings.video_min_sharpness_ratio,
+    }
+
+
 def extract_keyframes(
     video_path: str | Path, *, fps: float = 2.0, max_candidates: int = 60, max_frames: int = 10,
-    min_diff: float = 0.08, min_sharpness_ratio: float = 0.35,
-) -> list[Image.Image]:
-    """FFmpeg'in geçici JPEG dosyalarından bağımsız, bellekteki RGB karelerini döndür.
-    Aday kareler küçük kopyalarla puanlanır, yalnızca seçilenler tam boy açılır (60 adet 4K kare ~1,5 GB tutardı)."""
+    min_diff: float = 0.08, min_sharpness_ratio: float = 0.35, stream: bool = False,
+) -> list[Image.Image] | Iterator[Image.Image]:
+    """Taramaya tüm RGB kareleri, kurulum için stream=True ile birer tam boy kare ver."""
+    frames = _iter_keyframes(video_path, fps, max_candidates, max_frames, min_diff, min_sharpness_ratio)
+    return frames if stream else list(frames)
+
+
+def _iter_keyframes(
+    video_path: str | Path, fps: float, max_candidates: int, max_frames: int, min_diff: float, min_sharpness_ratio: float,
+) -> Iterator[Image.Image]:
+    """Adayları küçük kopyalarla puanla. Yalnızca seçilenleri istendikçe tam boy aç."""
     if not Path(video_path).is_file():
         raise FileNotFoundError(video_path)
     with tempfile.TemporaryDirectory() as directory:
@@ -124,7 +143,8 @@ def extract_keyframes(
             [_thumbnail(path) for path in paths],
             max_frames=max_frames, min_diff=min_diff, min_sharpness_ratio=min_sharpness_ratio,
         )
-        return [open_image(paths[i]) for i in selected]
+        for i in selected:
+            yield open_image(paths[i])
 
 
 def _thumbnail(path: Path) -> Image.Image:

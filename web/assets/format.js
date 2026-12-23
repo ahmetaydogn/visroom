@@ -24,6 +24,14 @@ export function bytes(value) {
   return `${value.toLocaleString("tr-TR", { maximumFractionDigits: 1 })} ${units[i]}`;
 }
 
+export function uploadLimits(status) {
+  if (!status) return "Dosya sınırları bekleniyor.";
+  const seconds = status.video_max_seconds;
+  const duration = seconds > 0 ? " İlk " + seconds.toLocaleString("tr-TR") + " saniye işlenir." : "";
+  return "Fotoğraf en fazla " + bytes(status.max_upload_bytes) + ", video en fazla " +
+    bytes(status.video_max_upload_bytes) + ". Odayı yavaşça gez, mobilyalar bütün görünsün." + duration;
+}
+
 export function scanLabel(name) {
   if (!name) return "Yükle ve tara";
   const title = name[0].toLocaleUpperCase("tr") + name.slice(1);
@@ -80,7 +88,7 @@ export const relations = { on: "Üstünde", under: "Altında", next_to: "Yanınd
 export function imageAllowed(url) {
   return typeof url === "string" && (
     /^\/(?:items\/\d+\/references\/\d+\/image|sightings\/\d+\/evidence|observations\/\d+\/image)$/.test(url) ||
-    /^\/room-drafts\/[a-f0-9]{32}\/(?:photos\/[0-2]|suggestions\/[a-z]+-[1-3]\/image)$/.test(url));
+    /^\/room-drafts\/[a-f0-9]{32}\/(?:photos\/[0-9]|suggestions\/[a-z]+-[1-3]\/image)$/.test(url));
 }
 
 export function visualProvider(status) {

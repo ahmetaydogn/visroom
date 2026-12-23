@@ -135,21 +135,24 @@ def _prepare(db: Session, files: DraftFiles, draft: Draft, body: SetupConfirmati
     db.add_all(items)
     db.flush()
 
-    # Her özgün fotoğrafı kesitler için bir kez çöz. Tarama kopyasını tekrar kodlama,
-    # böylece EXIF korunur ve geri almada taslak yerinde kalır.
+    # Kesit gereken her fotoğrafı veya video karesini yalnızca bir kez çöz.
     for index, photo in enumerate(draft.photos):
-        source = files.file(photo.filename)
         crops = [(item, suggestions[key]) for key, item in targets.items() if suggestions[key].photo_index == index]
         if crops:
-            with open_media_image(source) as image:
+            with open_media_image(files.file(photo.filename)) as image:
                 for item, suggestion in crops:
                     with _new_file(files.root, "references", ".jpg", created) as out:
                         padded_crop(image, suggestion).save(out, "JPEG", quality=95)
                     references.append(ItemReference(item_id=item.id, image_path=out.name))
-        if body.scan:
+    # Tarama için çekim bilgilerini koruyan özgün dosyaları kopyala. Video tek gözlemde oylanır.
+    if body.scan:
+        kind = ObservationSource.video if draft.video else ObservationSource.photo
+        filenames = [draft.video] if draft.video else [p.filename for p in draft.photos]
+        for filename in filenames:
+            source = files.file(filename)
             with source.open("rb") as raw, _new_file(files.root, "observations", source.suffix, created) as out:
                 shutil.copyfileobj(raw, out)
-            observations.append(Observation(room_id=room.id, source=ObservationSource.photo, image_path=out.name))
+            observations.append(Observation(room_id=room.id, source=kind, image_path=out.name))
     db.add_all([*references, *observations])
     db.flush()
     return {"room_id": room.id, "anchor_ids": [a.id for a in anchors], "item_ids": [i.id for i in items],

@@ -249,6 +249,7 @@ class SystemStatusOut(BaseModel):
     processing_observations: int
     max_upload_bytes: int
     video_max_upload_bytes: int
+    video_max_seconds: float
     redis_ok: bool                   # False: kuyruğa ulaşılamıyor, aşağıdaki üç alan bilinmiyor
     queue_visroom: int | None        # bekleyen fotoğraf, video ve referans işleri
     queue_voice: int | None

@@ -2,7 +2,7 @@ import { message, photos, poll, roomCatalog, scanUpload, videos } from "./api.js
 import {
   button, editor, el, field, group, hint, input, link, previewImage, section, status, wait, whileDisabled,
 } from "./dom.js";
-import { bytes, scanLabel, sources, time } from "./format.js";
+import { scanLabel, sources, time, uploadLimits } from "./format.js";
 import { mediaDrawing } from "./drawings.js";
 
 export const active = obs => !obs.stalled && ["queued", "processing"].includes(obs.status);
@@ -38,8 +38,7 @@ function uploader(ctx, rooms) {
   const file = input("media", "", { type: "file", accept: photos + "," + videos });
   const drop = field("Fotoğraf veya videoyu buraya bırak ya da dosya seç", file, true);
   drop.classList.add("drop");
-  const limits = ctx.notice(s => s ? `Fotoğraf en fazla ${bytes(s.max_upload_bytes)}, video en fazla ${bytes(s.video_max_upload_bytes)}.` :
-    "Dosya sınırları bekleniyor.");
+  const limits = ctx.notice(uploadLimits);
   const output = status();
   drop.append(limits, output);
   drop.ondragover = event => {

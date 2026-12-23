@@ -6,7 +6,7 @@ Visroom, oda fotoğraflarından ve videolarından eşyaları tanır, konumların
 
 ## Özellikler
 
-- Bir ile üç oda fotoğrafından mobilya ve eşya önerir. Yalnızca kullanıcının onayladığı kayıtları oluşturur.
+- 1–3 fotoğraftan veya tek bir videodan mobilya ve eşya önerir. Yalnızca kullanıcının onayladığı kayıtları oluşturur.
 - Eşyaları masa, koltuk ve kitaplık gibi sabit nesnelere göre konumlandırır.
 - Referans fotoğraflarıyla kişisel eşyaları aynı türdeki diğer nesnelerden ayırt eder.
 - Kitap sırtlarını okur, raf katını ve kitapların yığındaki sırasını belirler.
@@ -74,7 +74,7 @@ VLM, katalog başlıklarını görmeden raf şeritlerindeki ve yığınlardaki k
 
 Visroom sayfası derleme gerektirmez. FastAPI kabuğu ve tüm CSS ve JavaScript dosyalarını yerelden sunar. Tarayıcı dış kaynaktan dosya yüklemez. Üst çubukta dil ve görsel modellerinin nerede çalıştığını görebilirsin. Ayrıntıları açarsan kuyrukları, işleyicileri ve medya alanını da görürsün.
 
-1. **Odalar** (`#/odalar`) bölümünde **Fotoğraftan oda kur** ile başla. **Elle ekle** ile de oda açabilir ve mobilyalarını tanımlayabilirsin. Türkçe tür seçtiğinde tespit kelimesi doldurulur. Kitap yığınlarını Odalar sayfasına üstten alta yaz.
+1. **Odalar** (`#/odalar`) bölümünde **Fotoğraf veya videodan oda kur** ile başla. **Elle ekle** ile de oda açabilir ve mobilyalarını tanımlayabilirsin. Türkçe tür seçtiğinde tespit kelimesi doldurulur. Kitap yığınlarını Odalar sayfasına üstten alta yaz.
 2. **Eşyalarım** (`#/`) bölümünde **Eşya ekle** ile ad, takma adlar, isteğe bağlı referans fotoğrafı ve ilk konumu kaydet. Bir eşyaya dokunarak geçmişini, en sık görüldüğü yerleri ve referanslarını aç. **Konum bildir** ile oda, çapa, ilişki ve varsa raf seç veya bir cümle yaz.
 3. **Tara** (`#/tara`) bölümünde her odanın yanında mobilya sayısını görürsün. Tek oda varsa seçili gelir. Birden çok odan varsa her ziyarette odayı seç. Düğmedeki oda adını kontrol edip fotoğrafı veya videoyu yükle. Taramayı geçmişten yeniden açabilirsin. Yarıda kalmış işler ayrıca işaretlenir.
 4. **Eşyalarım** sayfasında “Termosum nerede?” veya “Masanın üstünde ne var?” diye sor. Çizimde yeşil köşeler eşyaları, camgöbeği çerçeve çapayı gösterir. Çizim temsilidir. Eşyanın mobilyayla ilişkisi son konum kaydından gelir. En az yedi günlük kayıtların çizimleri yalnızca konturla ve yaş bilgisiyle gösterilir. Hatalı kaydı **Yeri yanlış** ile silebilirsin.
@@ -88,13 +88,13 @@ Elle bildirimde, sesli notta, eşya ve yığın eklerken yalnızca eşyanın şi
 - Birden çok farklı oda belirtirsen API kayıt yapmadan HTTP 422 ve `detail.code="multiple_rooms"` döndürür. Bu kural oda seçmediğin sesli notlarda da geçerlidir. Mesaj odaları cümledeki sırayla listeler ve konum alanında, bu alan yoksa form sonunda görünür. Yeniden gönderme düğmesi çıkmaz.
 - Tek bir oda belirtirsen ve bu oda seçtiğinden farklıysa API kayıt yapmadan HTTP 422 ve `detail.code="room_mismatch"` döndürür. Yanıtta iki odanın da adı ve kimliği bulunur. Oda alanındaki düğmeyle söylediğin odayı seçip tek dokunuşla yeniden gönderebilirsin.
 
-### Fotoğraftan oda kur
+### Fotoğraf veya videodan oda kur
 
-1. `#/odalar/kur` ekranında odanın adını yazıp 1–3 fotoğraf seç veya sürükleyip bırak. Birkaç metre geriden çek, mobilyalar bütün görünsün. Mevcut bir oda için oda sayfasındaki **Fotoğraftan ekle** seçeneğini kullan.
-2. **Önerileri bul** ile yerel YOLOE çalışır. Bulma sırasında buluta görüntü gönderilmez. `#/odalar/kur/{taslak}` adresini yenileyerek devam edebilirsin. **İptal et** taslağı ve fotoğraflarını siler.
-3. Camgöbeği kutular mobilyaları, yeşil kutular eşyaları gösterir. Numaraya dokunup ilgili satıra git. Geniş ekranda fotoğraf listenin yanında kalır. Kitaplığın raf sayısını girebilirsin. Yeni oda için en az bir mobilya seç. Her türden bir mobilya ekleyebilirsin. Örneğin aynı sandalye iki fotoğrafta görünürse iki sandalye sayılmaz.
+1. `#/odalar/kur` ekranında odanın adını yazıp 1–3 fotoğraf veya bir video seç ya da sürükleyip bırak. Mevcut oda için **Fotoğraf veya videodan ekle** seçeneğini kullan. Fotoğrafı biraz geriden çek. Video çekerken odayı yavaşça gez, mobilyalar bütün görünsün. Varsayılan ayarlarla ilk 30 saniye işlenir. Güncel süre ve boyut sınırlarını burada ve **Tara** ekranında görebilirsin.
+2. **Önerileri bul** ile yerel YOLOE çalışır. Videoda en net ve birbirinden farklı kareler otomatik seçilir. İşleyici seçilen karelerin tümünde öneri arar. Bu sırada buluta görüntü gönderilmez. `#/odalar/kur/{taslak}` adresini yenileyerek devam edebilirsin. **İptal et** taslağı ve geçici dosyalarını siler.
+3. İlk önerinin bulunduğu görüntü açılır. Videoda yalnızca öneri içeren karelerin sekmeleri görünür. Camgöbeği kutular mobilyaları, yeşil kutular eşyaları gösterir. Numaraya dokunup ilgili satıra git. Kitaplığın raf sayısını girebilirsin. Yeni oda için en az bir mobilya seç. Her türden bir mobilya ekleyebilirsin. Aynı sandalye iki karede görünürse bir kez sayılır.
 4. Kayıtlı bir eşyayla ortak tespit kelimesi varsa ilk benzer eşya referans hedefi olarak gelir. **Kesiti kontrol et, doğru eşyayı seç ve satırı işaretle.** Aynı eşyaya birden çok kesit ekleyebilirsin. Ayrı bir eşya için **Yeni eşya olarak ekle** seçeneğini seçip adını yaz. Sayfayı yenilediğinde seçimlerin korunur.
-5. **Odan böyle görünecek** çizimini ve düğmedeki sayıları kontrol et. Düğme yeni eşyaları ve kayıtlı eşyalara eklenecek referansları ayrı sayar. **Kurduktan sonra bu fotoğrafları tara** seçiliyse onaydan sonra normal tarama başlar. Bu aşamada etkin görsel sağlayıcının gizlilik ayarları geçerlidir. Taramayı kapatırsan yalnızca seçtiğin eşyaların referans kesitleri saklanır.
+5. **Odan böyle görünecek** çizimini ve düğmedeki sayıları kontrol et. **Kurduktan sonra bu videoyu tara** seçiliyse onaydan sonra aynı video tek taramada işlenir. Fotoğraflarda **Kurduktan sonra bu fotoğrafları tara** her fotoğraf için ayrı tarama başlatır. Bu aşamada etkin görsel sağlayıcının gizlilik ayarları geçerlidir. Taramayı kapatırsan medya dosyalarından yalnızca seçtiğin eşyaların referans kesitleri saklanır.
 6. Ana ekran kurduğun odanın başlığına gider. Süren taramaları başlığın yanında izleyebilirsin. Her tarama bittiğinde çizim yenilenir ve o anda baktığın oda yerinde kalır.
 
 Geliştirme fotoğraflarında ölçülen puanlara göre oda kurulumunda şu eşikler uygulanır. Eşiğe eşit puan yeterlidir.
@@ -111,7 +111,9 @@ Geliştirme fotoğraflarında ölçülen puanlara göre oda kurulumunda şu eşi
 
 TV ünitesi kendi adından çok televizyondan bulunur: televizyonun hemen altındaki geniş mobilya ünite sayılır. Üstünde klavye veya fare, önünde sandalye duran mobilya çalışma masası kabul edilir. Aynı yöntem, odada tek bir TV ünitesi kayıtlıysa taramada da çalışır. Gerçek bir salonda kumandanın göründüğü 7 fotoğrafın 6'sında yer kendiliğinden doğru kaydedildi. Televizyonun kadraja girmediği karede kumanda yandaki mobilyaya yazıldı. Hepsi tek bir evden olduğu için başka evlerde sonuç farklı olabilir.
 
-Desenli halı yatak sanılmasın diye yatak önerisi düşük çözünürlükte bir kez daha doğrulanır. Referans fotoğrafı olmayan bir eşya, son görüldüğü odadan başka bir odaya ancak güçlü bir tespitle taşınır.
+Kurulumda mobilyalar iki çözünürlükte aranır. Aynı nesnenin kutularından güven puanı daha yüksek olan kalır. Desenli halı büyük karede yatak sanıldığı için oradaki yatak küçük karede de görülmelidir. Yalnızca küçük karede görülen yatak önerilir. Eşyalar ana geçişte aranır. Her tür için en çok üç kesit önerilir. Kareler bu sınıra kadar kesit sayısına, eşitlikte en yüksek güven puanına göre sıralanır.
+
+Taramada referans fotoğrafı olmayan bir eşya, son görüldüğü odadan başka bir odaya ancak güçlü bir tespitle taşınır.
 
 Kadrajdan taşan mobilyalar hazır işaretlenebilir. Kenardan kesik, fotoğrafın binde birinden küçük veya kayıtlı bir eşyayla ortak kelime taşıyan eşyaları kendin işaretlersin. Termos türünde eşleşen kelime `thermos` ise önerilen ad **Termos**, diğer durumlarda **Su şişesi** olur. Her iki ad için de `thermos, bottle, water bottle` kullanılır.
 
@@ -121,12 +123,14 @@ Kadrajdan taşan mobilyalar hazır işaretlenebilir. Kenardan kesik, fotoğrafı
 
 | İstek | Sonuç |
 | --- | --- |
-| `POST /room-drafts` | Multipart `images` alanında 1–3 fotoğraf, her biri en çok 20 MB. Yeni oda adı taslağa isteğe bağlı `room_name` ile yazılabilir. Mevcut oda için `room_id` verilir. |
-| `GET /room-drafts/{id}` | Durum, oluşturulma zamanı, fotoğrafların özgün boyutları ve öneriler. 30 dakikayı geçen etkin taslakta `stalled=true` döner. |
-| `GET /room-drafts/{id}/photos/{n}` | Sıfırdan başlayan fotoğraf numarasıyla en çok 1280 piksel JPEG önizleme. |
+| `POST /room-drafts` | Multipart `images` alanında 1–3 fotoğraf (her biri en çok 20 MB) veya `video` alanında tek video (varsayılan 100 MB). İki alanı birlikte göndermek, ikisini de boş bırakmak veya birden çok video göndermek 400 döndürür. Yeni oda için `room_name` isteğe bağlıdır. Mevcut oda için `room_id` gerekir. |
+| `GET /room-drafts/{id}` | Durum, oluşturulma zamanı, `video` bayrağı, `photos` ve öneriler. Videoda `photos` kareler hazır olana kadar boştur. 30 dakikayı geçen etkin taslakta `stalled=true` döner. |
+| `GET /room-drafts/{id}/photos/{n}` | Sıfırdan başlayan fotoğraf veya kare numarasıyla en çok 1280 piksel JPEG önizleme. |
 | `GET /room-drafts/{id}/suggestions/{key}/image` | Önerinin JPEG kesiti. |
 | `POST /room-drafts/{id}/confirm` | Yeni oda için `room_name`, mevcut oda için taslaktaki `room_id` ve seçilen kayıtlar. Yanıt `room_id`, `anchor_ids`, `item_ids`, `reference_ids` ve `observation_ids` içerir. |
-| `DELETE /room-drafts/{id}` | Taslağı ve içindeki fotoğrafları siler. |
+| `DELETE /room-drafts/{id}` | Taslağı, yüklenen dosyaları ve çıkarılan kareleri siler. |
+
+API videoyu çözmeden kaydeder. Video biçimleri ve yükleme sınırı `POST /observations/video` ile aynıdır. İşleyici GPU kilidinden önce taramanın kare seçicisini çalıştırır. Kurulumda en çok `min(VIDEO_MAX_FRAMES, 10)` kare kullanılır. Önizlemeler ve eşya kesitleri bu karelerden alınır.
 
 Önerinin `matched_prompt` alanı kutuyla eşleşen kelimeyi verir. Mobilyada `seen_count` aynı türün tek fotoğraftaki en yüksek sayısıdır. En güvenli kutu başka bir fotoğraftaysa sayının geldiği kareyi `seen_photo_index` gösterir. `similar_items` ortak kelimesi olan kayıtlı eşyaların `id`, `name` ve `reference_count` değerlerini içerir.
 
@@ -143,7 +147,7 @@ Onayda her eşya satırında `key` ile birlikte yeni eşya için `name` veya kay
 
 Kimlik o önerinin `similar_items` listesinde bulunmalı ve eşya hâlâ kayıtlı olmalıdır. Aynı kimliği farklı önerilerde kullanabilirsin. Listede olmayan kimlik için 422, inceleme sırasında silinen eşya için 409 döner. Yanıtta `item_ids` yalnızca yeni eşyaları, `reference_ids` yeni ve kayıtlı eşyalara eklenen tüm kesitleri içerir.
 
-Öneriler veritabanı dışında tutulur. Tespit kelimesi ve kutu yalnızca taslaktan okunur. Onayda eşya referansları özgün görüntüden her yanda %12 payla kesilir. `scan` varsayılan olarak açıktır. Bu durumda özgün fotoğrafların EXIF çekim zamanı korunur. Önce referansların gömme işleri, ardından taramalar kuyruğa girer. Kayıt veya kuyruk hatasında yeni dosyalar ve satırlar geri alınır. Taslağı yeniden onaylayabilirsin.
+Öneriler veritabanı dışında tutulur. Tespit kelimesi ve kutu yalnızca taslaktan okunur. Onayda eşya referansları her yanda %12 payla kesilir. `scan` varsayılan olarak açıktır. Özgün dosyalar yeniden kodlanmadan kopyalanır. Fotoğrafların EXIF çekim zamanı korunur. Video için tek bir `video` gözlemi oluşturulur. Çekim zamanı ve kare oylaması normal video taramasından gelir. Önce referansların gömme işleri, ardından taramalar kuyruğa girer. Kayıt veya kuyruk hatasında yeni dosyalar ve satırlar geri alınır. Taslağı yeniden onaylayabilirsin.
 
 Geliştirme fotoğraflarında `python -m app.oda_kur_dene <klasör> [--limit N]` her kareyi ayrı bir oda gibi değerlendirir. Çizimler `oda_kur_gorsel/` altında, öneriler ve tür sayıları `oda_kur_ozet.json` dosyasındadır. Araç veritabanına veya taslaklara yazmaz. Klasörde ya da üst dizinlerde `_DOKUNMA.txt` varsa çalışmaz.
 
@@ -153,7 +157,7 @@ Birden çok odan varsa hızlı yanıt ve dil modeline verilen olgular, son konum
 
 `POST /ask` ve `POST /voice/ask`, “Termosum nerede?” gibi tek eşyanın son yerini soran basit soruları dil modeli çağırmadan yanıtlar. `quick=true` ise aynı soruyu `POST /ask` üzerinden `{"question":"Termosum nerede?","use_llm":true}` gövdesiyle dil modeline de sorabilirsiniz. “Masanın üstünde ne var?” gibi tek bir çapadaki eşyaları listeleyen sorularda her zaman son konum kayıtları kullanılır. Bu durumda `quick=false` döner ve `use_llm` sonucu değiştirmez.
 
-`GET /status` kayıt ve tarama sayılarını, kuyruk uzunluklarını, worker sayısını, yükleme sınırlarını, etkin model ayarlarını ve medya klasörünün boyutunu bayt olarak döndürür. Redis'e ulaşılamazsa `redis_ok=false` olur. `queue_visroom`, `queue_voice` ve `workers` alanları `null` döner. Yanıtta anahtar, bağlantı adresi veya dosya yolu bulunmaz.
+`GET /status` kayıt ve tarama sayılarını, kuyruk uzunluklarını, worker sayısını, yükleme sınırlarını, etkin model ayarlarını ve medya klasörünün boyutunu bayt olarak döndürür. `video_max_seconds` videonun başından itibaren işlenen süreyi saniye cinsinden verir (`VIDEO_MAX_CANDIDATES / VIDEO_SAMPLE_FPS`). Redis'e ulaşılamazsa `redis_ok=false` olur. `queue_visroom`, `queue_voice` ve `workers` alanları `null` döner. Yanıtta anahtar, bağlantı adresi veya dosya yolu bulunmaz.
 
 ### Listeler ve tarama takibi
 
@@ -390,7 +394,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`1704 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`1720 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### 3B konum ve H2 defter uzmanı
 
@@ -514,4 +518,5 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev A7** — Fotoğraflardan yerel öneri, canlı oda önizlemesi, kullanıcı onayı ve isteğe bağlı tarama.
 - [x] **Görev A8** — Ölçüme dayalı tür eşikleri, kayıtlı eşyaya referans ekleme ve kurulum sonrası oda takibi.
 - [x] **Görev A9** — TV ünitesini televizyondan bulma, halıyı yataktan ayırma, eşyayı zayıf kanıtla oda değiştirmeme.
+- [x] **Görev A10** — Videonun net ve farklı karelerinden oda kurma, iki çözünürlükte mobilya bulma ve onaydan sonra aynı videoyu tarama.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

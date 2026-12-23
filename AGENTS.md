@@ -45,6 +45,8 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
 - `GET /status` kayıt ve tarama sayılarını, yükleme sınırlarını, sağlayıcıları, özellik ayarlarını,
   kuyrukları ve `media_bytes` değerini döndürür. Redis yoksa `redis_ok=false` ve
   `queue_visroom`, `queue_voice`, `workers` alanları `null` olur. Anahtar, adres veya yerel yol döndürme.
+  `video_max_seconds` değeri `video_max_candidates / video_sample_fps` ile hesaplanır.
+  Kurulum ve Tara ekranları süre ve boyut sınırlarını bu uçtan okur.
 - `PATCH /rooms/{id}` adı değiştirir. Ad çakışması 409 döner. `PATCH /anchors/{id}` ad, istem ve
   `shelf_levels` alır. Yalnızca raf sayısı `null` ile kaldırılabilir. `PATCH /items/{id}` ad, istem ve
   `aliases` metin listesi alır. Takma adlar `name_key` ile tekilleştirilir. Boş gövde 422 döner.
@@ -217,9 +219,15 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   `drawings.js` SVG çizimlerini, `scene.js` bağlantıları ve bulucu çerçeveyi üretir. Yeşil eşya,
   camgöbeği çapa anlamındadır. Hareket azaltma seçiminde çerçeve doğrudan hedefte görünür.
 - `#/odalar/kur` ve `#/odalar/kur/{taslak}` ekranları `setup.js` içindedir. `POST /room-drafts`
-  1–3 fotoğraf alır. Mevcut odaya eklerken `room_id` gerekir. `drafts.py` fotoğrafları ve atomik
-  yazılan `draft.json` dosyasını `MEDIA_DIR/setup/<uuid4 hex>/` altında tutar. 30 dakikayı geçen
+  1–3 `images` veya tek `video` alır. Mevcut odaya eklerken `room_id` gerekir. `drafts.py` yüklemeleri,
+  kareleri ve atomik yazılan `draft.json` dosyasını `MEDIA_DIR/setup/<uuid4 hex>/` altında tutar. 30 dakikayı geçen
   etkin taslakta `stalled=true` döner. Yeni yükleme ve `medya_temizle` 24 saatten eskileri temizler.
+- API videoyu çözmez. Taslakta `video` yerel dosya adıdır, eski taslaklarda `None` olur. Yanıtta
+  yalnızca `video` bayrağı bulunur. `photos` videoda kareler hazır olana kadar boştur. `discover_room`
+  GPU kilidinden önce `worker/video.py` içindeki ortak `keyframe_options` ve `extract_keyframes(stream=True)`
+  ile en çok `min(video_max_frames, 10)` kare seçer. Her kareyi tek tek JPEG kalitesi 92 ile yaz ve bırak.
+  Yarım kalan kareleri sil. İptal edilmiş taslağı yeniden oluşturma. Seçilen karelerin tamamını işle.
+  `photos/{n}` için arayüz yalnızca 0–9 kabul eder. Önerisi olan kareleri özgün numarayla göster.
 - TV ünitesi kendi adıyla neredeyse bulunmaz. `vision.find_tv_stand` görüntüyü 1280 px'e küçültüp `imgsz=640` ile `tv`
   arar ve hemen altındaki geniş mobilyayı ünite sayar (`spatial.furniture_under_tv`). `tv` bilgisayar ekranını da bulur:
   üstünde klavye veya fare, önünde sandalye duran mobilya elenir. Tarama bunu yalnızca odada tek bir TV ünitesi
@@ -230,7 +238,12 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   (`MOVE_ROOM_CONFIDENCE`). Aynı odada veya ilk görülüşte eşik değişmez.
 - `worker/discovery.py` GPU kilidi altında yalnızca yerel YOLOE çalıştırır. Derinlik, gömme, VLM veya
   bulut çağrısı ekleme. `kinds.py` ve `places.js` içindeki ad, tespit istemi ve çizim türünü eş tut.
-  Yatak önerisi 640 px'te de yatak görünmelidir (`_without_rug_beds`), desenli halı büyük karede yatak sanılıyor.
+  `detect_photo` ana geçişe ek olarak `LOW_RES_SIDE` boyutunda `imgsz=640` ile tüm mobilyaları arar.
+  Bu geçişte yalnızca `carpet` ve `rug` çeldiricilerini ekle. Eşya istemlerini ana geçişte tut.
+  Mobilya kutularını aynı ölçeğe getir ve `unique_boxes` ile tekilleştir. Desenli halı büyük
+  karede yatak sanılıyor: oradaki yatak küçük karede onay ister, küçük karedeki yatak tek başına yeterlidir
+  (`_without_rug_beds`, 65 salon karesinde küçük geçiş hiç yanlış yatak vermedi). TV geçişi ayrıdır.
+  Eşya karesini seçerken kutu sayısını `MAX_ITEMS` ile sınırla. Eşitlikte en yüksek güven puanını kullan.
   Kitap ve klavye yalnızca çeldiricidir. Liste ve hazır seçim eşikleri `kinds.py` içinde tür bazındadır.
   Varsayılan 0,35 / 0,50, kitaplık 0,25 / 0,40, koltuk 0,30 / 0,50. TV ünitesi 0,30 ve dolap 0,40
   puanla listeye girer, asla hazır seçilmez. Kitaplık için yalnızca `bookshelf, shelving unit` kullan.
@@ -247,13 +260,15 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
 - Kurulumda rozet konumlarını fotoğrafın ekrandaki boyutuyla hesapla. Onaydan sonra ana ekranda
   ilgili başlığa bir kez odaklan. Taramaları oda başlığında izle, yenilemede görünür odayı yerinde tut.
 - `POST /room-drafts/{id}/confirm` öncesinde veritabanına yazma. `room_setup.py` istemi ve kutuyu
-  taslaktan alır. Eşya kesitleri her yandan %12 paylıdır. Tarama açıksa fotoğrafın özgün baytlarını
-  koru. Onay ve silme aynı taslağı aynı anda kullanamaz. Referans ve tarama işleri bu sırayla
+  taslaktan alır. Eşya kesitlerini fotoğraf veya kareden her yanda %12 payla al. Tarama açıksa özgün
+  dosyaları `observations/` altına kopyala. Video için tek `ObservationSource.video` gözlemi oluştur.
+  Çekim zamanı ve kare oylaması normal video akışından gelir. Onay ve silme aynı taslağı aynı anda
+  kullanamaz. Referans ve tarama işleri bu sırayla
   tek RQ grubunda kuyruğa yazılır. PostgreSQL işlem kilidi sayesinde worker yalnızca commit veya
   rollback sonrasında satırları okur. Hata durumunda yeni dosyaları kaldır ve taslağı koru.
 
 ## Komutlar
-GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **1704 passed**.
+GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **1720 passed**.
 Arayüz testlerini proje kökünde `node --test backend/tests/web.test.mjs` ile de çalıştırabilirsin.
 Node bulunmazsa pytest yalnızca bu adımı atlar.
 
@@ -350,3 +365,4 @@ README.md'deki "Yol haritası" bölümüne bak ve aşama bitince işaretle.
 - [x] **Görev A7** — Fotoğraflardan yerel öneri, canlı oda önizlemesi, kullanıcı onayı ve isteğe bağlı tarama.
 - [x] **Görev A8** — Ölçüme dayalı tür eşikleri, kayıtlı eşyaya referans ekleme ve kurulum sonrası oda takibi.
 - [x] **Görev A9** — TV ünitesini televizyondan bulma, halıyı yataktan ayırma, eşyayı zayıf kanıtla oda değiştirmeme.
+- [x] **Görev A10** — Videonun net ve farklı karelerinden oda kurma, iki çözünürlükte mobilya bulma ve onaydan sonra aynı videoyu tarama.

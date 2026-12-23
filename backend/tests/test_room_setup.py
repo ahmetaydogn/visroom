@@ -1,4 +1,4 @@
-"""Fotoğraftan oda kurulumu. Gerçek sağlayıcı, Redis, GPU veya kalıcı veritabanı kullanılmaz."""
+"""Fotoğraf veya videodan oda kurulumu. Gerçek sağlayıcı, Redis, GPU veya kalıcı veritabanı kullanılmaz."""
 
 import json
 import re
@@ -27,9 +27,9 @@ from app.config import get_settings
 from app.db import get_session
 from app.kinds import ANCHOR_KINDS, ITEM_KINDS, Kind
 from app.medya_temizle import cleanup_media
-from app.models import Anchor, Item, ItemReference, Observation, Room
+from app.models import Anchor, Item, ItemReference, Observation, ObservationSource, Room
 from app.spatial import Box
-from app.worker import discovery, pipeline, vlm
+from app.worker import discovery, pipeline, video, vlm
 from app.worker.discovery import PhotoDetections, select_suggestions
 from app.worker.vision import Detection
 
@@ -89,6 +89,16 @@ def test_items_deduped_then_most_boxes_then_top_three():
     assert discovery.prompt_owners((Kind("A", "bottle, flask", "a"), Kind("B", "thermos, bottle", "b"))) == {
         "bottle": Kind("A", "bottle, flask", "a"), "flask": Kind("A", "bottle, flask", "a"),
     }
+
+
+def test_item_frame_count_stops_at_three_but_furniture_count_does_not():
+    def scene(count, score):
+        return frame(*(det(prompt, score, 50 + i * 160, y) for i in range(count)
+                       for prompt, y in (("bottle", 100), ("chair", 300))))
+
+    chair, *bottles = select_suggestions([scene(5, .4), scene(3, .92), scene(2, .99)])
+    assert chair.photo_index == 2 and chair.seen_count == 5 and chair.seen_photo_index == 0
+    assert [(b.photo_index, b.confidence, b.seen_photo_index) for b in bottles] == [(1, .92, None)] * 3
 
 
 def test_exclusions_and_existing_inventory():
@@ -207,6 +217,21 @@ def ready(api, count=1, data=None):
     return "/room-drafts/" + draft_id
 
 
+VIDEO_BYTES = b"\x00\x00\x00\x18ftypqt  \x00\xffoda"
+
+
+def upload_video(api, name="oda.MOV"):
+    return api.client.post("/room-drafts", files={"video": (name, VIDEO_BYTES, "video/quicktime")}).json()
+
+
+def ready_video(api, monkeypatch):
+    draft = upload_video(api)
+    frames = [Image.new("RGB", (800, 600)) for _ in range(2)]
+    monkeypatch.setattr(discovery, "extract_keyframes", Mock(return_value=frames))
+    discovery.discover_room(draft["id"])
+    return "/room-drafts/" + draft["id"]
+
+
 def request_body():
     return {"room_name": "Çalışma odası", "anchors": [{"key": "shelf-1", "name": "Kitaplık", "shelf_levels": 4}],
             "items": [{"key": "bottle-1", "name": "Mavi termos"}, {"key": "cup-1", "name": "Bardak"}]}
@@ -217,12 +242,190 @@ def no_rows(api):
         assert api.db.scalar(select(model)) is None
 
 
+@pytest.mark.parametrize("configured,count", [(12, 10), (5, 5)])
+def test_video_draft_all_frames_then_one_original_video(api, monkeypatch, configured, count):
+    settings = get_settings()
+    settings.video_max_frames = configured
+    settings.video_max_candidates = 45
+    settings.video_sample_fps = 2.5
+    settings.video_min_sharpness_ratio = .7
+    settings.video_min_frame_diff = .11
+    monkeypatch.setattr(main, "_queue_status", lambda: dict(redis_ok=True, queue_visroom=0, queue_voice=0, workers=1))
+    assert api.client.get("/status").json()["video_max_seconds"] == 18
+    extract = Mock()
+    monkeypatch.setattr(discovery, "extract_keyframes", extract)
+    draft = upload_video(api, "blob")
+    extract.assert_not_called()
+    files = drafts.DraftFiles(api.root, draft["id"])
+    path = "/room-drafts/" + files.id
+    raw = files.file(files.load().video)
+    assert raw.suffix == ".mov" and raw.read_bytes() == VIDEO_BYTES
+    assert draft["video"] is True and draft["status"] == "queued" and draft["photos"] == []
+    assert api.client.get(path + "/photos/0").status_code == 404
+    assert raw.name not in json.dumps(draft) and "filename" not in draft
+    opened = []
+
+    def frames():
+        for i in range(count):
+            api.lock.assert_not_called()
+            assert api.client.get(path).json()["photos"] == []
+            if opened:
+                with pytest.raises(ValueError):
+                    opened[-1].getpixel((0, 0))
+            opened.append(Image.new("RGB", (800, 600), "red" if i == count - 1 else "blue"))
+            yield opened[-1]
+
+    extract.return_value = frames()
+    seen = []
+
+    def detect(image, prompts, *, imgsz=None):
+        if imgsz:
+            return []
+        seen.append(image.size)
+        return api.vision.detect.return_value if len(seen) == count else []
+
+    api.vision.detect.side_effect = detect
+    discovery.discover_room(files.id)
+    extract.assert_called_once_with(raw, stream=True, fps=2.5, max_candidates=45, max_frames=count,
+                                    min_diff=.11, min_sharpness_ratio=.7)
+    api.lock.assert_called_once()
+    assert seen == [(800, 600)] * count
+    result = api.client.get(path)
+    assert raw.name not in result.text and str(api.root) not in result.text and "filename" not in result.text
+    body = result.json()
+    assert body["status"] == "done" and body["video"] and len(body["photos"]) == count
+    assert [s["photo_index"] for s in body["suggestions"]] == [count - 1] * 3
+    assert api.client.get(body["photos"][-1]["preview_url"]).headers["content-type"] == "image/jpeg"
+    assert api.client.get(body["suggestions"][1]["image_url"]).status_code == 200
+    assert api.client.get(f"{path}/photos/{count}").status_code == 404
+    no_rows(api)
+    result = api.client.post(path + "/confirm", json=request_body())
+    assert result.json()["observation_ids"] == [1]
+    obs, = api.db.scalars(select(Observation))
+    assert obs.source == ObservationSource.video and obs.room_id == 1 and obs.status == "queued"
+    copied = Path(obs.image_path)
+    assert copied.parent == api.root / "observations" and copied.suffix == ".mov"
+    assert copied.read_bytes() == VIDEO_BYTES and not files.directory.exists()
+    with Image.open(api.db.get(ItemReference, 1).image_path) as crop:
+        assert crop.size == (124, 124) and crop.getpixel((1, 1))[0] > 250
+    batch = api.queue.enqueue_many.call_args.args[0]
+    assert [(name.split(".")[-1], args[0]) for name, args in batch] == [
+        ("embed_reference", 1), ("embed_reference", 2), ("process_observation", 1)]
+    assert len({args[1] for _, args in batch}) == 1
+
+
+def test_video_existing_room_scan_off_and_stream_cleanup(api, monkeypatch):
+    api.db.add(Room(name="Salon"))
+    api.db.commit()
+    draft = api.client.post("/room-drafts", data={"room_id": 1},
+                            files={"video": ("oda.m4v", VIDEO_BYTES, "video/x-m4v")}).json()
+    folders, opened = [], []
+
+    def run(cmd, **kwargs):
+        dest = Path(cmd[-1]).parent
+        folders.append(dest)
+        for i, color in enumerate(("black", "white", "gray")):
+            Image.new("RGB", (800, 600), color).save(dest / f"frame_{i:04d}.jpg")
+        return SimpleNamespace(returncode=0)
+
+    def open_image(path):
+        if opened:
+            with pytest.raises(ValueError):
+                opened[-1].getpixel((0, 0))
+        opened.append(Image.new("RGB", (800, 600)))
+        return opened[-1]
+
+    monkeypatch.setattr(video.subprocess, "run", run)
+    monkeypatch.setattr(video, "open_image", open_image)
+    discovery.discover_room(draft["id"])
+    assert len(opened) == 3 and not folders[0].exists()
+    response = api.client.post("/room-drafts/" + draft["id"] + "/confirm", json={
+        "room_id": 1, "items": [{"key": "cup-1", "name": "Kupa"}], "scan": False,
+    })
+    assert response.json()["reference_ids"] == [1] and response.json()["observation_ids"] == []
+    assert not (api.root / "observations").exists() and not list((api.root / "setup").iterdir())
+
+
+def test_draft_photo_limits_and_video_filenames():
+    photo = drafts.Photo(filename="a" * 32 + ".jpg", width=100, height=120)
+    for suffix in main.ALLOWED_VIDEO_SUFFIXES:
+        name = "b" * 32 + suffix
+        assert drafts.Draft(video=name).photos == []
+        assert len(drafts.Draft(video=name, photos=[photo] * 10, status="done").photos) == 10
+    name = "b" * 32 + ".mp4"
+    for fields in [
+        {"photos": []}, {"photos": [photo] * 4}, {"video": name, "photos": [photo] * 11},
+        {"video": name, "status": "done"}, {"video": "../" + name}, {"video": "b" * 32 + ".jpg"},
+    ]:
+        with pytest.raises(ValueError):
+            drafts.Draft(**fields)
+
+
+def test_video_draft_invalid_uploads_and_queue_error(api):
+    get_settings().video_max_upload_bytes = len(VIDEO_BYTES)
+    clip = ("video", ("oda.mp4", VIDEO_BYTES, "video/mp4"))
+    for files in [[], [clip, clip], [clip, ("images", ("oda.jpg", jpeg(), "image/jpeg"))],
+                  [("video", ("x.jpg", b"x", "video/mp4"))], [("video", ("x.mp4", b"", "video/mp4"))],
+                  [("video", ("blob", b"x", "audio/webm"))], [("images", clip[1])]]:
+        assert api.client.post("/room-drafts", files=files).status_code == 400
+    assert api.client.post("/room-drafts", files={"video": ("x.mkv", VIDEO_BYTES + b"x")}).status_code == 413
+    api.queue.enqueue.assert_not_called()
+    api.queue.enqueue.side_effect = RedisError("test")
+    assert api.client.post("/room-drafts", files=[clip]).status_code == 503
+    assert not list((api.root / "setup").iterdir())
+    no_rows(api)
+
+
+@pytest.mark.parametrize("failure", ["empty", "corrupt", "write", "cancel", "busy_file"])
+def test_bad_video_and_cancel_during_extraction(api, monkeypatch, failure):
+    draft_id = upload_video(api)["id"]
+    files = drafts.DraftFiles(api.root, draft_id)
+    path = "/room-drafts/" + draft_id
+    raw = files.load().video
+    closed = []
+
+    def frames(*args, **kwargs):
+        try:
+            assert api.client.get(path).json()["status"] == "processing"
+            if failure == "empty":
+                return
+            yield Image.new("RGB", (100, 120))
+            assert len(list(files.directory.glob("*.jpg"))) == 1
+            if failure == "corrupt":
+                raise RuntimeError(f"Okunamadı {files.file(raw)}")
+            if failure == "busy_file":
+                monkeypatch.setattr(drafts.DraftFiles, "discard", Mock(side_effect=PermissionError()))
+            if failure in ("cancel", "busy_file"):
+                assert api.client.delete(path).status_code == 200
+            if failure == "write":
+                monkeypatch.setattr(Image.Image, "save", Mock(side_effect=OSError()))
+            yield Image.new("RGB", (100, 120))
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(discovery, "extract_keyframes", frames)
+    discovery.discover_room(draft_id)
+    assert closed == [True] and not list(files.directory.glob("*.jpg"))
+    if failure in ("cancel", "busy_file"):
+        assert files.directory.exists() == (failure == "busy_file")
+        assert api.client.get(path).status_code == 404
+        assert not list(files.directory.glob("*.tmp"))
+    else:
+        failed = api.client.get(path).json()
+        assert failed["status"] == "failed" and failed["photos"] == [] and failed["video"]
+        assert "okunabilir kare" in failed["error"] and raw not in failed["error"]
+        assert files.file(raw).read_bytes() == VIDEO_BYTES
+    api.lock.assert_not_called()
+    no_rows(api)
+
+
 def test_lifecycle_local_only_original_scale_and_exif(api):
     response = upload(api, 2, {"room_name": "Çalışma odası"})
     assert response.status_code == 200, response.text
     draft = response.json()
     assert re.fullmatch("[a-f0-9]{32}", draft["id"])
     assert draft["status"] == "queued" and not draft["stalled"] and not draft["suggestions"]
+    assert draft["video"] is False
     assert draft["room_name"] == "Çalışma odası"
     assert str(api.root) not in response.text and "filename" not in response.text
     photo = draft["photos"][0]
@@ -235,15 +438,17 @@ def test_lifecycle_local_only_original_scale_and_exif(api):
 
     def inspect(image, prompts, *, imgsz=None):
         assert image.size == (800, 600)
-        # Önce bütün türler, sonra TV ünitesini bulan düşük çözünürlüklü geçiş.
-        assert "tv" in prompts if imgsz == 640 else set(prompts) == set(discovery.PROMPTS)
+        if imgsz is None:
+            assert prompts == discovery.PROMPTS
+        elif "tv" not in prompts:
+            assert set(prompts) == set(discovery.ANCHORS) | {"carpet", "rug"}
         passes.append(imgsz)
         assert api.client.get(path).json()["status"] == "processing"
         return api.vision.detect.return_value
 
     api.vision.detect.side_effect = inspect
     discovery.discover_room(draft["id"])
-    assert passes == [None, 640] * 2
+    assert passes == [None, 640, 640] * 2
     api.lock.assert_called_once()
     api.unload.assert_called_once()
     api.vision.unload.assert_called_once()
@@ -305,12 +510,15 @@ def test_old_draft_keeps_name_confirmation_without_guessing_item_ids(api):
     path = ready(api)
     files = drafts.DraftFiles(api.root, path.split("/")[-1])
     data = files.load().model_dump(mode="json")
+    del data["video"]
     for s in data["suggestions"]:
         del s["matched_prompt"], s["seen_photo_index"]
         s["similar_items"] = [item["name"] for item in s["similar_items"]]
     data["suggestions"][0]["seen_count"] = 2
     files.file("draft.json").write_text(json.dumps(data), encoding="utf-8")
-    suggestions = api.client.get(path).json()["suggestions"]
+    old = api.client.get(path).json()
+    assert old["video"] is False
+    suggestions = old["suggestions"]
     assert suggestions[0]["seen_count"] == 1
     assert not suggestions[1]["similar_items"] and not suggestions[1]["selected"]
     bad = request_body() | {"items": [{"key": "bottle-1", "item_id": 1}]}
@@ -435,9 +643,10 @@ def test_server_owns_prompt_and_box_and_room_conflict(api):
     assert api.client.get(path).status_code == 200
 
 
+@pytest.mark.parametrize("from_video", [False, True])
 @pytest.mark.parametrize("failure", ["commit", "queue", "crop", "copy"])
-def test_failure_leaves_nothing_and_allows_retry(api, monkeypatch, failure):
-    path = ready(api)
+def test_failure_leaves_nothing_and_allows_retry(api, monkeypatch, failure, from_video):
+    path = ready_video(api, monkeypatch) if from_video else ready(api)
     before = {p: p.read_bytes() for p in api.root.rglob("*") if p.is_file()}
     with monkeypatch.context() as patch:
         if failure == "queue":
@@ -633,7 +842,30 @@ def test_trial_has_no_db_or_draft_and_blocks_holdout(api, tmp_path, monkeypatch)
     (tmp_path / "_DOKUNMA.txt").touch()
     with pytest.raises(ValueError, match="dokunulmamış"):
         oda_kur_dene.scan_folder(folder)
-    assert [call.kwargs for call in api.vision.detect.call_args_list] == [{}, {"imgsz": 640}]  # ikinci fotoğrafa geçmedi
+    assert [call.kwargs for call in api.vision.detect.call_args_list] == [{}, {"imgsz": 640}, {"imgsz": 640}]
+
+
+def test_furniture_pass_merges_at_original_scale_without_items_or_rugs(api):
+    get_settings().max_image_side = 1600
+    calls = []
+
+    def detect(image, prompts, *, imgsz=None):
+        calls.append((image.size, imgsz))
+        if imgsz is None:
+            return [det("chair", .65, size=200), det("bed", .32, 600), det("cup", .7, 900), det("sofa", .6, 1100)]
+        if "tv" in prompts:
+            return []
+        assert set(prompts) == set(discovery.ANCHORS) | {"carpet", "rug"}
+        assert set(prompts).isdisjoint(discovery.ITEMS)
+        return [det("chair", .78, 80, 80, 160), det("bed", .56, 480, 80, 80), det("desk", .72, 320, 80, 80),
+                det("rug", .99, 120), det("carpet", .99, 750), det("bottle", .99, 950)]
+
+    api.vision.detect.side_effect = detect
+    rows = api.client.get(ready(api)).json()["suggestions"]
+    assert calls == [((1600, 1200), None), ((1280, 960), 640), ((1280, 960), 640)]
+    assert [(s["type"], s["confidence"], s["seen_count"]) for s in rows] == [
+        ("desk", .72, 1), ("chair", .78, 1), ("bed", .56, 1), ("sofa", .6, 1), ("cup", .7, 1)]
+    assert rows[0]["bbox"] == [400, 100, 500, 200]
 
 
 def test_tv_stand_is_suggested_from_the_tv_above_it(api):
@@ -650,10 +882,10 @@ def test_tv_stand_is_suggested_from_the_tv_above_it(api):
 
 
 @pytest.mark.parametrize("low, kept", [
-    ([det("bed", .3, size=300)], True),
-    ([det("carpet", .6, size=300)], False),  # büyük karede yatak sanılan desenli halı
-    ([det("bed", .9, 500, 400)], False),  # onay aynı yerden gelmeli
-    ([], False),
+    ([det("bed", .3, size=300)], [100, 100, 400, 400]),
+    ([det("carpet", .6, size=300)], None),  # büyük karede yatak sanılan desenli halı
+    ([det("bed", .9, 500, 400)], [500, 400, 600, 500]),  # halı elenir, küçük karedeki gerçek yatak kalır
+    ([], None),
 ])
 def test_bed_must_still_be_a_bed_at_low_resolution(api, low, kept):
     bed, chair = det("bed", .62, size=300), det("chair", .9, 600)
@@ -661,7 +893,10 @@ def test_bed_must_still_be_a_bed_at_low_resolution(api, low, kept):
         [bed, chair] if imgsz is None else [d for d in low if d.prompt in prompts])
     path = "/room-drafts/" + upload(api).json()["id"]
     discovery.discover_room(path.rsplit("/", 1)[1])
-    assert [r["name"] for r in api.client.get(path).json()["suggestions"]] == ["Sandalye"] + ["Yatak"] * kept
+    rows = {r["name"]: r["bbox"] for r in api.client.get(path).json()["suggestions"]}
+    assert rows.pop("Sandalye")
+    # Fotoğraf işlenmeden önce yarıya küçülür, kutular özgün ölçekte döner.
+    assert rows == ({"Yatak": [2 * n for n in kept]} if kept else {})
 
 
 def test_retention_cannot_erase_a_live_draft_photo(api):

@@ -540,6 +540,7 @@ def test_status_counts_and_defaults(home, client, db_session, redis_up):
         "rooms": 1, "anchors": 1, "items": 2, "references": 1, "observations": 3, "sightings": 1,
         "queued_observations": 1, "redis_ok": True, "queue_visroom": 2, "queue_voice": 1, "workers": 1,
         "processing_observations": 0, "max_upload_bytes": 20 * 1024 * 1024, "video_max_upload_bytes": 100 * 1024 * 1024,
+        "video_max_seconds": 30,
         "llm_provider": "ollama", "vlm_provider": "ollama", "vlm_enabled": True, "vlm_missing_items_enabled": False,
         "notebook_specialist_enabled": False, "video_delete_raw_after_process": False, "media_bytes": 0,
     }

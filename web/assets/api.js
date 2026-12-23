@@ -118,15 +118,18 @@ export function checkFile(file, limit, field) {
   if (file.size > limit) throw new Feedback(`Dosya ${bytes(limit)} sınırını aşıyor.`, field);
 }
 
+export function mediaKind(file, field) {
+  const suffix = /\.[^.]+$/.exec(file?.name ?? "")?.[0].toLowerCase();
+  if (videos.split(",").includes(suffix)) return "video";
+  if (photos.split(",").includes(suffix)) return "photo";
+  throw new Feedback("Desteklenen bir fotoğraf veya video seç.", field);
+}
+
 export function scanUpload(file, status, roomId) {
   if (!roomId) throw new Feedback("Taranacak odayı seç.", "room_id");
   const room = requireRoom(roomId);
   if (!file) throw new Feedback("Bir fotoğraf veya video seç.", "media");
-  const suffix = /\.[^.]+$/.exec(file?.name ?? "")?.[0].toLowerCase();
-  const video = videos.split(",").includes(suffix);
-  if (!video && !photos.split(",").includes(suffix)) {
-    throw new Feedback("Desteklenen bir fotoğraf veya video seç.", "media");
-  }
+  const video = mediaKind(file, "media") === "video";
   checkFile(file, video ? status?.video_max_upload_bytes : status?.max_upload_bytes, "media");
   const body = new FormData();
   body.append("room_id", room);

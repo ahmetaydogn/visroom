@@ -120,7 +120,6 @@ def index() -> FileResponse:
 
 
 ALLOWED_UPLOAD_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"})
-ALLOWED_VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"})
 VIDEO_CONTENT_TYPES = {
     "video/mp4": ".mp4",
     "video/quicktime": ".mov",
@@ -129,6 +128,7 @@ VIDEO_CONTENT_TYPES = {
     "video/x-msvideo": ".avi",
     "video/x-m4v": ".m4v",
 }
+ALLOWED_VIDEO_SUFFIXES = frozenset(VIDEO_CONTENT_TYPES.values())
 ALLOWED_AUDIO_SUFFIXES = frozenset({".wav", ".mp3", ".m4a", ".ogg", ".webm", ".flac", ".opus", ".aac", ".mp4"})
 AUDIO_CONTENT_TYPES = {
     "audio/webm": ".webm",
@@ -180,6 +180,13 @@ def _save_upload(
         path.unlink(missing_ok=True)
         raise
     return str(path)
+
+
+def _save_video(video: UploadFile, folder: str) -> str:
+    return _save_upload(
+        video, folder, ALLOWED_VIDEO_SUFFIXES, VIDEO_CONTENT_TYPES,
+        max_bytes=get_settings().video_max_upload_bytes,
+    )
 
 
 @contextmanager
@@ -284,6 +291,7 @@ def system_status(request: Request):
         vlm_enabled=s.vlm_enabled, vlm_missing_items_enabled=s.vlm_missing_items_enabled,
         notebook_specialist_enabled=bool(s.notebook_specialist_weights.strip()),
         max_upload_bytes=MAX_UPLOAD_BYTES, video_max_upload_bytes=s.video_max_upload_bytes,
+        video_max_seconds=s.video_max_candidates / s.video_sample_fps if s.video_sample_fps > 0 else 0,
         video_delete_raw_after_process=s.video_delete_raw_after_process, media_bytes=_media_bytes(s.media_dir),
     )
 
@@ -299,11 +307,15 @@ def _commit_change(db: Session, conflict: str = "kayıt başka bir işlemle çak
 
 @app.post("/room-drafts")
 def create_room_draft(
-    images: list[UploadFile] = File(...), room_id: int | None = Form(None),
+    images: list[UploadFile] | None = File(None), video: list[UploadFile] | None = File(None),
+    room_id: int | None = Form(None),
     room_name: Annotated[Name | None, Form()] = None, db: Session = Depends(get_session),
 ):
-    if not 1 <= len(images) <= 3:
-        raise HTTPException(400, "Bir ile üç arasında fotoğraf seç.")
+    # Tekil UploadFile aynı alan birkaç kez gönderildiğinde yalnızca son dosyayı görür.
+    if bool(images) == bool(video) or len(images or ()) > 3 or len(video or ()) > 1:
+        raise HTTPException(400, "1–3 fotoğraf veya tek bir video seç.")
+    if video and video[0].size == 0:
+        raise HTTPException(400, "Video dosyası boş.")
     if room_id is not None:
         room = db.get(Room, room_id)
         if room is None:
@@ -318,11 +330,12 @@ def create_room_draft(
         raise HTTPException(500, "Taslak klasörü açılamadı.") from None
     try:
         photos = []
-        for image in images:
+        for image in images or ():
             path = Path(_save_upload(image, str(files.directory)))
             width, height = photo_size(files.file(path.name))
             photos.append(Photo(filename=path.name, width=width, height=height))
-        draft = Draft(room_id=room_id, room_name=room_name, photos=photos)
+        filename = Path(_save_video(video[0], str(files.directory))).name if video else None
+        draft = Draft(room_id=room_id, room_name=room_name, photos=photos, video=filename)
         files.save(draft)
         try:
             jobs.enqueue_discovery(files.id)
@@ -799,10 +812,7 @@ def upload_photo(room_id: int = Form(...), image: UploadFile = File(...), db: Se
 def upload_video(room_id: int = Form(...), video: UploadFile = File(...), db: Session = Depends(get_session)):
     if not db.get(Room, room_id):
         raise HTTPException(404, "oda yok")
-    path = _save_upload(
-        video, "observations", ALLOWED_VIDEO_SUFFIXES, VIDEO_CONTENT_TYPES,
-        max_bytes=get_settings().video_max_upload_bytes,
-    )
+    path = _save_video(video, "observations")
     return _queue_observation(db, room_id, ObservationSource.video, path)
 
 

@@ -18,6 +18,7 @@ log = logging.getLogger(__name__)
 LIFETIME = timedelta(hours=24)
 STALL_AFTER = timedelta(minutes=30)
 DRAFT_ID = re.compile(r"[0-9a-f]{32}")
+MAX_VIDEO_FRAMES = 10  # Arayüz önizleme yolunda tek basamaklı kare numarası kabul eder.
 
 
 class Photo(BaseModel):
@@ -64,9 +65,18 @@ class Draft(BaseModel):
     room_id: int | None = None
     room_name: str | None = None
     status: Literal["queued", "processing", "done", "failed"] = "queued"
-    photos: list[Photo] = Field(min_length=1, max_length=3)
+    video: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}\.(mp4|mov|webm|mkv|avi|m4v)$")
+    photos: list[Photo] = Field(default_factory=list, max_length=MAX_VIDEO_FRAMES)
     suggestions: list[Suggestion] = Field(default_factory=list)
     error: str | None = None
+
+    @model_validator(mode="after")
+    def check_photos(self):
+        if self.video is None and not 1 <= len(self.photos) <= 3:
+            raise ValueError("Fotoğraf taslağında 1–3 fotoğraf olmalı.")
+        if self.video and self.status == "done" and not self.photos:
+            raise ValueError("Tamamlanan video taslağında en az bir kare olmalı.")
+        return self
 
 
 class DraftBusy(Exception):
@@ -98,14 +108,17 @@ class DraftFiles:
         except ValidationError:
             raise FileNotFoundError from None
 
-    def save(self, draft: Draft) -> None:
+    def save(self, draft: Draft, *, update: bool = False) -> None:
         # Silinmiş taslağı worker yeniden oluşturamaz. Okuyucu ya eski ya yeni JSON'u görür.
         self._check()
         temp = self.directory / f"{uuid.uuid4().hex}.tmp"
         try:
             with temp.open("x", encoding="utf-8") as stream:
                 stream.write(draft.model_dump_json())
-            os.replace(temp, self.directory / "draft.json")
+            # Windows'ta açık video klasörün silinmesini geciktirebilir. İptalde
+            # kaldırılan JSON'u worker bu klasörde yeniden oluşturmamalı.
+            target = self.file("draft.json") if update else self.directory / "draft.json"
+            os.replace(temp, target)
         finally:
             temp.unlink(missing_ok=True)
 
@@ -114,7 +127,7 @@ class DraftFiles:
         active = draft.status in ("queued", "processing")
         return {
             "id": self.id, "room_id": draft.room_id, "room_name": draft.room_name,
-            "status": draft.status, "created_at": draft.created_at,
+            "status": draft.status, "created_at": draft.created_at, "video": draft.video is not None,
             "stalled": active and datetime.now(timezone.utc) - draft.created_at > STALL_AFTER,
             "error": mask_local_paths(draft.error, self.root) if draft.error else None,
             "photos": [
@@ -133,7 +146,7 @@ class DraftFiles:
 
     @contextmanager
     def consume(self):
-        """mkdir süreçler arasında atomiktir. Başarısız onayda kilidi kaldır, fotoğrafları bırak."""
+        """mkdir süreçler arasında atomiktir. Başarısız onayda kilidi kaldır, taslak dosyalarını bırak."""
         self._check()
         marker = self.directory / ".busy"
         try:

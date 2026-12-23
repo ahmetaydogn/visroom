@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { drawSetup, focusRoomHeading, locate, roomScene } from "../../web/assets/scene.js";
 import {
   ageLabel, answerSummary, deletionLines, imageAllowed, parseStackTitles, privacy, scanError, scanLabel, scanTitle,
-  time, visualProvider,
+  time, uploadLimits, visualProvider,
 } from "../../web/assets/format.js";
 import {
   anchorKinds, anchorType, groupPlaces, itemKinds, itemType, riserLevels, shelfLevel, windowSlot,
@@ -13,10 +13,10 @@ import {
 import { Feedback, mapErrors, message, poll, removeRecord, request, scanUpload } from "../../web/assets/api.js";
 import { changes } from "../../web/assets/forms.js";
 import { showError, whileDisabled, wait } from "../../web/assets/dom.js";
-import { active, scanRooms, stateLabel } from "../../web/assets/scans.js";
+import { active, scanRooms, scans, stateLabel } from "../../web/assets/scans.js";
 import { resultText } from "../../web/assets/scan.js";
 import {
-  boxGeometry, placeBadges, selectionBody, selectionLabel, setup, setupRoute, validatePhotos,
+  boxGeometry, placeBadges, selectionBody, selectionLabel, setup, setupRoute, validateSetupFiles,
 } from "../../web/assets/setup.js";
 import { front } from "../../web/assets/drawings.js";
 import { sendVoice } from "../../web/assets/voice.js";
@@ -340,26 +340,104 @@ test("Oda taslağı adresi ve yerel fotoğraf yolları sıkı denetlenir", () =>
   for (const bad of ["/" + id + "a", "/../x", "/" + "z".repeat(32), "?room_id=-1", "?room_id=1e6"]) {
     assert.equal(setupRoute("#/odalar/kur" + bad), null);
   }
-  for (const suffix of ["/photos/0", "/photos/2", "/suggestions/tvstand-1/image"]) {
+  for (const suffix of ["/photos/0", "/photos/2", "/photos/3", "/photos/9", "/suggestions/tvstand-1/image"]) {
     assert.equal(imageAllowed(base + suffix), true);
     assert.equal(imageAllowed("/" + base + suffix), false);
     assert.equal(imageAllowed(base + suffix + "?x"), false);
   }
-  for (const suffix of ["/photos/3", "/photos/../0", "/suggestions/../image", "/suggestions/book-4/image"]) {
+  for (const suffix of ["/photos/10", "/photos/00", "/photos/-1", "/photos/../0", "/suggestions/../image",
+    "/suggestions/book-4/image"]) {
     assert.equal(imageAllowed(base + suffix), false);
   }
 });
 
 test("Oda kurulumu 1–3 fotoğrafı ayrı ayrı denetler, özgün kutuyu önizlemeye taşır", () => {
   const photo = new File(["1234"], "oda.HEIC");
-  validatePhotos([photo], 4);
-  validatePhotos([photo, photo, photo], 4);
-  for (const invalid of [[], [photo, photo, photo, photo], [new File(["v"], "v.mp4")], [new File([], "x.jpg")]]) {
-    assert.throws(() => validatePhotos(invalid, 4), Feedback);
+  const status = { max_upload_bytes: 4, video_max_upload_bytes: 5 };
+  assert.equal(validateSetupFiles([photo], status), "images");
+  assert.equal(validateSetupFiles([photo, photo, photo], status), "images");
+  for (const invalid of [[], [photo, photo, photo, photo], [new File(["v"], "v.exe")], [new File([], "x.jpg")]]) {
+    assert.throws(() => validateSetupFiles(invalid, status), Feedback);
   }
-  assert.throws(() => validatePhotos([photo], 3), Feedback);
+  assert.throws(() => validateSetupFiles([photo], { max_upload_bytes: 3 }), Feedback);
   assert.deepEqual(boxGeometry([400, 300, 1200, 900], { width: 1600, height: 1200 }),
     { x: "25%", y: "25%", width: "50%", height: "50%" });
+});
+
+test("Kurulumda video sınırı fotoğraftan bağımsızdır, iki video ve karışık seçim reddedilir", () => {
+  const status = { max_upload_bytes: 3, video_max_upload_bytes: 5 };
+  const photo = new File(["123"], "oda.jpg");
+  for (const suffix of [".MOV", ".mp4", ".webm", ".mkv", ".avi", ".m4v"]) {
+    const clip = new File(["12345"], "oda" + suffix);
+    assert.equal(validateSetupFiles([clip], status), "video");
+    assert.throws(() => validateSetupFiles([clip, photo], status), /birlikte/);
+    assert.throws(() => validateSetupFiles([clip, clip], status), /bir video/);
+    assert.throws(() => validateSetupFiles([clip], null), /sınırı/);
+    assert.throws(() => validateSetupFiles([new File(["123456"], clip.name)], status), /5 B/);
+    assert.throws(() => validateSetupFiles([new File([], clip.name)], status), /Boş/);
+  }
+});
+
+test("Kurulum ve Tara aynı süreyi gösterir, bırakılan video önizlemesiz ve tek dosya olarak gönderilir", async t => {
+  const Element = stubDom(t);
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const status = { max_upload_bytes: 3, video_max_upload_bytes: 5, video_max_seconds: 12.5 };
+  assert.doesNotMatch(uploadLimits(null), /saniye/);
+  const ctx = {
+    id: {}, page: new Element("main"), title: new Element("h1"), signal: controller.signal, status,
+    notice: format => format(status), privacy: () => "", go: path => calls.push(path),
+    api: async (path, body) => {
+      if (!body) return path === "/rooms" ? [{ id: 7, name: "Salon" }] : [];
+      calls.push([path, body]);
+      return { id: "abc" };
+    },
+  };
+  const calls = [];
+  const scanPage = new Element("main");
+  await scans({ ...ctx, page: scanPage, title: new Element("h1") });
+  await setup(ctx);
+  for (const page of [scanPage, ctx.page]) {
+    assert.match(page.textContent, /3 B, video en fazla 5 B\. Odayı yavaşça gez, mobilyalar bütün görünsün\. İlk 12,5 saniye işlenir\./);
+  }
+  assert.equal(ctx.title.textContent, "Fotoğraf veya videodan oda kur");
+  const find = fn => tree(ctx.page).find(fn);
+  const picker = find(n => n.type === "file");
+  assert.ok(picker.multiple && picker.accept.includes(".mp4") && picker.accept.includes(".heic"));
+  const drop = (...files) => picker.parentNode.ondrop({ preventDefault() {}, dataTransfer: { files } });
+  const photo = new File(["123"], "oda.jpg");
+  const clip = new File(["12345"], "oda.MOV");
+  const create = t.mock.method(URL, "createObjectURL", () => "blob:yerel");
+  const revoke = t.mock.method(URL, "revokeObjectURL", () => {});
+  drop(clip);
+  assert.match(ctx.page.textContent, /oda\.MOV · 5 B/);
+  assert.ok(!find(n => ["img", "video"].includes(n.tag)));
+  assert.equal(create.mock.callCount(), 0);
+  drop(photo);
+  assert.match(ctx.page.textContent, /birlikte/);
+  drop(clip);
+  assert.match(ctx.page.textContent, /bir video/);
+  const remove = () => find(n => n.tag === "button" && n.textContent === "Çıkar").onclick();
+  remove();
+  assert.doesNotMatch(ctx.page.textContent, /oda\.MOV/);
+  drop(photo);
+  assert.equal(find(n => n.tag === "img").src, "blob:yerel");
+  drop(clip);
+  assert.match(ctx.page.textContent, /birlikte/);
+  remove();
+  assert.equal(revoke.mock.callCount(), 1);
+  picker.files = [clip];
+  picker.onchange();
+  find(n => n.name === "name").value = " Salon ";
+  const form = find(n => n.tag === "form");
+  form.elements = [];
+  await form.onsubmit({ preventDefault() {} });
+  assert.equal(calls[0][0], "/room-drafts");
+  const body = calls[0][1];
+  assert.deepEqual([...body.keys()], ["room_name", "video"]);
+  assert.equal(body.get("room_name"), "Salon");
+  assert.equal(await body.get("video").text(), "12345");
+  assert.equal(calls[1], "#/odalar/kur/abc");
 });
 
 test("Onayda yalnız seçilen anahtarlar, adlar ve kitaplık rafı gönderilir", () => {
@@ -548,6 +626,59 @@ test("Kurulumda seçim, kutu odağı, adlar ve tarama tercihi yenilemede korunur
   assert.equal(disconnected, 3);
 });
 
+test("Videoda yalnız önerili kareler açılır, ilk öneri ve sekme özgün kare numarasını korur", async t => {
+  const Element = stubDom(t);
+  const controller = new AbortController();
+  const old = { history: globalThis.history, ResizeObserver: globalThis.ResizeObserver };
+  globalThis.history = { replaceState() {} };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  t.after(() => {
+    controller.abort();
+    for (const [key, value] of Object.entries(old)) {
+      if (value === undefined) delete globalThis[key];
+      else globalThis[key] = value;
+    }
+  });
+  const id = "c".repeat(32);
+  const base = "/room-drafts/" + id;
+  for (const indices of [[9, 2], [9, 0, 1, 2, 3, 4, 5, 6, 7, 8]]) {
+    const draft = {
+      id, status: "done", room_name: "Salon", video: true,
+      photos: Array.from({ length: 10 }, (_, i) => ({ width: 600, height: 800, preview_url: base + "/photos/" + i })),
+      suggestions: indices.map((photo_index, i) => {
+        const [name, detector_prompt, type] = anchorKinds[i];
+        return { category: "anchor", type, name, detector_prompt, photo_index, selected: true, similar_items: [],
+          key: type + "-1", image_url: base + "/suggestions/" + type + "-1/image", bbox: [20, 40, 180, 220] };
+      }),
+    };
+    const page = new Element("main");
+    await setup({ id: { draftId: id }, page, title: new Element("h1"), signal: controller.signal,
+      api: async () => draft, privacy: () => new Element("p") });
+    const tabs = tree(page).filter(n => n.tag === "button" && n.textContent.startsWith("Kare "));
+    const sorted = [...indices].sort((a, b) => a - b);
+    assert.deepEqual(tabs.map(n => n.textContent), sorted.map(i => "Kare " + (i + 1)));
+    const visible = () => tree(page).filter(n => n.className === "setup-frame" && !n.hidden)
+      .map(n => tree(n).find(child => child.tag === "img").src);
+    assert.deepEqual(visible(), [base + "/photos/9"]);
+    assert.equal(tabs.at(-1)["aria-pressed"], "true");
+    tabs[0].onclick();
+    assert.deepEqual(visible(), [base + "/photos/" + sorted[0]]);
+    assert.match(page.textContent, /Kurduktan sonra bu videoyu tara/);
+    assert.doesNotMatch(page.textContent, /bu fotoğrafları tara/);
+  }
+});
+
+test("360 pikselde kare sekmeleri beşer düğmelik iki sıraya sığar", () => {
+  const css = readFileSync(new URL("../../web/assets/app.css", import.meta.url), "utf8");
+  const board = [...css.matchAll(/\.setup-board \.group\s*\{([^}]+)\}/g)].map(match => match[1]);
+  assert.match(board[0], /display:\s*grid/);
+  const gap = Number(board[0].match(/gap:\s*([\d.]+)rem/)[1]) * 16;
+  const min = Number(board.at(-1).match(/auto-fit,\s*minmax\(min\(100%,\s*([\d.]+)rem\)/)[1]) * 16;
+  const width = 360 * Number(css.match(/\.wrap \{ width: min\([^,]+, (\d+)%/)[1]) / 100;
+  assert.ok(min >= 44);
+  assert.equal(Math.floor((width + gap) / (min + gap)), 5);
+});
+
 test("Bekleyen taslak işleyiciyi bildirir ve iptal isteği veri yazmadan taslağı kapatır", async t => {
   const Element = stubDom(t);
   const controller = new AbortController();
@@ -560,8 +691,12 @@ test("Bekleyen taslak işleyiciyi bildirir ve iptal isteği veri yazmadan tasla�
   await setup({
     id: { draftId: id }, page, title: new Element("h1"), signal: controller.signal,
     notice: f => f({ redis_ok: true, workers: 0 }), go: route => calls.push(route),
-    api: async (path, body, method = "GET") => { calls.push([path, method]); return { id, status: "queued" }; },
+    api: async (path, body, method = "GET") => {
+      calls.push([path, method]);
+      return { id, status: "queued", video: true, photos: [] };
+    },
   });
+  assert.match(page.textContent, /Videodan en net kareler seçiliyor…/);
   assert.match(page.textContent, /İşleyici çalışmıyor/);
   await tree(page).find(n => n.tag === "button" && n.textContent === "İptal et").onclick();
   assert.deepEqual(calls, [["/room-drafts/" + id, "GET"], ["/room-drafts/" + id, "DELETE"], "#/odalar"]);

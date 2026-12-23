@@ -1,9 +1,10 @@
-import { checkFile, Feedback, message, photos, poll } from "./api.js";
+import { checkFile, Feedback, mediaKind, message, photos, poll, videos } from "./api.js";
 import {
   button, editor, el, field, group, hint, input, link, previewImage, select, status, wait, whileDisabled,
 } from "./dom.js";
 import { nameInput } from "./forms.js";
-import { svg } from "./drawings.js";
+import { bytes, uploadLimits } from "./format.js";
+import { mediaDrawing, svg } from "./drawings.js";
 import { drawSetup } from "./scene.js";
 import { active } from "./scans.js";
 
@@ -28,55 +29,65 @@ function remember(state) {
   }
 }
 
-export function validatePhotos(files, limit) {
-  if (!files.length || files.length > 3) throw new Feedback("1–3 fotoğraf seç.", "images");
-  for (const file of files) {
-    if (!photos.split(",").includes(file.name.match(/\.[^.]+$/)?.[0].toLowerCase())) {
-      throw new Feedback("JPG, PNG, WebP, HEIC veya HEIF fotoğrafı seç.", "images");
-    }
-    checkFile(file, limit, "images");
+export function validateSetupFiles(files, status) {
+  const count = files.filter(file => mediaKind(file, "images") === "video").length;
+  if (count && count !== files.length) {
+    throw new Feedback("Fotoğraf ve videoyu birlikte seçemezsin. 1–3 fotoğraf veya bir video seç.", "images");
   }
+  if (count > 1) throw new Feedback("Yalnızca bir video seçebilirsin.", "images");
+  if (!files.length || files.length > 3) throw new Feedback("1–3 fotoğraf veya bir video seç.", "images");
+  const limit = count ? status?.video_max_upload_bytes : status?.max_upload_bytes;
+  for (const file of files) checkFile(file, limit, "images");
+  return count ? "video" : "images";
 }
 
 function uploader(ctx, room) {
   const name = nameInput(room?.name);
   name.readOnly = !!room;
-  const picker = input("images", "", { type: "file", accept: photos, multiple: true });
-  const drop = field("1–3 fotoğrafı buraya bırak veya dosya seç", picker, true);
+  const picker = input("images", "", { type: "file", accept: photos + "," + videos, multiple: true });
+  const drop = field("1–3 fotoğraf veya bir video seç ya da buraya bırak", picker, true);
   drop.classList.add("drop");
   const previews = el("div", "setup-photos");
   const info = status();
-  drop.append(hint("Birkaç metre geriden çek, mobilyalar bütün görünsün."), previews, info);
+  drop.append(ctx.notice(uploadLimits), previews, info);
   const selected = new Map();
   ctx.signal.addEventListener("abort", () => {
-    for (const url of selected.values()) URL.revokeObjectURL(url);
+    for (const url of selected.values()) if (url) URL.revokeObjectURL(url);
   }, { once: true });
 
   function add(files) {
+    let video;
     try {
-      validatePhotos([...selected.keys(), ...files], ctx.status?.max_upload_bytes);
+      video = validateSetupFiles([...selected.keys(), ...files], ctx.status) === "video";
     } catch (error) {
       info.textContent = message(error);
       return;
     }
     for (const file of files) {
-      const image = el("img");
-      image.alt = "";
-      image.src = URL.createObjectURL(file);
-      selected.set(file, image.src);
-      image.onerror = () => image.replaceWith(hint("Önizleme yüklemeden sonra hazır olacak."));
+      const url = video ? null : URL.createObjectURL(file);
+      selected.set(file, url);
       const remove = button("Çıkar", () => {
-        URL.revokeObjectURL(selected.get(file));
+        if (url) URL.revokeObjectURL(url);
         selected.delete(file);
         tile.remove();
-        info.textContent = `${selected.size} fotoğraf seçildi.`;
+        info.textContent = selected.size ? `${selected.size} fotoğraf seçildi.` : "Seçim kaldırıldı.";
         picker.focus();
       });
-      remove.setAttribute("aria-label", file.name + " fotoğrafını çıkar");
-      const tile = el("div", "", image, el("small", "", file.name), remove);
+      remove.setAttribute("aria-label", file.name + " dosyasını çıkar");
+      const tile = el("div", video ? "setup-video" : "");
+      if (video) {
+        tile.append(el("span", "preview", mediaDrawing("video")), el("small", "", `${file.name} · ${bytes(file.size)}`));
+      } else {
+        const image = el("img");
+        image.alt = "";
+        image.onerror = () => image.replaceWith(hint("Önizleme yüklemeden sonra hazır olacak."));
+        image.src = url;
+        tile.append(image, el("small", "", file.name));
+      }
+      tile.append(remove);
       previews.append(tile);
     }
-    info.textContent = `${selected.size} fotoğraf seçildi.`;
+    info.textContent = video ? "Bir video seçildi." : `${selected.size} fotoğraf seçildi.`;
   }
   picker.onchange = () => {
     if (picker.files.length) add([...picker.files]);
@@ -94,11 +105,11 @@ function uploader(ctx, room) {
   };
   return editor("Önerileri bul", [field("Oda adı", name, true), drop, hint(local)], async output => {
     if (!name.value.trim()) throw new Feedback("Odaya bir ad ver.", "name");
-    validatePhotos([...selected.keys()], ctx.status?.max_upload_bytes);
+    const key = validateSetupFiles([...selected.keys()], ctx.status);
     const body = new FormData();
     body.append(room ? "room_id" : "room_name", room?.id ?? name.value.trim());
-    for (const file of selected.keys()) body.append("images", file);
-    output.textContent = "Fotoğraflar yükleniyor…";
+    for (const file of selected.keys()) body.append(key, file);
+    output.textContent = key === "video" ? "Video yükleniyor…" : "Fotoğraflar yükleniyor…";
     const draft = await ctx.api("/room-drafts", body);
     ctx.go(`${start}/${draft.id}`);
   });
@@ -158,22 +169,25 @@ function photoBoard(draft, signal) {
     }
   });
   signal.addEventListener("abort", () => observer.disconnect(), { once: true });
-  const frames = draft.photos.map((photo, index) => {
+  const used = new Set(draft.suggestions.map(s => s.photo_index));
+  const frames = [];
+  draft.photos.forEach((photo, index) => {
+    if (!used.has(index)) return;
     const layer = svg("svg", { class: "setup-layer", width: 0, height: 0 });
     const outlines = svg("g", { "aria-hidden": "true" });
     layer.append(outlines);
-    const title = `Fotoğraf ${index + 1}`;
-    const image = previewImage(photo.preview_url, title, hint("Fotoğraf yüklenemedi."));
+    const title = `${draft.video ? "Kare" : "Fotoğraf"} ${index + 1}`;
+    const image = previewImage(photo.preview_url, title, hint("Önizleme yüklenemedi."));
     const frame = el("div", "setup-frame", image, layer);
     const tab = button(title, () => show(index));
-    if (draft.photos.length > 1) tabs.append(tab);
+    if (draft.video || draft.photos.length > 1) tabs.append(tab);
     board.append(frame);
     observer.observe(image);
-    return { layer, outlines, frame, image, tab, marks: [] };
+    frames.push({ index, layer, outlines, frame, image, tab, marks: [] });
   });
 
   function show(index) {
-    frames.forEach(({ frame, tab }, i) => {
+    frames.forEach(({ frame, tab, index: i }) => {
       frame.hidden = index !== i;
       tab.setAttribute("aria-pressed", String(index === i));
     });
@@ -181,7 +195,7 @@ function photoBoard(draft, signal) {
 
   function mark(s, number, row, check) {
     const photo = draft.photos[s.photo_index];
-    const { layer, outlines, marks } = frames[s.photo_index];
+    const { layer, outlines, marks } = frames.find(f => f.index === s.photo_index);
     const geometry = boxGeometry(s.bbox, photo);
     const rect = svg("rect", { ...geometry, class: "outline", rx: 3 });
     const x = (s.bbox[0] + s.bbox[2]) / (2 * photo.width);
@@ -246,7 +260,7 @@ export function selectionLabel({ room_id, anchors, items }) {
   return counts.length ? action + ": " + counts.join(", ") : action;
 }
 
-function choice(s, number, mark, saved) {
+function choice(s, number, mark, saved, video) {
   const check = input("select-" + s.key, "", {
     type: "checkbox", checked: saved?.checked ?? s.selected, autocomplete: "off",
   });
@@ -270,7 +284,8 @@ function choice(s, number, mark, saved) {
   if (s.type === "shelf") fields.append(field("Raf sayısı", levels));
   if (s.seen_count > 1) {
     const kind = s.name === "TV ünitesi" ? s.name : s.name.toLocaleLowerCase("tr");
-    const where = s.seen_photo_index == null ? "Bu fotoğrafta" : `${s.seen_photo_index + 1}. fotoğrafta`;
+    const where = (s.seen_photo_index == null ? "Bu" : `${s.seen_photo_index + 1}.`) +
+      (video ? " karede" : " fotoğrafta");
     fields.append(hint(`${where} ${s.seen_count} ${kind} görünüyor. Şimdilik biri eklenebilir.`));
   }
   const row = el("div", "proposal-row " + s.category, el("label", "pick", check, image), fields);
@@ -300,7 +315,7 @@ function review(ctx, draft, existing, cancel) {
   const room = nameInput(saved?.room ?? draft.room_name);
   room.readOnly = !!draft.room_id;
   const { board, mark } = photoBoard(draft, ctx.signal);
-  const rows = draft.suggestions.map((s, i) => choice(s, i + 1, mark, saved?.choices?.[s.key]));
+  const rows = draft.suggestions.map((s, i) => choice(s, i + 1, mark, saved?.choices?.[s.key], draft.video));
   const list = el("div", "proposal-list");
   for (const category of ["anchor", "item"]) {
     const subset = rows.filter(row => row.category === category);
@@ -318,7 +333,7 @@ function review(ctx, draft, existing, cancel) {
     field("Oda adı", room), hint("Numaraya dokunarak öneriye git. Adları değiştirebilir, istemediklerinin işaretini kaldırabilirsin."),
     el("div", "setup-grid", board, list),
     el("section", "", el("h2", "", "Odan böyle görünecek"), scene),
-    el("label", "pick", scan, "Kurduktan sonra bu fotoğrafları tara"), privacy,
+    el("label", "pick", scan, draft.video ? "Kurduktan sonra bu videoyu tara" : "Kurduktan sonra bu fotoğrafları tara"), privacy,
     group(submit, cancel), output);
 
   function update() {
@@ -381,8 +396,8 @@ export async function setup(ctx) {
   if (!draftId) {
     const room = roomId && (await ctx.api("/rooms")).find(r => r.id === roomId);
     if (roomId && !room) throw new Feedback("Oda bulunamadı.");
-    ctx.title.textContent = room ? "Fotoğraftan ekle" : "Fotoğraftan oda kur";
-    ctx.page.append(link("Geri dön", target(roomId)), ctx.title, hint("1 / 3 · Oda ve fotoğraflar"), uploader(ctx, room));
+    ctx.title.textContent = room ? "Fotoğraf veya videodan ekle" : "Fotoğraf veya videodan oda kur";
+    ctx.page.append(link("Geri dön", target(roomId)), ctx.title, hint("1 / 3 · Oda ve çekim"), uploader(ctx, room));
     return;
   }
   const path = `/room-drafts/${draftId}`;
@@ -396,7 +411,7 @@ export async function setup(ctx) {
       link("Yeni taslak aç", start), link("Odalar", "#/odalar"));
     return;
   }
-  ctx.title.textContent = draft.room_name || "Fotoğraftan oda kur";
+  ctx.title.textContent = draft.room_name || "Fotoğraf veya videodan oda kur";
   const step = status();
   const content = el("div");
   const output = status();
@@ -407,18 +422,19 @@ export async function setup(ctx) {
   }), "quiet");
   ctx.page.append(ctx.title, step, hint(local), content, output);
   function fallback(text) {
-    content.replaceChildren(hint(text), group(link("Başka fotoğraf dene", restart(draft.room_id), "action"),
+    content.replaceChildren(hint(text), group(link("Başka bir çekim dene", restart(draft.room_id), "action"),
       link("Elle ekle", target(draft.room_id)), cancel));
   }
   async function display(next) {
     draft = next;
     if (active(draft)) {
-      step.textContent = draft.status === "queued" ? "2 / 3 · Sırada" : "2 / 3 · Öneriler hazırlanıyor…";
+      step.textContent = draft.video && !draft.photos.length ? "2 / 3 · Videodan en net kareler seçiliyor…" :
+        draft.status === "queued" ? "2 / 3 · Sırada" : "2 / 3 · Öneriler hazırlanıyor…";
       return;
     }
     if (draft.status !== "done") {
       step.textContent = draft.stalled ? "Öneriler 30 dakikadır bekliyor." : "Öneriler hazırlanamadı.";
-      fallback(draft.stalled ? "İşleyiciyi kontrol et." : draft.error || "Başka bir fotoğraf dene.");
+      fallback(draft.stalled ? "İşleyiciyi kontrol et." : draft.error || "Başka bir çekim dene.");
       content.append(button("Durumu yenile", ctx.reload));
       return;
     }
@@ -428,7 +444,7 @@ export async function setup(ctx) {
       return;
     }
     if (!draft.room_id && !draft.suggestions.some(s => s.category === "anchor")) {
-      fallback("Yeni oda için en az bir mobilya gerekiyor. Mobilyaların tamamını gösteren bir fotoğraf dene veya elle ekle.");
+      fallback("Yeni oda için en az bir mobilya gerekiyor. Mobilyaları bütünüyle gösteren bir çekim dene veya elle ekle.");
       return;
     }
     const existing = draft.room_id ? await ctx.api(`/rooms/${draft.room_id}/anchors`) : [];
