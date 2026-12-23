@@ -2,11 +2,13 @@ import { request, message } from "./api.js";
 import { bytes, visualProvider, privacy } from "./format.js";
 import { button, el, link, status } from "./dom.js";
 import { home } from "./home.js";
+import { focusRoomHeading } from "./scene.js";
 import { item } from "./item.js";
 import { scans } from "./scans.js";
 import { scan } from "./scan.js";
 import { rooms } from "./rooms.js";
 import { room } from "./room.js";
+import { setup, setupRoute } from "./setup.js";
 
 const screen = document.getElementById("screen");
 const system = document.getElementById("system");
@@ -14,6 +16,7 @@ const refresh = document.getElementById("refresh");
 const names = { ollama: "yerel", openai_compat: "bulut", off: "kapalı" };
 let current;
 let selectedRoom;
+let pendingRoom;
 
 function displayStatus(ctx, data) {
   ctx.status = data;
@@ -64,6 +67,8 @@ function monitor(ctx) {
 }
 
 function route(hash) {
+  const draft = setupRoute(hash);
+  if (draft) return [setup, "#/odalar", draft];
   const match = /^#\/(esya|tara|odalar)(?:\/([1-9]\d*))?$/.exec(hash);
   if (hash === "#/" || !hash) return [home, "#/"];
   if (!match) return [];
@@ -80,6 +85,8 @@ async function render() {
   current = new AbortController();
   const { signal } = current;
   const [view, tab, id] = route(location.hash);
+  const focusRoom = view === home && pendingRoom;
+  pendingRoom = undefined;
   const page = el("div", "page");
   const title = el("h1");
   title.tabIndex = -1;
@@ -87,7 +94,11 @@ async function render() {
     signal, id, page, title, notices: [], roomId: selectedRoom,
     api: (path, body, method) => request(signal, path, body, method),
     selectRoom(id) { if (!signal.aborted) selectedRoom = Number(id); },
-    go(path) { if (!signal.aborted) location.hash = path; },
+    go(path, { focusRoom } = {}) {
+      if (signal.aborted) return;
+      pendingRoom = focusRoom;
+      location.hash = path;
+    },
     reload() { if (!signal.aborted) render(); },
     notice(format) {
       const node = el("p", "hint");
@@ -118,6 +129,7 @@ async function render() {
   if (signal.aborted) return;
   screen.replaceChildren(page);
   document.title = title.textContent + " · Visroom";
+  if (focusRoom && focusRoomHeading(page, focusRoom)) return;
   window.scrollTo(0, 0);
   title.focus({ preventScroll: true });
 }

@@ -78,8 +78,9 @@ export function answerSummary({ answer, quick, facts, evidences }) {
 export const relations = { on: "Üstünde", under: "Altında", next_to: "Yanında", near: "Yakınında", inside: "İçinde" };
 
 export function imageAllowed(url) {
-  return typeof url === "string" &&
-    /^\/(?:items\/\d+\/references\/\d+\/image|sightings\/\d+\/evidence|observations\/\d+\/image)$/.test(url);
+  return typeof url === "string" && (
+    /^\/(?:items\/\d+\/references\/\d+\/image|sightings\/\d+\/evidence|observations\/\d+\/image)$/.test(url) ||
+    /^\/room-drafts\/[a-f0-9]{32}\/(?:photos\/[0-2]|suggestions\/[a-z]+-[1-3]\/image)$/.test(url));
 }
 
 export function visualProvider(status) {

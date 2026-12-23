@@ -50,6 +50,32 @@ class RoomIn(BaseModel):
     name: Name
 
 
+class SetupAnchor(BaseModel, extra="forbid"):
+    key: str
+    name: Name
+    shelf_levels: ShelfLevels | None = None
+
+
+class SetupItem(BaseModel, extra="forbid"):
+    key: str
+    name: ItemName | None = None
+    item_id: int | None = Field(default=None, gt=0, strict=True)
+
+    @model_validator(mode="after")
+    def one_target(self) -> Self:
+        if len(self.model_fields_set & {"name", "item_id"}) != 1 or (self.name is None and self.item_id is None):
+            raise ValueError("Yeni eşya için ad veya kayıtlı eşya için kimlik gönder.")
+        return self
+
+
+class SetupConfirmation(BaseModel, extra="forbid"):
+    room_name: Name | None = None
+    room_id: int | None = Field(default=None, gt=0)
+    anchors: list[SetupAnchor] = Field(default_factory=list)
+    items: list[SetupItem] = Field(default_factory=list)
+    scan: bool = True
+
+
 # Çıktı şemaları girdi şemalarından türemez: eski kayıtlar okunurken yeni kurallara takılmasın.
 class RoomOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)

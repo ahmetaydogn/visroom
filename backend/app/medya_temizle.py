@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session, load_only
 
 from .config import get_settings
 from .db import SessionLocal
+from .drafts import cleanup_drafts
 from .media import resolve_media_path
 from .models import ACTIVE_STATUSES, ItemReference, Observation, Sighting
 
@@ -34,6 +35,7 @@ class CleanupReport:
     missing_paths: int = 0  # dosyası diskte kalmadığı için boşaltılan kayıt yolları
     orphan_files: int = 0
     orphan_bytes: int = 0
+    drafts: int = 0
 
 
 def _utc(value: datetime) -> datetime:
@@ -58,7 +60,8 @@ def _is_missing(raw_path: str | None, media_dir: str | Path) -> bool:
         path = Path(raw_path).resolve()
     except (OSError, RuntimeError, ValueError):
         return False
-    if not path.is_relative_to(root) or path.is_relative_to(root / "references"):
+    if (not path.is_relative_to(root) or path.is_relative_to(root / "references")
+            or path.is_relative_to(root / "setup")):
         return False
     try:
         path.stat()
@@ -74,6 +77,7 @@ def _clean_expired(
 ) -> None:
     """Aynı dosyayı kullanan bütün kayıtları silme işleminden önce değerlendir."""
     references = (Path(media_dir) / "references").resolve()
+    setup = Path(media_dir).resolve() / "setup"
     protected: set[Path] = set()
     candidates: dict[Path, list[Observation | Sighting]] = defaultdict(list)
     missing: list[Observation | Sighting] = []
@@ -84,7 +88,7 @@ def _clean_expired(
             if row is not None and _is_missing(raw_path, media_dir):
                 missing.append(row)
             return
-        if path.is_relative_to(references):
+        if path.is_relative_to(references) or path.is_relative_to(setup):
             return
         if row is None:
             protected.add(path)
@@ -200,6 +204,7 @@ def cleanup_media(
     """`retention_days` > 0 ise süresi dolan medyayı ve kırık yolları, `clean_orphans` ise sahipsiz dosyaları temizle."""
     report = CleanupReport()
     current = _utc(now or datetime.now(timezone.utc))
+    report.drafts, report.errors = cleanup_drafts(media_dir, now=current, dry_run=dry_run)
     if retention_days > 0:
         _clean_expired(
             session, report, media_dir=media_dir, cutoff=current - timedelta(days=retention_days), dry_run=dry_run,
@@ -227,8 +232,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Dosyalara ve kayıtlara dokunmadan özet göster.")
     args = parser.parse_args(argv)
     if args.days <= 0 and not args.orphans:
-        print("Medya temizliği kapalı. Etkinleştirmek için --days ile pozitif bir gün sayısı veya --orphans verin.")
-        return 0
+        print("Kayıtlı medya temizliği kapalı. Yalnızca 24 saatten eski oda taslakları denetleniyor.")
 
     with SessionLocal() as session:
         report = cleanup_media(
@@ -236,6 +240,8 @@ def main(argv: list[str] | None = None) -> int:
             clean_orphans=args.orphans,
         )
     action = "silinebilir (önizleme)" if args.dry_run else "silindi"
+    if report.drafts:
+        print(f"24 saatten eski {report.drafts} oda taslağı {action}.")
     if args.days > 0:
         print(f"{args.days} günden eski {report.files} dosya ({report.total_bytes} bayt) {action}. "
               f"{report.observations} gözlem, {report.sightings} kanıt, {report.errors} hata.")

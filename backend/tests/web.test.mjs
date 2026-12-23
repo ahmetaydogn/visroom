@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { File } from "node:buffer";
 import { readFileSync } from "node:fs";
-import { locate } from "../../web/assets/scene.js";
+import { drawSetup, focusRoomHeading, locate, roomScene } from "../../web/assets/scene.js";
 import {
   ageLabel, answerSummary, deletionLines, imageAllowed, parseStackTitles, privacy, scanError, scanLabel, scanTitle,
   time, visualProvider,
@@ -15,8 +15,12 @@ import { changes } from "../../web/assets/forms.js";
 import { showError, whileDisabled, wait } from "../../web/assets/dom.js";
 import { active, scanRooms, stateLabel } from "../../web/assets/scans.js";
 import { resultText } from "../../web/assets/scan.js";
+import {
+  boxGeometry, placeBadges, selectionBody, selectionLabel, setup, setupRoute, validatePhotos,
+} from "../../web/assets/setup.js";
+import { front } from "../../web/assets/drawings.js";
 import { sendVoice } from "../../web/assets/voice.js";
-import "../../web/assets/home.js";
+import { followScans, preserveRoom } from "../../web/assets/home.js";
 import { lastPlace } from "../../web/assets/item.js";
 import "../../web/assets/rooms.js";
 import "../../web/assets/room.js";
@@ -37,8 +41,13 @@ test("Türler tam istemle seçilir, eşanlamlılar ve elle giriş korunur", () =
   assert.equal(itemType("unlisted"), "tag");
   assert.equal(anchorType({ detector_prompt: "unlisted" }), "surface");
   assert.equal(anchorType({ detector_prompt: "cabinet", shelf_levels: 4 }), "shelf");
+  assert.equal(anchorType({ detector_prompt: "shelving unit" }), "shelf");
+  assert.equal(anchorType({ detector_prompt: "coffee table" }), "coffeetable");
+  assert.equal(anchorType({ detector_prompt: "media console" }), "tvstand");
+  assert.equal(anchorType({ detector_prompt: "tv cabinet" }), "tvstand");
   for (const [label, expected] of [["Termos", "thermos, bottle, water bottle"], ["Defter", "open notebook"],
-    ["Sehpa", "stool"], ["Komodin", "nightstand, dresser, cabinet"]]) {
+    ["Sehpa", "stool"], ["Orta sehpa", "coffee table"], ["Kitaplık", "bookshelf, shelving unit"],
+    ["Komodin", "nightstand, dresser, cabinet"]]) {
     assert.equal([...itemKinds, ...anchorKinds].find(([name]) => name === label)[1], expected);
   }
 });
@@ -287,17 +296,32 @@ test("Söylediğim oda seçeneğinde ve sesli soruda room_id gönderilmez", asyn
 function stubDom(t) {
   class Element extends EventTarget {
     children = [];
+    dataset = {};
+    classList = {
+      values: new Set(),
+      add(key) { this.values.add(key); },
+      remove(key) { this.values.delete(key); },
+      toggle(key, yes) { if (yes) this.add(key); else this.remove(key); },
+    };
     constructor(tag) { super(); this.tag = tag; }
-    append(...nodes) { this.children.push(...nodes); }
+    append(...nodes) {
+      for (const node of nodes) if (node instanceof Element) node.parentNode = this;
+      this.children.push(...nodes);
+    }
+    remove() { this.parentNode.children = this.parentNode.children.filter(node => node !== this); }
+    prepend(...nodes) { this.children.unshift(...nodes); }
+    replaceChildren(...nodes) { this.children = nodes; }
+    scrollIntoView(options) { this.scrolled = true; this.scrollOptions = options; }
     set textContent(text) { this.children = [text]; }
     get textContent() { return this.children.map(child => child.textContent ?? child).join(""); }
     setAttribute(key, value) { this[key] = value; }
     removeAttribute(key) { delete this[key]; }
-    focus() { this.focused = true; }
+    focus(options) { this.focused = true; this.focusOptions = options; }
   }
   const old = { Node: globalThis.Node, document: globalThis.document };
   globalThis.Node = Element;
-  globalThis.document = { createElement: tag => new Element(tag), createTextNode: () => new Element("text") };
+  globalThis.document = { createElement: tag => new Element(tag), createTextNode: () => new Element("text"),
+    createElementNS: (_, tag) => new Element(tag) };
   t.after(() => {
     for (const [key, value] of Object.entries(old)) {
       if (value === undefined) delete globalThis[key];
@@ -306,6 +330,318 @@ function stubDom(t) {
   });
   return Element;
 }
+
+test("Oda taslağı adresi ve yerel fotoğraf yolları sıkı denetlenir", () => {
+  const id = "af40".repeat(8);
+  const base = "/room-drafts/" + id;
+  assert.equal(setupRoute("#/odalar/kur").roomId, null);
+  assert.equal(setupRoute("#/odalar/kur?room_id=12").roomId, 12);
+  assert.equal(setupRoute("#/odalar/kur/" + id).draftId, id);
+  for (const bad of ["/" + id + "a", "/../x", "/" + "z".repeat(32), "?room_id=-1", "?room_id=1e6"]) {
+    assert.equal(setupRoute("#/odalar/kur" + bad), null);
+  }
+  for (const suffix of ["/photos/0", "/photos/2", "/suggestions/tvstand-1/image"]) {
+    assert.equal(imageAllowed(base + suffix), true);
+    assert.equal(imageAllowed("/" + base + suffix), false);
+    assert.equal(imageAllowed(base + suffix + "?x"), false);
+  }
+  for (const suffix of ["/photos/3", "/photos/../0", "/suggestions/../image", "/suggestions/book-4/image"]) {
+    assert.equal(imageAllowed(base + suffix), false);
+  }
+});
+
+test("Oda kurulumu 1–3 fotoğrafı ayrı ayrı denetler, özgün kutuyu önizlemeye taşır", () => {
+  const photo = new File(["1234"], "oda.HEIC");
+  validatePhotos([photo], 4);
+  validatePhotos([photo, photo, photo], 4);
+  for (const invalid of [[], [photo, photo, photo, photo], [new File(["v"], "v.mp4")], [new File([], "x.jpg")]]) {
+    assert.throws(() => validatePhotos(invalid, 4), Feedback);
+  }
+  assert.throws(() => validatePhotos([photo], 3), Feedback);
+  assert.deepEqual(boxGeometry([400, 300, 1200, 900], { width: 1600, height: 1200 }),
+    { x: "25%", y: "25%", width: "50%", height: "50%" });
+});
+
+test("Onayda yalnız seçilen anahtarlar, adlar ve kitaplık rafı gönderilir", () => {
+  const shelf = { category: "anchor", type: "shelf", key: "shelf-1", detector_prompt: "bookshelf", bbox: [1, 2, 3, 4] };
+  const item = { category: "item", type: "cup", key: "cup-1" };
+  const choices = [
+    { checked: true, name: " Raf ", levels: "5", suggestion: shelf },
+    { checked: false, name: "X", suggestion: item },
+    { checked: true, name: "Kupa", suggestion: item, levels: 3 },
+  ];
+  assert.deepEqual(selectionBody(null, " Salon ", false, choices), {
+    room_name: "Salon", anchors: [{ key: "shelf-1", name: "Raf", shelf_levels: 5 }],
+    items: [{ key: "cup-1", name: "Kupa" }], scan: false,
+  });
+  assert.deepEqual(selectionBody(4, "Salon", true, []), { room_id: 4, anchors: [], items: [], scan: true });
+});
+
+test("Kayıtlı eşya kesitleri ayrı sayılır, boş gruplar düğmede gösterilmez", () => {
+  const items = [1, 2, 3].map(i => ({
+    suggestion: { key: "cup-" + i, category: "item" }, checked: true, name: "Kupa", itemId: i < 3 ? 7 : null,
+  }));
+  const body = selectionBody(null, "Oda", true, items);
+  assert.deepEqual(body.items, [{ key: "cup-1", item_id: 7 }, { key: "cup-2", item_id: 7 },
+    { key: "cup-3", name: "Kupa" }]);
+  assert.equal(selectionLabel({ ...body, anchors: [{}, {}, {}, {}] }), "Odayı kur: 4 mobilya, 1 yeni eşya, 2 referans");
+  assert.equal(selectionLabel(selectionBody(5, "", false, items.slice(0, 2))), "Odaya ekle: 2 referans");
+  assert.equal(selectionLabel(selectionBody(5, "", true, [])), "Odaya ekle");
+});
+
+test("Rozetler kenarda ve aynı noktada da ayrılır, görünmeyen sekme atlanır", () => {
+  const points = Array.from({ length: 14 }, (_, i) => Object.freeze({ x: i < 7 ? 0 : 160, y: 0 }));
+  assert.deepEqual(placeBadges(points, 0, 0), []);
+  assert.deepEqual(placeBadges([], 320, 240), []);
+  for (const [width, height, gap, board = width] of [
+    [320, 240, 44], [176, 176, 44], [100, 110, 24], [88, 176, 44, 320],
+  ]) {
+    const positions = placeBadges(points, width, height, board);
+    assert.deepEqual(positions, placeBadges(points, width, height, board));
+    assert.equal(positions.length, points.length);
+    positions.forEach(({ x, y }, i) => {
+      const left = x + (board - width) / 2;
+      assert.ok(left >= gap / 2 && left <= board - gap / 2 && y >= gap / 2 && y <= height - gap / 2);
+      for (const p of positions.slice(0, i)) assert.ok(Math.max(Math.abs(p.x - x), Math.abs(p.y - y)) >= gap);
+    });
+  }
+});
+
+function tree(node) {
+  return node instanceof Node ? [node, ...node.children.flatMap(tree)] : [];
+}
+
+test("Kurulum çizimi orta sehpayı sehpadan ayırır ve özel eşya adını gösterir", t => {
+  stubDom(t);
+  const anchors = anchorKinds.map(([name, detector_prompt], id) => ({ id, name, detector_prompt }));
+  const scene = drawSetup(anchors, [{ name: "Mavi şişem", detector_prompt: "thermos, bottle, water bottle" }]);
+  const nodes = tree(scene);
+  for (const [name, , type] of anchorKinds) {
+    assert.ok(nodes.some(node => node.className === "furniture " + type));
+    assert.ok(nodes.some(node => node.tag === "h3" && node.textContent.startsWith(name)));
+  }
+  assert.equal(nodes.find(node => node.className === "caption").textContent, "Mavi şişem");
+});
+
+test("Kurulumda seçim, kutu odağı, adlar ve tarama tercihi yenilemede korunur", async t => {
+  const Element = stubDom(t);
+  const controller = new AbortController();
+  let resized, disconnected = 0;
+  const previous = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class {
+    constructor(callback) { resized = callback; }
+    observe() {}
+    disconnect() { disconnected++; }
+  };
+  t.after(() => { if (previous) globalThis.ResizeObserver = previous; else delete globalThis.ResizeObserver; });
+  const old = globalThis.history;
+  globalThis.history = { replaceState(value) { this.state = value; } };
+  t.after(() => { if (old) globalThis.history = old; else delete globalThis.history; });
+  const id = "0".repeat(32);
+  const base = "/room-drafts/" + id;
+  const draft = {
+    id, status: "done", room_name: "Salon",
+    photos: [0, 1].map(i => ({ width: 500, height: 500, preview_url: base + "/photos/" + i })),
+    suggestions: [
+      { category: "anchor", type: "chair", name: "Sandalye", detector_prompt: "chair", seen_count: 2,
+        similar_items: [], selected: true },
+      { category: "item", type: "bottle", name: "Su şişesi", detector_prompt: "bottle", selected: false,
+        similar_items: [{ id: 12, name: "termos", reference_count: 0 }, { id: 15, name: "Matara", reference_count: 2 }] },
+    ].map((s, i) => ({ ...s, key: s.type + "-1", bbox: [50, 50, 270, 270], photo_index: i,
+      image_url: base + "/suggestions/" + s.type + "-1/image" })),
+  };
+  const calls = [];
+  async function render() {
+    const page = new Element("div");
+    await setup({ id: { draftId: id }, page, title: new Element("h1"), signal: controller.signal,
+      api: async (path, body) => {
+        if (!body) {
+          calls.push(path);
+          return draft;
+        }
+        calls.push([path, body]);
+        return { room_id: 7 };
+      },
+      selectRoom: id => calls.push(id), go: (...args) => calls.push(args),
+      privacy: scan => Object.assign(new Element("p"), { textContent: "Gizlilik " + scan }),
+    });
+    return page;
+  }
+  const page = await render();
+  assert.match(page.textContent, /Bu fotoğrafta 2 sandalye görünüyor\. Şimdilik biri eklenebilir\./);
+  assert.match(page.textContent, /“termos” eşyama referans ekle/);
+  assert.match(page.textContent, /Yeni eşya olarak ekle/);
+  assert.match(page.textContent, /0 kayıtlı referans/);
+  assert.match(page.textContent, /Senin mi\?/);
+  assert.match(page.textContent, /Odayı kur: 1 mobilyaİptal/);
+  const form = tree(page).find(n => n.tag === "form");
+  const checkbox = tree(page).find(n => n.name === "select-bottle-1");
+  const row = tree(page).find(n => n.className === "proposal-row item");
+  const marker = tree(page).find(n => n.class === "proposal item");
+  const frame = tree(page).filter(n => n.className === "setup-frame")[1];
+  const image = tree(frame).find(n => n.tag === "img");
+  const layer = tree(frame).find(n => n.class === "setup-layer");
+  resized([{ target: image, contentRect: { width: 400, height: 400 } }]);
+  assert.deepEqual([layer.width, layer.height], [400, 400]);
+  assert.equal(tree(marker).find(n => n.tag === "circle").r, 11);
+  const touch = tree(marker).find(n => n.tag === "rect");
+  assert.ok(touch.width >= 44 && touch.height >= 44);
+  const line = tree(frame).find(n => n.tag === "line");
+  assert.equal(marker.transform, `translate(${line.x2} ${line.y2})`);
+  const before = marker.transform;
+  resized([{ target: image, contentRect: { width: 200, height: 200 } }]);
+  assert.deepEqual([layer.width, layer.height], [200, 200]);
+  assert.notEqual(marker.transform, before);
+  assert.ok(marker.classList.values.has("muted"));
+  marker.onkeydown({ key: "Enter", preventDefault() {} });
+  assert.ok(row.scrolled && checkbox.focused);
+  row.dispatchEvent(new Event("focusin"));
+  assert.ok(marker.classList.values.has("highlight"));
+  assert.deepEqual(tree(page).filter(n => n.className === "setup-frame").map(n => n.hidden), [true, false]);
+  checkbox.checked = true;
+  tree(form).find(n => n.name === "scan").checked = false;
+  const name = tree(row).find(n => n.type === "text");
+  const target = tree(row).find(n => n.tag === "select");
+  assert.equal(target.value, "12");
+  form.oninput();
+  assert.ok(name.disabled && name.parentNode.hidden);
+  assert.equal(target.name, "items.0.item_id");
+  assert.match(page.textContent, /Odayı kur: 1 mobilya, 1 referans/);
+  assert.match(page.textContent, /Yeri henüz bilinmeyen eşyalartermos/);
+  target.value = "15";
+  form.oninput();
+  const withReference = await render();
+  assert.equal(tree(withReference).find(n => n.tag === "select").value, "15");
+  assert.match(withReference.textContent, /2 kayıtlı referans/);
+  assert.match(withReference.textContent, /Yeri henüz bilinmeyen eşyalarMatara/);
+  target.value = "";
+  form.oninput();
+  assert.ok(!name.disabled && !name.parentNode.hidden);
+  name.value = "Kırmızı termos";
+  form.oninput();
+  assert.match(page.textContent, /Odayı kur: 1 mobilya, 1 yeni eşya/);
+  assert.match(page.textContent, /Yeri henüz bilinmeyen eşyalarKırmızı termos/);
+  assert.ok(!marker.classList.values.has("muted"));
+  const restored = await render();
+  assert.ok(tree(restored).find(n => n.name === "select-bottle-1").checked);
+  assert.equal(tree(restored).find(n => n.name === "scan").checked, false);
+  assert.match(restored.textContent, /Kırmızı termos/);
+  assert.deepEqual(calls, [base, base, base]);
+  const restoredForm = tree(restored).find(n => n.tag === "form");
+  restoredForm.elements = [];
+  let prevented = false;
+  restoredForm.onkeydown({ key: "Enter", target: { tagName: "INPUT" }, preventDefault() { prevented = true; } });
+  assert.ok(prevented);
+  await restoredForm.onsubmit({ preventDefault() {}, submitter: null });
+  assert.deepEqual(calls, [base, base, base]);
+  const submitter = tree(restoredForm).find(n => n.tag === "button" && n.className === "primary");
+  await restoredForm.onsubmit({ preventDefault() {}, submitter });
+  assert.deepEqual(calls.slice(3), [[base + "/confirm", {
+    room_name: "Salon", anchors: [{ key: "chair-1", name: "Sandalye" }],
+    items: [{ key: "bottle-1", name: "Kırmızı termos" }], scan: false,
+  }], 7, ["#/", { focusRoom: 7 }]]);
+  assert.equal(history.state, null);
+  assert.notEqual(front("wardrobe").height, front("tvstand").height);
+  assert.notEqual(front("wardrobe").height, front("surface").height);
+  assert.ok(front("coffeetable").height < front("desk").height);
+  controller.abort();
+  assert.equal(disconnected, 3);
+});
+
+test("Bekleyen taslak işleyiciyi bildirir ve iptal isteği veri yazmadan taslağı kapatır", async t => {
+  const Element = stubDom(t);
+  const controller = new AbortController();
+  const id = "1".repeat(32);
+  const page = new Element("div");
+  const calls = [];
+  const old = globalThis.history;
+  globalThis.history = { replaceState() {} };
+  t.after(() => { controller.abort(); if (old) globalThis.history = old; else delete globalThis.history; });
+  await setup({
+    id: { draftId: id }, page, title: new Element("h1"), signal: controller.signal,
+    notice: f => f({ redis_ok: true, workers: 0 }), go: route => calls.push(route),
+    api: async (path, body, method = "GET") => { calls.push([path, method]); return { id, status: "queued" }; },
+  });
+  assert.match(page.textContent, /İşleyici çalışmıyor/);
+  await tree(page).find(n => n.tag === "button" && n.textContent === "İptal et").onclick();
+  assert.deepEqual(calls, [["/room-drafts/" + id, "GET"], ["/room-drafts/" + id, "DELETE"], "#/odalar"]);
+});
+
+test("Tarama kendi odasında kalır, çizim değişince başlık ve odağı korunur", async t => {
+  stubDom(t);
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const timers = [];
+  t.mock.method(globalThis, "setTimeout", callback => timers.push(callback));
+  let scene = 0, system = 0;
+  const calls = [];
+  const scans = rooms.map(({ id, name }) => ({ id, room_id: id, room_name: name, status: "queued" }));
+  const lists = followScans({
+    signal: controller.signal, refresh() { system++; },
+    async api(path) {
+      calls.push(path);
+      return { status: calls.length === 2 ? "processing" : "done" };
+    },
+  }, scans, (active, render) => {
+    render();
+    update([]);
+    assert.equal(active, scene === 0);
+    scene++;
+  });
+  const { root, update } = roomScene(rooms, [], lists);
+  update([]);
+  const heading = tree(root).find(n => n.id === "scene-room-2");
+  root.querySelector = selector => tree(root).find(n => "#" + n.id === selector);
+  assert.equal(focusRoomHeading(root, 99), false);
+  assert.equal(focusRoomHeading(root, 2), true);
+  assert.equal(heading.tabIndex, -1);
+  assert.deepEqual(heading.scrollOptions, { block: "start", behavior: "instant" });
+  assert.deepEqual(heading.focusOptions, { preventScroll: true });
+  assert.ok(!tree(root).find(n => n.id === "scene-room-1").focused);
+  assert.match(root.children[0].textContent, /Tarama 1 Sırada/);
+  assert.match(root.children[1].textContent, /Tarama 2 Sırada/);
+  assert.doesNotMatch(root.children[1].textContent, /Tarama 1/);
+  timers.shift()();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(root.children[1].textContent, /Tarama 2 Taranıyor/);
+  assert.doesNotMatch(root.textContent, /Tarama 1/);
+  timers.shift()();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ["/observations/1", "/observations/2", "/observations/2"]);
+  assert.deepEqual([scene, system, timers.length], [2, 2, 0]);
+  assert.doesNotMatch(root.textContent, /Tarama/);
+  assert.ok(tree(root).includes(heading) && heading.focused);
+});
+
+test("Görünür odanın yeri kadar kaydırılır, ekran dışındaki odaya geri dönülmez", t => {
+  stubDom(t);
+  const previous = globalThis.window;
+  const calls = [];
+  globalThis.window = { innerHeight: 600, scrollBy: arg => calls.push(arg) };
+  t.after(() => { if (previous) globalThis.window = previous; else delete globalThis.window; });
+  const node = (top, focused) => ({
+    top, contains: () => focused, getBoundingClientRect() { return { top: this.top, bottom: this.top + 400 }; },
+  });
+  const first = node(-200, false), second = node(200, true);
+  const scene = { querySelectorAll: () => [first, second] };
+  preserveRoom(scene, () => { second.top += 60; });
+  second.top = 700;
+  preserveRoom(scene, () => { first.top -= 40; second.top += 30; });
+  first.top = -550;
+  preserveRoom(scene, () => { first.top += 20; });
+  assert.deepEqual(calls, [{ top: 60, behavior: "instant" }, { top: -40, behavior: "instant" }]);
+});
+
+test("Kurulum hata yanıtı işaretli satırın alanına bağlanır", async t => {
+  const detail = { field: "items.1.name", message: "Seçtiklerine farklı adlar ver." };
+  t.mock.method(globalThis, "fetch", async () => Response.json({ detail }, { status: 422 }));
+  await assert.rejects(request(new AbortController().signal, "/room-drafts/test/confirm", {}), error => {
+    const { fields, general } = mapErrors(error, new Set(["name", "items.1.name"]));
+    assert.equal(fields.get("items.1.name"), detail.message);
+    assert.equal(general, "");
+    return true;
+  });
+});
 
 test("Tara her ziyarette açık oda seçimi ister, tek oda seçili gelir", t => {
   stubDom(t);

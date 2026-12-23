@@ -24,12 +24,15 @@ export const itemKinds = [
 
 export const anchorKinds = [
   ["Çalışma masası", "desk, table", "desk", "dining table, computer desk, office desk"],
-  ["Kitaplık", "bookshelf", "shelf", "bookcase, shelf, shelves, book shelf, shelving unit"],
+  ["Kitaplık", "bookshelf, shelving unit", "shelf", "bookcase, shelf, shelves, book shelf"],
   ["Sandalye", "chair", "chair", "office chair, desk chair"],
   ["Yatak", "bed", "bed"],
   ["Koltuk", "sofa, couch", "sofa", "armchair, arm chair"],
-  ["Sehpa", "stool", "stool", "coffee table, side table"],
+  ["Sehpa", "stool", "stool", "side table"],
+  ["Orta sehpa", "coffee table", "coffeetable"],
   ["Komodin", "nightstand, dresser, cabinet", "nightstand", "bedside table, night stand"],
+  ["TV ünitesi", "tv stand, tv cabinet", "tvstand", "media console"],
+  ["Dolap", "closet, wardrobe", "wardrobe"],
 ];
 
 export const words = prompt => prompt.toLowerCase().split(",").map(s => s.trim()).filter(Boolean);

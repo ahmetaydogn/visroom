@@ -1,5 +1,5 @@
 import { Feedback, requireRoom, roomCatalog } from "./api.js";
-import { deleteButton, editor, el, field, hint, link, section } from "./dom.js";
+import { deleteButton, editor, el, field, fold, hint, link, section } from "./dom.js";
 import { locationInput, nameInput, roomSelect } from "./forms.js";
 import { parseStackTitles } from "./format.js";
 
@@ -33,7 +33,7 @@ export async function rooms(ctx) {
   ctx.title.textContent = "Odalar";
   ctx.page.append(ctx.title);
   if (!list.length) ctx.page.append(el("h2", "", "İlk odanı ekle"));
-  ctx.page.append(create);
+  ctx.page.append(link("Fotoğraftan oda kur", "#/odalar/kur", "primary action"), fold("Elle ekle", create));
   for (const room of list) {
     ctx.page.append(el("div", "row", link(room.name, `#/odalar/${room.id}`, "grow room-link"),
       hint(room.anchors.length ? `${room.anchors.length} mobilya` : "Mobilya ekle")));

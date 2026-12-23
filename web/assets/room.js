@@ -13,7 +13,8 @@ export async function room(ctx) {
   current.anchors = anchors;
   ctx.title.textContent = current.name;
   const name = nameInput(current.name);
-  ctx.page.append(link("Tüm odalar", "#/odalar"), ctx.title, fold("Oda adını düzenle",
+  ctx.page.append(link("Tüm odalar", "#/odalar"), ctx.title,
+    link("Fotoğraftan ekle", `#/odalar/kur?room_id=${id}`, "primary action"), fold("Oda adını düzenle",
     editor("Kaydet", [field("Oda adı", name)], async () => {
       await ctx.api(`/rooms/${id}`, changes(current, { name: name.value.trim() }), "PATCH");
       ctx.reload();

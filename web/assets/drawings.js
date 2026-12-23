@@ -41,7 +41,7 @@ const shapes = {
   tag: [40, 39, "M3 12L13 2H33Q37 2 37 6V33Q37 37 33 37H7Q3 37 3 33Z", "M33 3L37 6V33Q37 37 33 37H7L4 33H33Z", "M11 11h1"],
 };
 
-function svg(tag, attrs) {
+export function svg(tag, attrs) {
   const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
   for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
   return node;
@@ -126,7 +126,10 @@ export function back(type) {
 }
 
 const fronts = {
+  tvstand: ["M2 2H198V10H2ZM7 10H193V48H7Z", "M61 15H139V43H61ZM8 43H192V48H8Z", "M55 10V43M145 10V43M61 29H139M24 23H38M162 23H176M78 36H120"],
+  wardrobe: ["M5 2H195V12H5ZM10 12H190V172H10Z", "M180 12H190V172H10V163H180Z", "M100 12V163M89 77V98M111 77V98M11 132H180M78 147H89M111 147H122"],
   desk: ["M2 6H198V18H2ZM132 18H187V41H132Z", "M3 13H197V18H3ZM182 19H187V41H182Z", "M148 28H168M2 6L10 1H190L198 6"],
+  coffeetable: ["M2 6L12 1H188L198 6V15H2Z", "M3 7H197V14H3Z", "M2 6H198"],
   stool: ["M3 9Q3 3 16 3H184Q197 3 197 9V17H3Z", "M4 12H196V17H4Z", "M12 8H188"],
   chair: ["M12 6Q12 2 24 2H176Q188 2 188 6V18H12Z", "M13 12H187V17H13Z", "M12 11H188"],
   bed: ["M3 2H197V29H3Z", "M4 20H196V29H4Z", "M3 20H197M52 2V20M60 2V20"],
@@ -136,7 +139,7 @@ const fronts = {
 export function front(type) {
   if (type === "shelf") return drawing(200, 14, "M0 1H200V14H0Z", "M1 9H199V13H1Z", "", true);
   const paths = fronts[type] ?? ["M2 2H198V14H2Z", "M3 9H197V14H3Z", ""];
-  const height = { desk: 43, bed: 31, sofa: 32, nightstand: 72 }[type] ?? 20;
+  const height = { desk: 43, coffeetable: 16, bed: 31, sofa: 32, nightstand: 72, tvstand: 50, wardrobe: 174 }[type] ?? 20;
   return drawing(200, height, ...paths, true);
 }
 

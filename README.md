@@ -6,6 +6,7 @@ Visroom, oda fotoğraflarından ve videolarından eşyaları tanır, konumların
 
 ## Özellikler
 
+- Bir ile üç oda fotoğrafından mobilya ve eşya önerir. Yalnızca kullanıcının onayladığı kayıtları oluşturur.
 - Eşyaları masa, koltuk ve kitaplık gibi sabit nesnelere göre konumlandırır.
 - Referans fotoğraflarıyla kişisel eşyaları aynı türdeki diğer nesnelerden ayırt eder.
 - Kitap sırtlarını okur, raf katını ve kitapların yığındaki sırasını belirler.
@@ -73,7 +74,7 @@ VLM, katalog başlıklarını görmeden raf şeritlerindeki ve yığınlardaki k
 
 Visroom sayfası derleme gerektirmez. FastAPI kabuğu ve tüm CSS ve JavaScript dosyalarını yerelden sunar. Tarayıcı dış kaynaktan dosya yüklemez. Üst çubukta dil ve görsel modellerinin nerede çalıştığını görebilirsin. Ayrıntıları açarsan kuyrukları, işleyicileri ve medya alanını da görürsün.
 
-1. **Odalar** (`#/odalar`) bölümünde ilk odanı ekle. Odayı açıp masa, kitaplık gibi sabit mobilyaları çapa olarak tanımla. Türkçe tür seçtiğinde tespit kelimesi doldurulur. Kitap yığınlarını Odalar sayfasına üstten alta yaz.
+1. **Odalar** (`#/odalar`) bölümünde **Fotoğraftan oda kur** ile başla. **Elle ekle** ile de oda açabilir ve mobilyalarını tanımlayabilirsin. Türkçe tür seçtiğinde tespit kelimesi doldurulur. Kitap yığınlarını Odalar sayfasına üstten alta yaz.
 2. **Eşyalarım** (`#/`) bölümünde **Eşya ekle** ile ad, takma adlar, isteğe bağlı referans fotoğrafı ve ilk konumu kaydet. Bir eşyaya dokunarak geçmişini, en sık görüldüğü yerleri ve referanslarını aç. **Konum bildir** ile oda, çapa, ilişki ve varsa raf seç veya bir cümle yaz.
 3. **Tara** (`#/tara`) bölümünde her odanın yanında mobilya sayısını görürsün. Tek oda varsa seçili gelir. Birden çok odan varsa her ziyarette odayı seç. Düğmedeki oda adını kontrol edip fotoğrafı veya videoyu yükle. Taramayı geçmişten yeniden açabilirsin. Yarıda kalmış işler ayrıca işaretlenir.
 4. **Eşyalarım** sayfasında “Termosum nerede?” veya “Masanın üstünde ne var?” diye sor. Çizimde yeşil köşeler eşyaları, camgöbeği çerçeve çapayı gösterir. Çizim temsilidir. Eşyanın mobilyayla ilişkisi son konum kaydından gelir. En az yedi günlük kayıtların çizimleri yalnızca konturla ve yaş bilgisiyle gösterilir. Hatalı kaydı **Yeri yanlış** ile silebilirsin.
@@ -87,7 +88,60 @@ Elle bildirimde, sesli notta, eşya ve yığın eklerken yalnızca eşyanın şi
 - Birden çok farklı oda belirtirsen API kayıt yapmadan HTTP 422 ve `detail.code="multiple_rooms"` döndürür. Bu kural oda seçmediğin sesli notlarda da geçerlidir. Mesaj odaları cümledeki sırayla listeler ve konum alanında, bu alan yoksa form sonunda görünür. Yeniden gönderme düğmesi çıkmaz.
 - Tek bir oda belirtirsen ve bu oda seçtiğinden farklıysa API kayıt yapmadan HTTP 422 ve `detail.code="room_mismatch"` döndürür. Yanıtta iki odanın da adı ve kimliği bulunur. Oda alanındaki düğmeyle söylediğin odayı seçip tek dokunuşla yeniden gönderebilirsin.
 
+### Fotoğraftan oda kur
+
+1. `#/odalar/kur` ekranında odanın adını yazıp 1–3 fotoğraf seç veya sürükleyip bırak. Birkaç metre geriden çek, mobilyalar bütün görünsün. Mevcut bir oda için oda sayfasındaki **Fotoğraftan ekle** seçeneğini kullan.
+2. **Önerileri bul** ile yerel YOLOE çalışır. Bulma sırasında buluta görüntü gönderilmez. `#/odalar/kur/{taslak}` adresini yenileyerek devam edebilirsin. **İptal et** taslağı ve fotoğraflarını siler.
+3. Camgöbeği kutular mobilyaları, yeşil kutular eşyaları gösterir. Numaraya dokunup ilgili satıra git. Geniş ekranda fotoğraf listenin yanında kalır. Kitaplığın raf sayısını girebilirsin. Yeni oda için en az bir mobilya seç. Her türden bir mobilya ekleyebilirsin. Örneğin aynı sandalye iki fotoğrafta görünürse iki sandalye sayılmaz.
+4. Kayıtlı bir eşyayla ortak tespit kelimesi varsa ilk benzer eşya referans hedefi olarak gelir. **Kesiti kontrol et, doğru eşyayı seç ve satırı işaretle.** Aynı eşyaya birden çok kesit ekleyebilirsin. Ayrı bir eşya için **Yeni eşya olarak ekle** seçeneğini seçip adını yaz. Sayfayı yenilediğinde seçimlerin korunur.
+5. **Odan böyle görünecek** çizimini ve düğmedeki sayıları kontrol et. Düğme yeni eşyaları ve kayıtlı eşyalara eklenecek referansları ayrı sayar. **Kurduktan sonra bu fotoğrafları tara** seçiliyse onaydan sonra normal tarama başlar. Bu aşamada etkin görsel sağlayıcının gizlilik ayarları geçerlidir. Taramayı kapatırsan yalnızca seçtiğin eşyaların referans kesitleri saklanır.
+6. Ana ekran kurduğun odanın başlığına gider. Süren taramaları başlığın yanında izleyebilirsin. Her tarama bittiğinde çizim yenilenir ve o anda baktığın oda yerinde kalır.
+
+Geliştirme fotoğraflarında ölçülen puanlara göre oda kurulumunda şu eşikler uygulanır. Eşiğe eşit puan yeterlidir.
+
+| Tür | Tespit kelimeleri | Listede | Hazır işaretli |
+| --- | --- | ---: | ---: |
+| Kitaplık | `bookshelf, shelving unit` | 0,25 | 0,40 |
+| Koltuk | `sofa, couch` | 0,30 | 0,50 |
+| TV ünitesi | `tv stand, tv cabinet` | 0,30 | Hiçbir zaman |
+| Dolap | `closet, wardrobe` | 0,40 | Hiçbir zaman |
+| Orta sehpa | `coffee table` | 0,35 | 0,50 |
+| Sehpa | `stool` | 0,35 | 0,50 |
+| Diğer türler | `backend/app/kinds.py` | 0,35 | 0,50 |
+
+Kadrajdan taşan mobilyalar hazır işaretlenebilir. Kenardan kesik, fotoğrafın binde birinden küçük veya kayıtlı bir eşyayla ortak kelime taşıyan eşyaları kendin işaretlersin. Termos türünde eşleşen kelime `thermos` ise önerilen ad **Termos**, diğer durumlarda **Su şişesi** olur. Her iki ad için de `thermos, bottle, water bottle` kullanılır.
+
 ## API ile kayıt yönetimi
+
+### Oda taslağı
+
+| İstek | Sonuç |
+| --- | --- |
+| `POST /room-drafts` | Multipart `images` alanında 1–3 fotoğraf, her biri en çok 20 MB. Yeni oda adı taslağa isteğe bağlı `room_name` ile yazılabilir. Mevcut oda için `room_id` verilir. |
+| `GET /room-drafts/{id}` | Durum, oluşturulma zamanı, fotoğrafların özgün boyutları ve öneriler. 30 dakikayı geçen etkin taslakta `stalled=true` döner. |
+| `GET /room-drafts/{id}/photos/{n}` | Sıfırdan başlayan fotoğraf numarasıyla en çok 1280 piksel JPEG önizleme. |
+| `GET /room-drafts/{id}/suggestions/{key}/image` | Önerinin JPEG kesiti. |
+| `POST /room-drafts/{id}/confirm` | Yeni oda için `room_name`, mevcut oda için taslaktaki `room_id` ve seçilen kayıtlar. Yanıt `room_id`, `anchor_ids`, `item_ids`, `reference_ids` ve `observation_ids` içerir. |
+| `DELETE /room-drafts/{id}` | Taslağı ve içindeki fotoğrafları siler. |
+
+Önerinin `matched_prompt` alanı kutuyla eşleşen kelimeyi verir. Mobilyada `seen_count` aynı türün tek fotoğraftaki en yüksek sayısıdır. En güvenli kutu başka bir fotoğraftaysa sayının geldiği kareyi `seen_photo_index` gösterir. `similar_items` ortak kelimesi olan kayıtlı eşyaların `id`, `name` ve `reference_count` değerlerini içerir.
+
+Onayda her eşya satırında `key` ile birlikte yeni eşya için `name` veya kayıtlı eşya için `item_id` gönder. Örnekteki anahtarları ve 12 yerine kullanılacak kimliği kendi taslağından al.
+
+```json
+{
+  "room_name": "Çalışma odası",
+  "anchors": [{"key": "shelf-1", "name": "Kitaplık", "shelf_levels": 4}],
+  "items": [{"key": "bottle-1", "name": "Mavi termos"}, {"key": "headphones-1", "item_id": 12}],
+  "scan": true
+}
+```
+
+Kimlik o önerinin `similar_items` listesinde bulunmalı ve eşya hâlâ kayıtlı olmalıdır. Aynı kimliği farklı önerilerde kullanabilirsin. Listede olmayan kimlik için 422, inceleme sırasında silinen eşya için 409 döner. Yanıtta `item_ids` yalnızca yeni eşyaları, `reference_ids` yeni ve kayıtlı eşyalara eklenen tüm kesitleri içerir.
+
+Öneriler veritabanı dışında tutulur. Tespit kelimesi ve kutu yalnızca taslaktan okunur. Onayda eşya referansları özgün görüntüden her yanda %12 payla kesilir. `scan` varsayılan olarak açıktır. Bu durumda özgün fotoğrafların EXIF çekim zamanı korunur. Önce referansların gömme işleri, ardından taramalar kuyruğa girer. Kayıt veya kuyruk hatasında yeni dosyalar ve satırlar geri alınır. Taslağı yeniden onaylayabilirsin.
+
+Geliştirme fotoğraflarında `python -m app.oda_kur_dene <klasör> [--limit N]` her kareyi ayrı bir oda gibi değerlendirir. Çizimler `oda_kur_gorsel/` altında, öneriler ve tür sayıları `oda_kur_ozet.json` dosyasındadır. Araç veritabanına veya taslaklara yazmaz. Klasörde ya da üst dizinlerde `_DOKUNMA.txt` varsa çalışmaz.
 
 ### Hızlı yanıt ve sistem durumu
 
@@ -242,7 +296,7 @@ Arayüz, işi `GET /observations/{obs_id}` ile izler ve sonuçları `GET /observ
 İki seçenek de varsayılan olarak kapalıdır. `.env` değişikliklerini `docker compose up -d api worker` ile uygulayın.
 
 - `VIDEO_DELETE_RAW_AFTER_PROCESS=true` ise worker, video taramasını başarıyla kaydettikten sonra ham videoyu siler. Fotoğraflar, başarısız taramaların videoları ve JPEG kanıtları bu adımdan etkilenmez.
-- `MEDIA_RETENTION_DAYS=0` elle çalıştırılan temizlik komutunun varsayılan gün sayısıdır. Sıfırda temizlik yapılmaz. `--days` o çalıştırma için ayarı geçersiz kılar.
+- `MEDIA_RETENTION_DAYS=0` kayıtlı gözlem ve kanıtların yaşa göre temizliğini kapatır. `--days` o çalıştırma için ayarı geçersiz kılar. Oda taslaklarının ömrü bağımsızdır. Yeni taslak açılırken ve temizlik komutu çalıştığında `MEDIA_DIR/setup/` altındaki 24 saatten eski taslaklar silinir. `--dry-run` bunları ayrı sayar ve silmez.
 
 Önce silinecek dosya sayısını ve toplam boyutu kontrol edin. İkinci komut 30 günden eski, tamamlanmış veya hatalı gözlemlerin dosyalarını ve artık güncel olmayan eski kanıtları kalıcı olarak siler.
 
@@ -332,7 +386,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`1596 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`1668 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### 3B konum ve H2 defter uzmanı
 
@@ -410,6 +464,10 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 │   ├── alembic.ini           # Alembic yapılandırması
 │   ├── app/
 │   │   ├── main.py           # FastAPI uç noktaları
+│   │   ├── drafts.py         # Geçici oda taslakları ve temizlik
+│   │   ├── kinds.py          # Mobilya ve eşya türleri
+│   │   ├── room_setup.py     # Oda taslağından onaylı kayıtlar
+│   │   ├── oda_kur_dene.py   # Bağımsız öneri denemesi
 │   │   ├── ui_reads.py       # Arayüz listeleri ve sayaçları
 │   │   ├── removal.py        # Bağlı kayıtlar, tarama koruması ve silme sonrası dosya temizliği
 │   │   ├── models.py         # Veritabanı modelleri
@@ -449,4 +507,6 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev A4** — Çekimli konum başlıkları, sayısal raf katı ve video kanıtından önizleme.
 - [x] **Görev A5** — Çok odalı konum kaydı, oda bazında yanıtlar, yığın doğrulaması ve taramada açık oda seçimi.
 - [x] **Görev A6** — Birden çok farklı oda geçen konum cümlelerinde kaydı engelleme.
+- [x] **Görev A7** — Fotoğraflardan yerel öneri, canlı oda önizlemesi, kullanıcı onayı ve isteğe bağlı tarama.
+- [x] **Görev A8** — Ölçüme dayalı tür eşikleri, kayıtlı eşyaya referans ekleme ve kurulum sonrası oda takibi.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

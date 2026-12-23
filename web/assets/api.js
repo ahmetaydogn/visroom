@@ -21,6 +21,9 @@ function responseError(status, detail) {
   if (status === 422 && detail?.code === "multiple_rooms") {
     return new Feedback(detail.message, "text");
   }
+  if ([409, 422].includes(status) && detail?.field && detail.message) {
+    return new Feedback(detail.message, detail.field);
+  }
   if (status === 422 && detail?.code === "room_mismatch") {
     const error = new Feedback(detail.message, "room_id");
     error.retryRoom = detail.spoken_room_id;
@@ -28,6 +31,8 @@ function responseError(status, detail) {
   }
   if (typeof detail === "string") {
     const messages = [
+      ["Fotoğraf okunamadı", "Fotoğraf okunamadı. Başka bir dosya seç.", "images"],
+      ["Oda kaydedilemedi", "Oda kaydedilemedi. Taslağı yeniden onaylayabilirsin."],
       ["bu adla", "Bu adla bir oda zaten var.", "name"],
       ["yığında", "Başlıkları kontrol et. Her kitabı yalnızca bir kez yaz.", "titles"],
       ["cümlede", "Konumu anlayamadım. Mobilya adını ve konumu birlikte söyle veya yaz.", "text"],
@@ -47,7 +52,7 @@ function responseError(status, detail) {
   if (status === 409 && detail?.code === "has_dependents") error.counts = detail.counts;
   if (status === 422 && Array.isArray(detail)) {
     for (const { loc, type, ctx } of detail) {
-      const key = loc?.[1];
+      const key = ["anchors", "items"].includes(loc?.[1]) ? loc.slice(1).join(".") : loc?.[1];
       if (!key) continue;
       error.fields[key] = type === "missing" || type === "string_too_short" ? "Bu alanı doldur." :
         type === "string_too_long" ? `En fazla ${ctx?.max_length} karakter yaz.` :
@@ -86,7 +91,7 @@ export async function request(signal, path, body, method = body ? "POST" : "GET"
   const response = await fetch(path, options);
   const data = await response.json().catch(() => null);
   signal.throwIfAborted();
-  if (!response.ok) throw responseError(response.status, data?.detail);
+  if (!response.ok) throw Object.assign(responseError(response.status, data?.detail), { status: response.status });
   if (data === null) throw new Feedback("Sunucudan yanıt alınamadı.");
   return data;
 }

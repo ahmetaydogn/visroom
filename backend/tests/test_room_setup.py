@@ -1,0 +1,643 @@
+"""Fotoğraftan oda kurulumu. Gerçek sağlayıcı, Redis, GPU veya kalıcı veritabanı kullanılmaz."""
+
+import json
+import re
+import warnings
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from PIL import Image
+from redis.exceptions import RedisError
+from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
+
+with warnings.catch_warnings():
+    warnings.filterwarnings("ignore", message="Using .httpx. with .starlette.testclient.")
+    from fastapi.testclient import TestClient
+
+from app import cloud_ai, drafts, jobs, main, oda_kur_dene, room_setup
+from app.config import get_settings
+from app.db import get_session
+from app.kinds import ANCHOR_KINDS, ITEM_KINDS, Kind
+from app.medya_temizle import cleanup_media
+from app.models import Anchor, Item, ItemReference, Observation, Room
+from app.spatial import Box
+from app.worker import discovery, pipeline, vlm
+from app.worker.discovery import PhotoDetections, select_suggestions
+from app.worker.vision import Detection
+
+
+@pytest.mark.parametrize("variable,kinds", [("itemKinds", ITEM_KINDS), ("anchorKinds", ANCHOR_KINDS)])
+def test_kind_dictionary(web, variable, kinds):
+    js = web("places").split(f"export const {variable} = [")[1].split("];")[0]
+    rows = [json.loads(line.strip().rstrip(",")) for line in js.splitlines() if line.strip().startswith("[")]
+    assert [row[:3] for row in rows] == [[k.name, k.detector_prompt, k.type] for k in kinds]
+    assert len({k.type for k in kinds}) == len(kinds)
+
+
+def det(prompt, conf=.8, x=100, y=100, size=100):
+    return Detection(prompt, Box(x, y, x + size, y + size), conf)
+
+
+def frame(*detections):
+    return PhotoDetections(1000, 800, list(detections))
+
+
+def test_one_anchor_per_kind_best_frame_and_no_overlapping_kinds():
+    results = select_suggestions([
+        frame(det("desk"), det("table", .9), det("nightstand", .7), det("table", .4, 500)),
+        frame(det("desk", .95), det("chair", .8, 500)),
+    ])
+    desk, chair = results
+    assert desk.type == "desk" and desk.seen_count == 2 and desk.photo_index == 1
+    assert desk.seen_photo_index == 0
+    assert desk.detector_prompt == "desk, table" and desk.confidence == .95
+    assert chair.seen_count == 1 and chair.selected
+
+
+def test_anchor_count_is_per_photo_after_deduplication():
+    single = frame(det("chair"), det("chair", x=101))
+    pair = frame(det("chair"), det("chair", x=500))
+    assert select_suggestions([single, single])[0].seen_count == 1
+    assert select_suggestions([single, pair, pair])[0].seen_count == 2
+
+
+def test_bottle_name_uses_matching_word_and_keeps_prompt():
+    rows = select_suggestions([frame(det("bottle", .9), det("thermos", .8, 300), det("water bottle", .7, 500))])
+    assert [(s.matched_prompt, s.name) for s in rows] == [
+        ("bottle", "Su şişesi"), ("thermos", "Termos"), ("water bottle", "Su şişesi 2"),
+    ]
+    assert all(s.detector_prompt == "thermos, bottle, water bottle" for s in rows)
+
+
+def test_items_deduped_then_most_boxes_then_top_three():
+    results = select_suggestions([
+        frame(det("thermos", .99), det("bottle", .97), det("water bottle", .96), det("bottle", .95)),
+        frame(det("bottle", .55), det("cup", .4), det("thermos", .45, 300),
+              det("water bottle", .75, 500), det("bottle", .85, 700)),
+    ])
+    assert [s.confidence for s in results] == [.85, .75, .55]
+    assert all(s.photo_index == 1 and s.detector_prompt == "thermos, bottle, water bottle" for s in results)
+    assert len({s.key for s in results}) == len({s.name for s in results}) == 3
+    assert discovery.prompt_owners((Kind("A", "bottle, flask", "a"), Kind("B", "thermos, bottle", "b"))) == {
+        "bottle": Kind("A", "bottle, flask", "a"), "flask": Kind("A", "bottle, flask", "a"),
+    }
+
+
+def test_exclusions_and_existing_inventory():
+    for word in ("keyboard", "lamp", "monitor", "person", "book"):
+        assert word in discovery.PROMPTS and select_suggestions([frame(det(word))]) == []
+    results = select_suggestions([frame(det("table"), det("bottle", x=400))], ("desk",),
+                                 ((4, "Matara", "flask, BOTTLE", 0), (8, "Termos", "thermos", 3),
+                                  (9, "Bardak", "cup", 1)))
+    assert len(results) == 1 and results[0].similar_items == [
+        drafts.SimilarItem(id=4, name="Matara", reference_count=0),
+        drafts.SimilarItem(id=8, name="Termos", reference_count=3),
+    ]
+    assert not results[0].selected
+
+
+@pytest.mark.parametrize("d,selected", [
+    (det("cup", .349), None), (det("cup", .35), False), (det("cup", .499), False),
+    (det("cup", .50), True), (det("cup", .9, y=0), False), (det("cup", .9, x=900), False),
+    (det("cup", .9, size=5), False), (det("desk", .9, y=700), True),
+    (det("bed", .5, x=0), True), (det("bookshelf", .4, y=0), True),
+    (det("cup", .5, x=20), False), (det("cup", .5, x=21), True),
+    (Detection("cup", Box(100, 100, 140, 120), .5), True),
+    (Detection("cup", Box(100, 100, 139, 120), .5), False),
+])
+def test_preselection(d, selected):
+    rows = select_suggestions([frame(d)])
+    if selected is None:
+        assert not rows
+    else:
+        assert rows[0].selected is selected
+
+
+@pytest.mark.parametrize("prompt,kind,minimum,preselect", [
+    ("bookshelf", "shelf", .25, .40), ("shelving unit", "shelf", .25, .40),
+    ("sofa", "sofa", .30, .50), ("couch", "sofa", .30, .50),
+    ("tv stand", "tvstand", .30, None), ("tv cabinet", "tvstand", .30, None),
+    ("closet", "wardrobe", .40, None), ("wardrobe", "wardrobe", .40, None),
+    ("stool", "stool", .35, .50), ("coffee table", "coffeetable", .35, .50),
+])
+def test_kind_thresholds(prompt, kind, minimum, preselect):
+    def suggestions(score):
+        return select_suggestions([frame(det(prompt, score))])
+
+    assert not suggestions(minimum - .001)
+    row, = suggestions(minimum)
+    assert row.type == kind and row.matched_prompt == prompt and not row.selected
+    if preselect is None:
+        assert not suggestions(1.0)[0].selected
+    else:
+        assert not suggestions(preselect - .001)[0].selected
+        assert suggestions(preselect)[0].selected
+
+
+def test_discovery_prompts_and_filter_before_deduplication():
+    assert not {"shelf", "media console"}.intersection(discovery.PROMPTS)
+    assert discovery.ANCHORS["bookshelf"].detector_prompt == "bookshelf, shelving unit"
+    assert discovery.ANCHORS["tv stand"].detector_prompt == "tv stand, tv cabinet"
+    assert discovery.ANCHORS["wardrobe"].detector_prompt == "closet, wardrobe"
+    row, = select_suggestions([frame(det("closet", .39), det("shelving unit", .27))])
+    assert row.type == "shelf"
+
+
+def jpeg():
+    buf = BytesIO()
+    exif = Image.Exif()
+    exif[274] = 6
+    exif[36867] = "2022:03:04 15:06:07"
+    Image.new("RGB", (1200, 1600), "orange").save(buf, "JPEG", exif=exif)
+    return buf.getvalue()
+
+
+@pytest.fixture
+def api(db_session, monkeypatch):
+    settings = get_settings()
+    settings.max_image_side = 800
+    settings.timezone = "Europe/Istanbul"
+    settings.vlm_provider = "openai_compat"
+    settings.vlm_missing_items_enabled = True
+    forbidden = Mock(side_effect=AssertionError("Bulma sırasında görsel model çağrısı"))
+    monkeypatch.setattr(cloud_ai, "chat_completion", forbidden)
+    monkeypatch.setattr(vlm, "_chat", forbidden)
+    vision = Mock(spec=["detect", "unload"])
+    vision.detect.return_value = [det("bookshelf", x=300, size=200), det("bottle"), det("cup", y=350)]
+    lock = Mock(side_effect=nullcontext)
+    unload = Mock()
+    monkeypatch.setattr(discovery, "Vision", lambda: vision)
+    monkeypatch.setattr(discovery, "gpu_lock", lock)
+    monkeypatch.setattr(discovery, "unload_ollama_if_loaded", unload)
+    monkeypatch.setattr(discovery, "SessionLocal", lambda: nullcontext(db_session))
+    queue = Mock()
+    queue.prepare_data.side_effect = lambda name, **kwargs: (name, kwargs["args"])
+    queue.enqueue_many.return_value = [Mock()]
+    monkeypatch.setattr(jobs, "queue", lambda: queue)
+    main.app.dependency_overrides[get_session] = lambda: db_session
+    client = TestClient(main.app)
+    try:
+        yield SimpleNamespace(db=db_session, client=client, root=Path(settings.media_dir), queue=queue,
+                              vision=vision, lock=lock, unload=unload)
+        forbidden.assert_not_called()
+    finally:
+        client.close()
+        main.app.dependency_overrides.clear()
+
+
+def upload(api, count=1, data=None):
+    return api.client.post("/room-drafts", data=data, files=[
+        ("images", (f"oda{i}.jpg", jpeg(), "image/jpeg")) for i in range(count)
+    ])
+
+
+def ready(api, count=1, data=None):
+    response = upload(api, count, data)
+    assert response.status_code == 200, response.text
+    draft_id = response.json()["id"]
+    discovery.discover_room(draft_id)
+    return "/room-drafts/" + draft_id
+
+
+def request_body():
+    return {"room_name": "Çalışma odası", "anchors": [{"key": "shelf-1", "name": "Kitaplık", "shelf_levels": 4}],
+            "items": [{"key": "bottle-1", "name": "Mavi termos"}, {"key": "cup-1", "name": "Bardak"}]}
+
+
+def no_rows(api):
+    for model in (Room, Anchor, Item, ItemReference, Observation):
+        assert api.db.scalar(select(model)) is None
+
+
+def test_lifecycle_local_only_original_scale_and_exif(api):
+    response = upload(api, 2, {"room_name": "Çalışma odası"})
+    assert response.status_code == 200, response.text
+    draft = response.json()
+    assert re.fullmatch("[a-f0-9]{32}", draft["id"])
+    assert draft["status"] == "queued" and not draft["stalled"] and not draft["suggestions"]
+    assert draft["room_name"] == "Çalışma odası"
+    assert str(api.root) not in response.text and "filename" not in response.text
+    photo = draft["photos"][0]
+    assert (photo["width"], photo["height"]) == (1600, 1200)
+    path = "/room-drafts/" + draft["id"]
+    assert api.client.post(path + "/confirm", json=request_body()).status_code == 409
+    api.queue.enqueue.assert_called_once_with("app.worker.discovery.discover_room", draft["id"], job_timeout=600)
+
+    def inspect(image, prompts):
+        assert image.size == (800, 600)
+        assert set(prompts) == set(discovery.PROMPTS)
+        assert api.client.get(path).json()["status"] == "processing"
+        return api.vision.detect.return_value
+
+    api.vision.detect.side_effect = inspect
+    discovery.discover_room(draft["id"])
+    api.lock.assert_called_once()
+    api.unload.assert_called_once()
+    api.vision.unload.assert_called_once()
+    result = api.client.get(path).json()
+    assert result["status"] == "done"
+    assert result["suggestions"][1]["bbox"] == [200, 200, 400, 400]
+    assert result["suggestions"][1]["matched_prompt"] == "bottle"
+    for url, size in [(photo["preview_url"], (1280, 960)), (result["suggestions"][1]["image_url"], (248, 248))]:
+        preview = api.client.get(url)
+        assert preview.headers["content-type"] == "image/jpeg"
+        assert preview.headers["cache-control"] == main.IMAGE_HEADERS["Cache-Control"]
+        with Image.open(BytesIO(preview.content)) as image:
+            assert image.size == size
+    no_rows(api)
+    response = api.client.post(path + "/confirm", json=request_body())
+    assert response.status_code == 200, response.text
+    assert response.json() == {"room_id": 1, "anchor_ids": [1], "item_ids": [1, 2],
+                               "reference_ids": [1, 2], "observation_ids": [1, 2]}
+    assert api.db.get(Anchor, 1).shelf_levels == 4
+    assert api.db.get(Item, 1).detector_prompt == "thermos, bottle, water bottle"
+    with Image.open(api.db.get(ItemReference, 1).image_path) as image:
+        assert image.size == (248, 248) and image.format == "JPEG"
+    for obs in api.db.scalars(select(Observation)):
+        assert obs.source == "photo" and obs.status == "queued"
+        assert Path(obs.image_path).read_bytes() == jpeg()
+        assert pipeline._capture_time(obs, get_settings()) == datetime(2022, 3, 4, 12, 6, 7)
+    batch = api.queue.enqueue_many.call_args.args[0]
+    assert [(name.split(".")[-1], args[0]) for name, args in batch] == [
+        ("embed_reference", 1), ("embed_reference", 2), ("process_observation", 1), ("process_observation", 2)]
+    assert len({args[1] for _, args in batch}) == 1
+    assert api.client.get(path).status_code == api.client.post(path + "/confirm", json=request_body()).status_code == 404
+    assert not list((api.root / "setup").iterdir())
+
+
+def test_existing_room_scan_off(api):
+    api.db.add_all([Room(name="Salon"), Item(name="Termos", detector_prompt="thermos")])
+    api.db.flush()
+    api.db.add(Anchor(name="Raf", room_id=1, detector_prompt="bookshelf"))
+    api.db.commit()
+    path = ready(api, data={"room_id": 1})
+    draft = api.client.get(path).json()
+    assert draft["room_id"] == 1 and draft["room_name"] == "Salon"
+    assert [s["category"] for s in draft["suggestions"]] == ["item", "item"]
+    assert draft["suggestions"][0]["similar_items"] == [{"id": 1, "name": "Termos", "reference_count": 0}]
+    for wrong in [request_body(), {"room_id": 2}, {"room_name": "Oda", "room_id": 1}]:
+        assert api.client.post(path + "/confirm", json=wrong).status_code == 422
+    response = api.client.post(path + "/confirm", json={
+        "room_id": 1, "items": [{"key": "cup-1", "name": "Kupa"}], "scan": False,
+    })
+    assert response.json() == {"room_id": 1, "anchor_ids": [], "item_ids": [2],
+                               "reference_ids": [1], "observation_ids": []}
+    assert api.db.scalar(select(Observation)) is None and not (api.root / "observations").exists()
+    assert len(api.queue.enqueue_many.call_args.args[0]) == 1
+
+
+def test_old_draft_keeps_name_confirmation_without_guessing_item_ids(api):
+    api.db.add(Item(name="Matara", detector_prompt="bottle"))
+    api.db.commit()
+    path = ready(api)
+    files = drafts.DraftFiles(api.root, path.split("/")[-1])
+    data = files.load().model_dump(mode="json")
+    for s in data["suggestions"]:
+        del s["matched_prompt"], s["seen_photo_index"]
+        s["similar_items"] = [item["name"] for item in s["similar_items"]]
+    data["suggestions"][0]["seen_count"] = 2
+    files.file("draft.json").write_text(json.dumps(data), encoding="utf-8")
+    suggestions = api.client.get(path).json()["suggestions"]
+    assert suggestions[0]["seen_count"] == 1
+    assert not suggestions[1]["similar_items"] and not suggestions[1]["selected"]
+    bad = request_body() | {"items": [{"key": "bottle-1", "item_id": 1}]}
+    assert api.client.post(path + "/confirm", json=bad).status_code == 422
+    assert api.client.post(path + "/confirm", json=request_body()).status_code == 200
+
+
+def test_multiple_references_to_one_existing_item_and_new_item_in_same_batch(api):
+    api.db.add(Item(name="Matara", detector_prompt="water bottle"))
+    api.db.flush()
+    api.db.add(ItemReference(item_id=1, image_path="eski.jpg"))
+    api.db.commit()
+    api.vision.detect.return_value.append(det("thermos", .7, 550))
+    path = ready(api)
+    suggestions = api.client.get(path).json()["suggestions"]
+    for row in suggestions[1:3]:
+        assert row["similar_items"] == [{"id": 1, "name": "Matara", "reference_count": 1}]
+        assert not row["selected"]
+    body = request_body()
+    body["items"][0] = {"key": "bottle-1", "item_id": 1}
+    body["items"].append({"key": "bottle-2", "item_id": 1})
+    response = api.client.post(path + "/confirm", json=body)
+    assert response.json() == {"room_id": 1, "anchor_ids": [1], "item_ids": [2],
+                               "reference_ids": [2, 3, 4], "observation_ids": [1]}
+    assert list(api.db.execute(select(Item.name, Item.detector_prompt).order_by(Item.id))) == [
+        ("Matara", "water bottle"), ("Bardak", "cup, mug")]
+    refs = list(api.db.scalars(select(ItemReference).order_by(ItemReference.id)))
+    assert [ref.item_id for ref in refs] == [1, 1, 2, 1]
+    assert refs[0].image_path == "eski.jpg"
+    assert len({ref.image_path for ref in refs[1:] if Path(ref.image_path).is_file()}) == 3
+    assert [(name.split(".")[-1], args[0]) for name, args in api.queue.enqueue_many.call_args.args[0]] == [
+        ("embed_reference", 2), ("embed_reference", 3), ("embed_reference", 4), ("process_observation", 1)]
+
+
+@pytest.mark.parametrize("target", [
+    {}, {"item_id": None}, {"item_id": 0}, {"item_id": True}, {"item_id": 1, "name": "Bardak"},
+    {"item_id": 1, "name": None}, {"item_id": None, "name": "Matara"},
+    {"item_id": 2}, {"item_id": 3}, {"item_id": 999},
+])
+def test_reference_target_must_be_exclusive_and_similar_in_this_draft(api, target):
+    api.db.add_all([Item(name="Matara", detector_prompt="bottle"), Item(name="Kupa", detector_prompt="cup")])
+    api.db.commit()
+    path = ready(api)
+    api.db.add(Item(name="Yeni matara", detector_prompt="bottle"))
+    api.db.commit()
+    body = request_body() | {"items": [{"key": "bottle-1", **target}]}
+    response = api.client.post(path + "/confirm", json=body)
+    assert response.status_code == 422
+    if target in ({"item_id": 2}, {"item_id": 3}, {"item_id": 999}):
+        assert response.json()["detail"]["field"] == "items.0.item_id"
+    assert api.db.scalar(select(Room)) is None and api.db.scalar(select(ItemReference)) is None
+    api.queue.enqueue_many.assert_not_called()
+    assert api.client.get(path).status_code == 200
+
+
+def test_deleted_reference_target_blocks_whole_confirmation_and_can_be_replaced(api):
+    item = Item(name="Matara", detector_prompt="bottle")
+    api.db.add(item)
+    api.db.commit()
+    path = ready(api)
+    api.db.delete(item)
+    api.db.commit()
+    body = request_body()
+    body["items"][0] = {"key": "bottle-1", "item_id": 1}
+    response = api.client.post(path + "/confirm", json=body)
+    assert response.status_code == 409 and response.json()["detail"]["field"] == "items.0.item_id"
+    no_rows(api)
+    api.queue.enqueue_many.assert_not_called()
+    assert api.client.post(path + "/confirm", json=request_body()).status_code == 200
+
+
+@pytest.mark.parametrize("failure", ["queue", "commit"])
+def test_reference_rollback_preserves_existing_item_files_and_draft(api, monkeypatch, failure):
+    api.db.add_all([Room(name="Salon"), Item(name="Kupa", detector_prompt="cup")])
+    api.db.flush()
+    path = ready(api, data={"room_id": 1})
+    original = api.root / "eski.jpg"
+    original.write_bytes(jpeg())
+    api.db.add(ItemReference(item_id=1, image_path=str(original)))
+    api.db.commit()
+    before = {p: p.read_bytes() for p in api.root.rglob("*") if p.is_file()}
+    body = {"room_id": 1, "items": [{"key": "cup-1", "item_id": 1}], "scan": False}
+    with monkeypatch.context() as patch:
+        if failure == "queue":
+            patch.setattr(api.queue.enqueue_many, "side_effect", RedisError("test"))
+        else:
+            patch.setattr(api.db, "commit", Mock(side_effect=OperationalError("", {}, RuntimeError())))
+        response = api.client.post(path + "/confirm", json=body)
+        assert response.status_code == (503 if failure == "queue" else 500)
+    assert api.db.get(Item, 1).name == "Kupa"
+    assert list(api.db.scalars(select(ItemReference.image_path))) == [str(original)]
+    assert {p: p.read_bytes() for p in api.root.rglob("*") if p.is_file()} == before
+    response = api.client.post(path + "/confirm", json=body)
+    assert response.json() == {"room_id": 1, "anchor_ids": [], "item_ids": [],
+                               "reference_ids": [2], "observation_ids": []}
+
+
+@pytest.mark.parametrize("change,field", [
+    ({"anchors": []}, "anchors"), ({"room_id": 3}, "room_id"),
+    ({"items": [{"name": "Yok", "key": "other"}]}, "items.0.key"),
+    ({"items": [{"name": "Raf", "key": "shelf-1"}]}, "items.0.key"),
+    ({"items": [{"name": "Kitaplık", "key": "cup-1"}]}, "items.0.name"),
+    ({"items": [{"name": "A", "key": "cup-1"}, {"name": "B", "key": "cup-1"}]}, "items.1.key"),
+    ({"items": [{"name": "İnce  Kupa", "key": "cup-1"}, {"name": "ince kupa", "key": "bottle-1"}]}, "items.1.name"),
+])
+def test_confirm_fields(api, change, field):
+    path = ready(api)
+    res = api.client.post(path + "/confirm", json=request_body() | change)
+    assert res.status_code == 422 and res.json()["detail"]["field"] == field
+    no_rows(api)
+
+
+def test_server_owns_prompt_and_box_and_room_conflict(api):
+    path = ready(api)
+    for value in [{"detector_prompt": "bad"}, {"bbox": [0, 1, 2, 3]}]:
+        body = request_body()
+        body["items"][0].update(value)
+        assert api.client.post(path + "/confirm", json=body).status_code == 422
+    api.db.add(Room(name="Çalışma odası"))
+    api.db.commit()
+    assert api.client.post(path + "/confirm", json=request_body()).status_code == 409
+    assert api.client.get(path).status_code == 200
+
+
+@pytest.mark.parametrize("failure", ["commit", "queue", "crop", "copy"])
+def test_failure_leaves_nothing_and_allows_retry(api, monkeypatch, failure):
+    path = ready(api)
+    before = {p: p.read_bytes() for p in api.root.rglob("*") if p.is_file()}
+    with monkeypatch.context() as patch:
+        if failure == "queue":
+            patch.setattr(api.queue.enqueue_many, "side_effect", RedisError("test"))
+        elif failure == "commit":
+            patch.setattr(api.db, "commit", Mock(side_effect=OperationalError("", {}, RuntimeError())))
+        elif failure == "crop":
+            patch.setattr(Image.Image, "save", Mock(side_effect=OSError()))
+        else:
+            patch.setattr(room_setup.shutil, "copyfileobj", Mock(side_effect=OSError()))
+        response = api.client.post(path + "/confirm", json=request_body())
+        assert response.status_code == (503 if failure == "queue" else 500)
+    if failure == "commit":
+        api.queue.enqueue_many.return_value[0].cancel.assert_called_once()
+    no_rows(api)
+    assert {p: p.read_bytes() for p in api.root.rglob("*") if p.is_file()} == before
+    assert api.client.post(path + "/confirm", json=request_body()).status_code == 200
+
+
+def test_concurrent_confirm_and_cancel(api):
+    path = ready(api)
+    started, release = Event(), Event()
+
+    def pause(batch):
+        started.set()
+        assert release.wait(10)
+        return []
+
+    api.queue.enqueue_many.side_effect = pause
+    with ThreadPoolExecutor(1) as pool:
+        first = pool.submit(api.client.post, path + "/confirm", json=request_body())
+        try:
+            assert started.wait(10)
+            second = api.client.post(path + "/confirm", json=request_body() | {"room_name": "Başka oda"})
+            assert second.status_code == api.client.delete(path).status_code == 409
+        finally:
+            release.set()
+        assert first.result().status_code == 200
+    assert list(api.db.scalars(select(Room.name))) == ["Çalışma odası"]
+
+
+def test_postgres_barrier_precedes_enqueue_and_both_worker_reads(api, monkeypatch):
+    events = []
+    path = ready(api)
+    barrier = jobs.setup_barrier
+
+    def observe(session, key):
+        events.append(("api", key))
+        barrier(session, key)
+
+    def enqueue(batch):
+        events.append(("queue", batch[0][1][1]))
+        return []
+
+    monkeypatch.setattr(jobs, "setup_barrier", observe)
+    api.queue.enqueue_many.side_effect = enqueue
+    assert api.client.post(path + "/confirm", json=request_body()).status_code == 200
+    key = events[0][1]
+    assert events == [("api", key), ("queue", key)]
+    session = Mock()
+    session.get_bind.return_value.dialect.name = "postgresql"
+
+    def execute(statement, params):
+        assert "pg_advisory_xact_lock" in str(statement)
+        events.append(("wait", params["key"]))
+
+    session.execute.side_effect = execute
+    session.get.side_effect = lambda model, _: events.append(("get", model))
+    monkeypatch.setattr(pipeline, "gpu_lock", nullcontext)
+    monkeypatch.setattr(pipeline, "vision", Mock())
+    monkeypatch.setattr(pipeline, "SessionLocal", lambda: nullcontext(session))
+    # Geri alınmış onaydan kalan işler kilidi geçtikten sonra satır bulamaz.
+    pipeline.embed_reference(1, key)
+    pipeline.process_observation(1, key)
+    assert events[2:] == [("wait", key), ("get", ItemReference), ("wait", key), ("get", Observation)]
+
+
+def test_anchor_added_while_reviewing_existing_room(api):
+    api.db.add(Room(name="Salon"))
+    api.db.commit()
+    path = ready(api, data={"room_id": 1})
+    api.db.add(Anchor(room_id=1, name="Yeni kitaplık", detector_prompt="shelf, bookshelf"))
+    api.db.commit()
+    body = request_body()
+    del body["room_name"]
+    body["room_id"] = 1
+    assert api.client.post(path + "/confirm", json=body).status_code == 409
+    assert api.db.scalar(select(Item)) is None
+    body.update(anchors=[], items=[], scan=False)
+    assert api.client.post(path + "/confirm", json=body).status_code == 200
+    api.queue.enqueue_many.assert_not_called()
+
+
+def test_upload_bounds_and_partial_cleanup(api, monkeypatch):
+    assert upload(api, 4).status_code == 400
+    assert upload(api, data={"room_id": 42}).status_code == 404
+    for bad in [("bad.jpg", b"bozuk"), ("bad.txt", b"x"), ("big.jpg", b"x" * (main.MAX_UPLOAD_BYTES + 1))]:
+        res = api.client.post("/room-drafts", files=[("images", ("a.jpg", jpeg())), ("images", bad)])
+        assert res.status_code == (413 if bad[0] == "big.jpg" else 400)
+        assert not list((api.root / "setup").iterdir())
+    api.queue.enqueue.side_effect = RedisError("test")
+    assert upload(api, 3).status_code == 503
+    assert not list((api.root / "setup").iterdir())
+    no_rows(api)
+
+
+def test_stalled_failure_mask_cancel(api):
+    draft_id = upload(api).json()["id"]
+    files = drafts.DraftFiles(api.root, draft_id)
+    draft = files.load()
+    draft.created_at -= timedelta(minutes=31)
+    files.save(draft)
+    path = "/room-drafts/" + draft_id
+    assert api.client.get(path).json()["stalled"]
+    api.vision.detect.side_effect = OSError("Hata '/gizli/dizin/abc.jpg'")
+    discovery.discover_room(draft_id)
+    api.vision.unload.assert_called_once()
+    failed = api.client.get(path).json()
+    assert failed["status"] == "failed" and not failed["stalled"]
+    assert "gizli" not in failed["error"] and "abc.jpg" in failed["error"]
+    assert api.client.delete(path).status_code == 200
+    discovery.discover_room(draft_id)
+    assert not files.directory.exists()
+    no_rows(api)
+
+
+def test_cancel_during_work(api):
+    draft_id = upload(api).json()["id"]
+
+    def cancel(*args):
+        assert api.client.delete("/room-drafts/" + draft_id).status_code == 200
+        return []
+
+    api.vision.detect.side_effect = cancel
+    discovery.discover_room(draft_id)
+    api.vision.unload.assert_called_once()
+    assert not list((api.root / "setup").iterdir())
+
+
+def test_guards_and_atomic_write(api, monkeypatch):
+    path = ready(api)
+    for identifier in ["0" * 31, "f" * 33, "g" * 32, "..%5Ctest", "a" * 30 + ".."]:
+        with pytest.raises(FileNotFoundError):
+            drafts.DraftFiles(api.root, identifier)
+        assert api.client.get("/room-drafts/" + identifier).status_code == 404
+    for suffix in ["/photos/-1", "/photos/1", "/suggestions/unknown/image"]:
+        assert api.client.get(path + suffix).status_code == 404
+    for method, route in [("POST", "/room-drafts"), ("POST", path + "/confirm"), ("DELETE", path)]:
+        for headers in [{"Origin": "https://yabanci.example"}, {"Sec-Fetch-Site": "cross-site"}]:
+            assert api.client.request(method, route, headers=headers).status_code == 403
+    files = drafts.DraftFiles(api.root, path.split("/")[-1])
+    with pytest.raises(FileNotFoundError):
+        files.file("../draft.json")
+    with monkeypatch.context() as patch:
+        patch.setattr(drafts.os, "replace", Mock(side_effect=OSError()))
+        with pytest.raises(OSError):
+            files.save(files.load())
+    assert not list(files.directory.glob("*.tmp"))
+    draft = json.loads(files.file("draft.json").read_bytes())
+    draft["photos"][0]["filename"] = "../secret.jpg"
+    files.file("draft.json").write_text(json.dumps(draft), encoding="utf-8")
+    assert api.client.get(path + "/photos/0").status_code == 404
+
+
+@pytest.mark.parametrize("on_upload", [True, False])
+def test_expiration_and_orphan_report(api, on_upload):
+    now = datetime.now(timezone.utc)
+    old, recent = [drafts.DraftFiles(api.root, upload(api).json()["id"]) for _ in range(2)]
+    draft = old.load()
+    draft.created_at = now - timedelta(hours=25)
+    old.save(draft)
+    report = cleanup_media(api.db, media_dir=api.root, now=now, dry_run=True, clean_orphans=True)
+    assert report.drafts == 1 and report.orphan_files == 0 and old.directory.exists()
+    if on_upload:
+        assert upload(api).status_code == 200
+    else:
+        report = cleanup_media(api.db, media_dir=api.root, now=now, clean_orphans=True)
+        assert report.drafts == 1 and report.orphan_files == 0
+    assert not old.directory.exists() and recent.file("draft.json").is_file()
+
+
+def test_trial_has_no_db_or_draft_and_blocks_holdout(api, tmp_path, monkeypatch):
+    folder = tmp_path / "deneme"
+    folder.mkdir()
+    (folder / "a.jpg").write_bytes(jpeg())
+    (folder / "b.jpg").write_bytes(jpeg())
+    monkeypatch.setattr(discovery, "SessionLocal", Mock(side_effect=AssertionError("DB açıldı")))
+    result = oda_kur_dene.scan_folder(folder, 1)
+    assert result["tur_sayilari"] == {"shelf": 1, "bottle": 1, "cup": 1}
+    assert json.loads((folder / "oda_kur_ozet.json").read_bytes()) == result
+    assert len(list((folder / "oda_kur_gorsel").iterdir())) == 1
+    assert not api.root.exists()
+    (tmp_path / "_DOKUNMA.txt").touch()
+    with pytest.raises(ValueError, match="dokunulmamış"):
+        oda_kur_dene.scan_folder(folder)
+    api.vision.detect.assert_called_once()
+
+
+def test_retention_cannot_erase_a_live_draft_photo(api):
+    files = drafts.DraftFiles(api.root, upload(api).json()["id"])
+    photo = files.file(files.load().photos[0].filename)
+    obs = Observation(source="photo", status="done", image_path=str(photo),
+                      created_at=datetime.now(timezone.utc) - timedelta(days=5))
+    api.db.add(obs)
+    api.db.commit()
+    report = cleanup_media(api.db, media_dir=api.root, retention_days=1, clean_orphans=True)
+    assert report.files == report.drafts == report.orphan_files == 0
+    assert photo.exists() and obs.image_path == str(photo)

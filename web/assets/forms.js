@@ -10,7 +10,7 @@ export function roomSelect(ctx, rooms, preferred = ctx.roomId) {
 }
 
 export function setupLink(rooms, items) {
-  if (!rooms.length) return link("İlk odanı ekle", "#/odalar", "action");
+  if (!rooms.length) return link("Fotoğraftan oda kur", "#/odalar/kur", "primary action");
   if (!rooms.some(room => room.anchors.length)) {
     return link("İlk mobilyanı ekle", `#/odalar/${rooms[0].id}`, "action");
   }

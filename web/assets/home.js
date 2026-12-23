@@ -1,12 +1,13 @@
-import { Feedback, roomCatalog } from "./api.js";
+import { Feedback, message, poll, roomCatalog } from "./api.js";
+import { active, stateLabel } from "./scans.js";
 import {
   button, clearFields, el, field, fold, group, hint, input, link, panelButton, referenceImages, select, showError,
-  sighting, status,
+  sighting, status, wait,
 } from "./dom.js";
 import { answerSummary } from "./format.js";
 import { microphone } from "./drawings.js";
 import { itemEditor, setupLink } from "./forms.js";
-import { drawRooms, clearFinder, locate, observeScene } from "./scene.js";
+import { roomScene, clearFinder, locate, observeScene } from "./scene.js";
 import { canRecord, sendVoice } from "./voice.js";
 
 function questionBox(ctx, rooms, scene, refreshScene, add) {
@@ -32,7 +33,7 @@ function questionBox(ctx, rooms, scene, refreshScene, add) {
   const voiceOptions = el("div", "voice-options",
     hint("Kaydı bitirip göndermek için aynı düğmeye tekrar bas. Ses dosyan bu bilgisayarda kalır."),
     group(field("Ses dosyası", audio), fileAsk),
-    rooms.length ? group(field("Konum notu için oda", room), recordNote, fileNote) : link("İlk odanı ekle", "#/odalar"));
+    rooms.length ? group(field("Konum notu için oda", room), recordNote, fileNote) : link("İlk odanı ekle", "#/odalar/kur"));
   const toggleVoice = panelButton("Ses dosyası veya konum notu", voiceOptions, "quiet");
   const tools = el("div", "ask-tools", ctx.privacy(false), toggleVoice, add && panelButton("Eşya ekle", add, "quiet"));
   const output = status();
@@ -139,14 +140,69 @@ function questionBox(ctx, rooms, scene, refreshScene, add) {
   return [el("div", "ask", form, tools, voiceOptions, add, output, transcript), answer];
 }
 
+export function followScans(ctx, scans, refresh) {
+  const lists = new Map();
+  const labels = new Map();
+  for (const row of scans) {
+    if (!lists.has(row.room_id)) lists.set(row.room_id, el("div", "active-scans"));
+    const label = el("span", "", stateLabel(row));
+    const scan = link(null, `#/tara/${row.id}`, "row");
+    scan.append(el("span", "sr-only", row.room_name), `Tarama ${row.id} `, label);
+    lists.get(row.room_id).append(scan);
+    labels.set(row.id, { scan, label });
+  }
+  function render(next) {
+    for (const row of next) {
+      const { scan, label } = labels.get(row.id);
+      if (!active(row)) scan.remove();
+      else if (label.textContent !== stateLabel(row)) label.textContent = stateLabel(row);
+    }
+  }
+  if (!scans.length) return lists;
+  poll(async () => {
+    const next = await Promise.all(scans.map(async row => ({ ...row, ...await ctx.api("/observations/" + row.id) })));
+    if (next.some(row => !active(row))) {
+      await refresh(next.some(active), () => render(next));
+      ctx.refresh();
+    } else render(next);
+    scans = next.filter(active);
+    return scans;
+  }, rows => rows.length > 0, () => wait(ctx.signal, 2000)).catch(error => {
+    if (ctx.signal.aborted) return;
+    for (const id of new Set(scans.map(row => row.room_id))) lists.get(id).append(status(message(error)));
+  });
+  return lists;
+}
+
+export function preserveRoom(scene, update) {
+  // Ağ yanıtı geldiği anda görünen odayı esas al. Kullanıcı bu sırada başka
+  // bir odaya kaydırmış olabilir. Oda başlıklarına yeniden odaklanma.
+  const visible = [...scene.querySelectorAll(".room")].filter(room => {
+    const rect = room.getBoundingClientRect();
+    return rect.bottom > 0 && rect.top < window.innerHeight;
+  });
+  const room = visible.find(node => node.contains(document.activeElement)) ?? visible[0];
+  const top = room?.getBoundingClientRect().top;
+  update();
+  if (room) {
+    const shift = room.getBoundingClientRect().top - top;
+    if (shift) window.scrollBy({ top: shift, behavior: "instant" });
+  }
+}
+
 export async function home(ctx) {
+  // Konumları durumdan sonra oku. Arada biten bir tarama da çizime yansır.
+  const running = (await ctx.api("/observations?scans_only=true&limit=20")).filter(active);
   const [rooms, overview, stacks] = await Promise.all([roomCatalog(ctx.api), ctx.api("/items/overview"), ctx.api("/stacks")]);
   ctx.title.textContent = "Eşyalarım";
   ctx.title.className = "sr-only";
   ctx.page.classList.add("home");
-  const scene = el("div", "", drawRooms(rooms, overview, stacks));
+  const lists = followScans(ctx, running, redraw);
+  const { root: scene, update } = roomScene(rooms, stacks, lists);
+  update(overview);
   const observe = observeScene(scene, ctx.signal);
   const guide = el("div");
+  guide.hidden = running.length > 0;
   let latest = overview;
   function updateGuide() {
     const step = setupLink(rooms, latest);
@@ -154,6 +210,16 @@ export async function home(ctx) {
     if (step) guide.append(step);
   }
   updateGuide();
+  async function redraw(stillRunning = guide.hidden, renderScans) {
+    latest = await ctx.api("/items/overview");
+    preserveRoom(scene, () => {
+      renderScans?.();
+      guide.hidden = stillRunning;
+      updateGuide();
+      update(latest);
+      observe();
+    });
+  }
   async function refreshScene(rows) {
     function current() {
       const ids = new Map(latest.map(r => [r.item.id, r.last_seen?.sighting_id]));
@@ -161,10 +227,7 @@ export async function home(ctx) {
     }
     if (current()) return true;
     try {
-      latest = await ctx.api("/items/overview");
-      scene.replaceChildren(drawRooms(rooms, latest, stacks));
-      observe();
-      updateGuide();
+      await redraw();
       return current();
     } catch {
       return false;
@@ -174,6 +237,9 @@ export async function home(ctx) {
   ctx.page.append(ctx.title);
   if (!rooms.length) ctx.page.append(guide);
   ctx.page.append(...questionBox(ctx, rooms, scene, refreshScene, add));
+  for (const [id, list] of lists) {
+    if (!rooms.some(room => room.id === id)) ctx.page.append(list);
+  }
   if (rooms.length) ctx.page.append(guide);
   ctx.page.append(scene);
 }

@@ -67,13 +67,36 @@ function unit(block) {
   return el("div", count ? "unit" : "unit empty", el("div", "wall-space"), heading, floor);
 }
 
-export function drawRooms(rooms, overview, stacks) {
-  const { scenes, unseen } = groupPlaces(rooms, overview, stacks);
+export function drawSetup(anchors, items) {
+  const { scenes } = groupPlaces([{ anchors }], [], []);
+  const stage = el("div", "stage", ...scenes[0].blocks.map(unit));
+  const pending = el("div", "ground pending-items", ...items.map(item =>
+    el("span", "token", el("span", "caption", item.name), objectDrawing(itemType(item.detector_prompt), item.name))));
+  return el("div", "setup-scene", stage, items.length ? el("p", "hint", "Yeri henüz bilinmeyen eşyalar") : null, pending);
+}
+
+export function focusRoomHeading(page, id) {
+  const heading = page.querySelector(`#scene-room-${id}`);
+  if (!heading) return false;
+  heading.scrollIntoView({ block: "start", behavior: "instant" });
+  heading.focus({ preventScroll: true });
+  return true;
+}
+
+// Tarama bitince başlık ve tarama bağlantıları yerlerinde kalır. Yalnızca
+// mobilyaları ve henüz görülmeyen eşyaları yeniden çiz.
+export function roomScene(rooms, stacks, scanLists) {
   const root = el("div", "scenes");
-  for (const { room, blocks } of scenes) {
-    const area = el("section", "room", el("h2", "", link(room.name, `#/odalar/${room.id}`)));
-    if (blocks.length) {
-      area.append(el("div", "stage", ...blocks.map(unit)), el("div", "key",
+  const stages = new Map();
+  for (const room of rooms) {
+    const title = el("h2", "", link(room.name, `#/odalar/${room.id}`));
+    title.id = "scene-room-" + room.id;
+    title.tabIndex = -1;
+    const area = el("section", "room", el("div", "heading", title, scanLists.get(room.id)));
+    if (room.anchors.length) {
+      const stage = el("div", "stage");
+      stages.set(room.id, stage);
+      area.append(stage, el("div", "key",
         el("span", "", "Çizim temsilidir, yerler kayıtlardan gelir."), el("span", "item-name", "Eşya"),
         el("span", "anchor-name", "Mobilya"), el("span", "", "Son 7 günde görülenler dolu, daha eskiler yalnızca konturla gösterilir.")));
     } else {
@@ -81,11 +104,16 @@ export function drawRooms(rooms, overview, stacks) {
     }
     root.append(area);
   }
-  if (unseen.length) {
-    root.append(el("section", "", el("h2", "", "Henüz görülmedi"),
-      ...unseen.map(({ item }) => el("div", "row", link(item.name, `#/esya/${item.id}`, "item-name")))));
+  const pending = el("section");
+  root.append(pending);
+  function update(overview) {
+    const { scenes, unseen } = groupPlaces(rooms, overview, stacks);
+    for (const { room, blocks } of scenes) stages.get(room.id)?.replaceChildren(...blocks.map(unit));
+    pending.hidden = !unseen.length;
+    pending.replaceChildren(el("h2", "", "Henüz görülmedi"),
+      ...unseen.map(({ item }) => el("div", "row", link(item.name, `#/esya/${item.id}`, "item-name"))));
   }
-  return root;
+  return { root, update };
 }
 
 // Ek çizimler mutlak konumlu. Boyutları ve satır kırılmalarını değiştirmezler.

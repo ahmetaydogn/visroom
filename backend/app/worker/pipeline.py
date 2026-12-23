@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session, selectinload
 from ..config import Settings, get_settings
 from ..db import SessionLocal
 from ..gpulock import gpu_lock, unload_ollama_if_loaded
+from ..jobs import setup_barrier
 from ..media import mask_local_paths, resolve_media_path, save_evidence_image
 from ..models import Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Room, Sighting, Stack
 from ..spatial import (
@@ -55,12 +56,13 @@ def vision() -> Vision:
     return _vision
 
 
-def embed_reference(reference_id: int) -> None:
+def embed_reference(reference_id: int, setup_key: int | None = None) -> None:
     """Referans fotoğraftaki eşyayı kırp ve gömmesini kaydet."""
     s = get_settings()
     with gpu_lock():
         try:
             with SessionLocal() as session:
+                setup_barrier(session, setup_key)
                 ref = session.get(ItemReference, reference_id)
                 if ref is None:  # iş kuyruktayken kayıt silinmiş olabilir
                     log.warning("referans %s bulunamadı, gömme atlandı", reference_id)
@@ -87,9 +89,10 @@ def embed_reference(reference_id: int) -> None:
                 vision().unload()
 
 
-def process_observation(observation_id: int) -> None:
+def process_observation(observation_id: int, setup_key: int | None = None) -> None:
     s = get_settings()
     with SessionLocal() as session:
+        setup_barrier(session, setup_key)
         obs = session.get(Observation, observation_id)
         if obs is None:  # iş kuyruktayken kayıt silinmiş olabilir; kilit almaya ve modelleri yüklemeye gerek yok
             log.warning("gözlem %s bulunamadı, işlem atlandı", observation_id)

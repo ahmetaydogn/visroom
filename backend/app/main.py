@@ -5,6 +5,7 @@ import os
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlparse
@@ -24,10 +25,11 @@ from starlette.datastructures import Headers
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from . import jobs, llm, removal, ui_reads
+from . import jobs, llm, removal, room_setup, ui_reads
 from .config import get_settings
 from .db import get_session, init_db
-from .media import MediaReadError, render_jpeg_thumbnail, resolve_media_path
+from .drafts import Draft, DraftBusy, DraftFiles, Photo, cleanup_drafts
+from .media import MediaReadError, photo_size, render_jpeg_thumbnail, resolve_media_path
 from .models import (
     Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Room, Sighting, Stack, StackMember,
 )
@@ -35,7 +37,7 @@ from .schemas import (
     AliasList, AnchorIn, AnchorOut, AnchorPatch, AskIn, AskOut, DetectorPrompt, ItemName, ItemOut, ItemPatch,
     ItemReferenceOut, ItemOverviewOut, ItemSightingOut, ManualSightingIn, ObservationListOut, ObservationOut,
     ObservationSightingOut, PlaceOut, RoomIn, RoomOut, RoomPatch, StackIn, StackListOut, StackOut, SystemStatusOut,
-    VoiceAskOut, VoiceNoteOut, WhereaboutsOut, reference_image_url,
+    Name, SetupConfirmation, VoiceAskOut, VoiceNoteOut, WhereaboutsOut, reference_image_url,
 )
 from .spatial import describe
 from .textmatch import find_items, name_key, parse_placement, parse_relation, parse_shelf_level, room_mentions
@@ -293,6 +295,89 @@ def _commit_change(db: Session, conflict: str = "kayıt başka bir işlemle çak
     except IntegrityError:
         db.rollback()
         raise HTTPException(409, conflict) from None
+
+
+@app.post("/room-drafts")
+def create_room_draft(
+    images: list[UploadFile] = File(...), room_id: int | None = Form(None),
+    room_name: Annotated[Name | None, Form()] = None, db: Session = Depends(get_session),
+):
+    if not 1 <= len(images) <= 3:
+        raise HTTPException(400, "Bir ile üç arasında fotoğraf seç.")
+    if room_id is not None:
+        room = db.get(Room, room_id)
+        if room is None:
+            raise HTTPException(404, "Oda bulunamadı.")
+        room_name = room.name
+    root = get_settings().media_dir
+    cleanup_drafts(root, now=datetime.now(timezone.utc))
+    try:
+        files = DraftFiles(root, uuid.uuid4().hex)
+        files.directory.mkdir(parents=True)
+    except OSError:
+        raise HTTPException(500, "Taslak klasörü açılamadı.") from None
+    try:
+        photos = []
+        for image in images:
+            path = Path(_save_upload(image, str(files.directory)))
+            width, height = photo_size(files.file(path.name))
+            photos.append(Photo(filename=path.name, width=width, height=height))
+        draft = Draft(room_id=room_id, room_name=room_name, photos=photos)
+        files.save(draft)
+        try:
+            jobs.enqueue_discovery(files.id)
+        except Exception as exc:
+            raise HTTPException(503, QUEUE_DOWN) from exc
+    except BaseException as exc:
+        files.discard()
+        if isinstance(exc, MediaReadError):
+            raise HTTPException(400, "Fotoğraf okunamadı.") from None
+        raise
+    return files.public(draft)
+
+
+@contextmanager
+def _draft_files(draft_id: str):
+    try:
+        yield DraftFiles(get_settings().media_dir, draft_id)
+    except DraftBusy:
+        raise HTTPException(409, "Taslak başka bir işlemde kullanılıyor.") from None
+    except FileNotFoundError:
+        raise HTTPException(404, "Taslak veya fotoğraf bulunamadı.") from None
+
+
+@app.get("/room-drafts/{draft_id}")
+def get_room_draft(draft_id: str):
+    with _draft_files(draft_id) as files:
+        return files.public(files.load())
+
+
+@app.get("/room-drafts/{draft_id}/photos/{n}")
+def draft_photo(draft_id: str, n: int):
+    with _draft_files(draft_id) as files:
+        photos = files.load().photos
+        if not 0 <= n < len(photos):
+            raise HTTPException(404, "Fotoğraf bulunamadı.")
+        return _photo_preview(str(files.file(photos[n].filename)), "fotoğraf", 1280)
+
+
+@app.get("/room-drafts/{draft_id}/suggestions/{key}/image")
+def draft_suggestion(draft_id: str, key: str):
+    with _draft_files(draft_id) as files:
+        data = room_setup.preview(files, files.load(), key)
+        return Response(data, media_type="image/jpeg", headers=IMAGE_HEADERS)
+
+
+@app.post("/room-drafts/{draft_id}/confirm")
+def confirm_room_draft(draft_id: str, body: SetupConfirmation, db: Session = Depends(get_session)):
+    with _draft_files(draft_id) as files, files.consume() as draft:
+        return room_setup.confirm_setup(db, files, draft, body)
+
+
+@app.delete("/room-drafts/{draft_id}")
+def delete_room_draft(draft_id: str):
+    with _draft_files(draft_id) as files, files.consume():
+        return {"deleted": True}
 
 
 @app.post("/rooms", response_model=RoomOut)

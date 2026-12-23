@@ -21,6 +21,15 @@ class MediaReadError(ValueError):
     """Görsel bozuk, eksik ya da güvenle açılamayacak kadar büyük."""
 
 
+def photo_size(path: str | Path) -> tuple[int, int]:
+    """Yüklemede tüm pikselleri doğrula, yönü düzeltilmiş boyutu sakla."""
+    try:
+        with open_media_image(path) as image:
+            return image.size
+    except _IMAGE_ERRORS as exc:
+        raise MediaReadError("Fotoğraf okunamadı") from exc
+
+
 @lru_cache(maxsize=1)
 def _register_heif() -> bool:
     """HEIF eklentisi yoksa diğer biçimleri açmaya devam et."""

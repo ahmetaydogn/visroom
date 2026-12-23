@@ -216,9 +216,35 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
 - Yaşayan oda için `places.js` DOM kullanmadan son konumları gruplar. Raf katını `PlaceOut.shelf_level` verir.
   `drawings.js` SVG çizimlerini, `scene.js` bağlantıları ve bulucu çerçeveyi üretir. Yeşil eşya,
   camgöbeği çapa anlamındadır. Hareket azaltma seçiminde çerçeve doğrudan hedefte görünür.
+- `#/odalar/kur` ve `#/odalar/kur/{taslak}` ekranları `setup.js` içindedir. `POST /room-drafts`
+  1–3 fotoğraf alır. Mevcut odaya eklerken `room_id` gerekir. `drafts.py` fotoğrafları ve atomik
+  yazılan `draft.json` dosyasını `MEDIA_DIR/setup/<uuid4 hex>/` altında tutar. 30 dakikayı geçen
+  etkin taslakta `stalled=true` döner. Yeni yükleme ve `medya_temizle` 24 saatten eskileri temizler.
+- `worker/discovery.py` GPU kilidi altında yalnızca yerel YOLOE çalıştırır. Derinlik, gömme, VLM veya
+  bulut çağrısı ekleme. `kinds.py` ve `places.js` içindeki ad, tespit istemi ve çizim türünü eş tut.
+  Kitap ve klavye yalnızca çeldiricidir. Liste ve hazır seçim eşikleri `kinds.py` içinde tür bazındadır.
+  Varsayılan 0,35 / 0,50, kitaplık 0,25 / 0,40, koltuk 0,30 / 0,50. TV ünitesi 0,30 ve dolap 0,40
+  puanla listeye girer, asla hazır seçilmez. Kitaplık için yalnızca `bookshelf, shelving unit` kullan.
+  Orta sehpa (`coffee table`) ve sehpa (`stool`) ayrıdır. `matched_prompt` eşleşen kelimedir.
+  Termos türünde yalnızca `thermos` eşleşmesi Termos adını alır, diğerleri Su şişesi olur.
+  Kesik veya fotoğrafın binde birinden küçük eşyalar ve kayıtlı eşyalarla ortak istemli öneriler
+  kullanıcı seçimini bekler. Kesik mobilya seçilebilir. Mobilyada tür başına en güvenli tek kutuyu
+  göster. `seen_count` tek karedeki en yüksek sayıdır. Bu sayı başka kareye aitse `seen_photo_index` ver.
+- `similar_items` taslak anındaki `id`, `name` ve `reference_count` değerlerini taşır. İlk benzer eşya
+  varsayılan referans hedefidir, işareti kullanıcı koyar. Onayda her eşya için yalnızca `name` veya
+  `item_id` gönder. Kimliği o önerinin benzerleriyle karşılaştır ve mevcut hedefleri işlemde kilitle.
+  Aynı hedefe farklı kesitler eklenebilir. `item_ids` yalnızca yeni eşyaları, `reference_ids` tüm yeni
+  kesitleri verir. Düğme referansları yalnızca kayıtlı eşyalara eklenen kesitler için sayar.
+- Kurulumda rozet konumlarını fotoğrafın ekrandaki boyutuyla hesapla. Onaydan sonra ana ekranda
+  ilgili başlığa bir kez odaklan. Taramaları oda başlığında izle, yenilemede görünür odayı yerinde tut.
+- `POST /room-drafts/{id}/confirm` öncesinde veritabanına yazma. `room_setup.py` istemi ve kutuyu
+  taslaktan alır. Eşya kesitleri her yandan %12 paylıdır. Tarama açıksa fotoğrafın özgün baytlarını
+  koru. Onay ve silme aynı taslağı aynı anda kullanamaz. Referans ve tarama işleri bu sırayla
+  tek RQ grubunda kuyruğa yazılır. PostgreSQL işlem kilidi sayesinde worker yalnızca commit veya
+  rollback sonrasında satırları okur. Hata durumunda yeni dosyaları kaldır ve taslağı koru.
 
 ## Komutlar
-GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **1596 passed**.
+GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **1668 passed**.
 Arayüz testlerini proje kökünde `node --test backend/tests/web.test.mjs` ile de çalıştırabilirsin.
 Node bulunmazsa pytest yalnızca bu adımı atlar.
 
@@ -228,6 +254,8 @@ docker compose up -d --build                        # tüm sistem
 python scripts/deneme.py data/ornek/*.webp          # uçtan uca: kayıt + foto yükle + sonuçları yazdır
 python scripts/sor.py "Cüzdanım nerede?"            # soru sor
 docker compose exec api python -m app.medya_temizle --days 30 --dry-run  # silmeden önce özet
+# Oda önerilerini her fotoğraf için ayrı ölç. Taslağa veya veritabanına yazmaz, _DOKUNMA.txt olan seti reddeder.
+python -m app.oda_kur_dene <klasör> [--limit N]
 # Konum doğruluğunu ölç (DB'ye yazmaz; klasörde beklenen.json gerekir). Git Bash'te başa MSYS_NO_PATHCONV=1 ekle.
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/ornek     # oda seti (ayar)
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar   # masa yakın çekim seti (ayar)
@@ -310,3 +338,5 @@ README.md'deki "Yol haritası" bölümüne bak ve aşama bitince işaretle.
 - [x] **Görev A4** — Çekimli konum başlığı, sayısal raf katı ve video kanıtından önizleme.
 - [x] **Görev A5** — Çok odalı konum kaydı, oda bazında yanıtlar, yığın doğrulaması ve taramada açık oda seçimi.
 - [x] **Görev A6** — Birden çok farklı oda geçen konum cümlelerinde kaydı engelleme.
+- [x] **Görev A7** — Fotoğraflardan yerel öneri, canlı oda önizlemesi, kullanıcı onayı ve isteğe bağlı tarama.
+- [x] **Görev A8** — Ölçüme dayalı tür eşikleri, kayıtlı eşyaya referans ekleme ve kurulum sonrası oda takibi.

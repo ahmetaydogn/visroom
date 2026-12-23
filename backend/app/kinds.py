@@ -1,0 +1,56 @@
+"""Bulma ve kayıtta aynı istemleri kullan. places.js ile eşitliği test edilir."""
+
+from typing import NamedTuple
+
+DEFAULT_MIN_CONFIDENCE = 0.35
+
+
+class Kind(NamedTuple):
+    name: str
+    detector_prompt: str
+    type: str
+    min_confidence: float = DEFAULT_MIN_CONFIDENCE
+    preselect_confidence: float | None = 0.50
+
+
+ITEM_KINDS = (
+    Kind("Termos", "thermos, bottle, water bottle", "bottle"),
+    Kind("Defter", "open notebook", "notebook"),
+    Kind("Kulaklık kutusu", "earbuds case", "case"),
+    Kind("Kulaklık", "headphones", "headphones"),
+    Kind("Oyun kumandası", "game controller", "gamepad"),
+    Kind("Cüzdan", "wallet", "wallet"),
+    Kind("Kol saati", "wristwatch", "watch"),
+    Kind("Dizüstü bilgisayar", "laptop", "laptop"),
+    Kind("Telefon", "cell phone", "phone"),
+    Kind("Tablet", "tablet", "tablet"),
+    Kind("Anahtar", "keys", "key"),
+    Kind("Bardak", "cup, mug", "cup"),
+    Kind("Kalem", "pen, pencil", "pen"),
+    Kind("Çanta", "backpack, bag", "bag"),
+    Kind("Gözlük", "glasses", "glasses"),
+    Kind("Klavye", "keyboard", "keyboard"),
+    Kind("Fare", "mouse", "mouse"),
+    Kind("Mikrofon", "microphone", "mic"),
+    Kind("Kumanda", "remote control", "remote"),
+    Kind("Kitap", "book", "book"),
+)
+
+ANCHOR_KINDS = (
+    Kind("Çalışma masası", "desk, table", "desk"),
+    # 32 karede bookshelf en çok 0,30, shelving unit 0,54 aldı. Tek başına shelf
+    # şifonyer ve TV ünitesini de buluyordu.
+    Kind("Kitaplık", "bookshelf, shelving unit", "shelf", 0.25, 0.40),
+    Kind("Sandalye", "chair", "chair"),
+    Kind("Yatak", "bed", "bed"),
+    # En yüksek puanlı 8 koltuktan 7'si doğruydu.
+    Kind("Koltuk", "sofa, couch", "sofa", 0.30),
+    Kind("Sehpa", "stool", "stool"),
+    # En yüksek puanlı 4 orta sehpanın 4'ü de doğruydu.
+    Kind("Orta sehpa", "coffee table", "coffeetable"),
+    Kind("Komodin", "nightstand, dresser, cabinet", "nightstand"),
+    # Tek doğru TV ünitesi 0,43 aldı. Perde ve balkon kapısı dolap sanıldı.
+    # Bu iki türde puan ne olursa olsun kullanıcı seçsin.
+    Kind("TV ünitesi", "tv stand, tv cabinet", "tvstand", 0.30, None),
+    Kind("Dolap", "closet, wardrobe", "wardrobe", 0.40, None),
+)
