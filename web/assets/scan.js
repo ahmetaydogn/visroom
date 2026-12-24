@@ -2,7 +2,7 @@ import { message, poll } from "./api.js";
 import { bookSelection, bookSummary } from "./books.js";
 import { button, deleteButton, el, fold, hint, imageLink, link, section, sighting, status, wait } from "./dom.js";
 import { scanError, scanTitle, time } from "./format.js";
-import { active, stateLabel } from "./scans.js";
+import { active, retryButton, stateLabel } from "./scans.js";
 
 export function resultText(rows) {
   const located = rows.filter(row => row.relation != null && row.anchor_id != null).length;
@@ -48,7 +48,7 @@ export async function scan(ctx) {
   }
 
   async function display(obs) {
-    privacy.hidden = !active(obs);
+    privacy.hidden = !active(obs) && !obs.retryable;
     const label = obs.status === "failed" ? "Tarama tamamlanamadı" : stateLabel(obs);
     if (state.textContent !== label) state.textContent = label;
     results.hidden = obs.status !== "done";
@@ -58,8 +58,10 @@ export async function scan(ctx) {
       progress.textContent = scanError(obs.error).replace(/^Tarama tamamlanamadı\. /, "");
       if (obs.error) technical.replaceChildren(fold("Teknik ayrıntı", el("p", "facts", obs.error)));
     } else if (obs.stalled) {
-      progress.textContent = "Altı saattir sonuç alınamadı. Bu taramayı silebilir veya yeni bir tarama başlatabilirsin.";
+      progress.textContent = obs.status === "processing"
+        ? "Tarama 20 dakikadır tamamlanamadı." : "Tarama 6 saattir sırada bekliyor.";
     }
+    if (obs.retryable) technical.append(retryButton(ctx, obs.id, ctx.reload));
     return obs;
   }
   function failed(error) {

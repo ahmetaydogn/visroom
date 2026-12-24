@@ -72,18 +72,31 @@ function uploader(ctx, rooms) {
   });
 }
 
-function scanRow(obs) {
+export function retryButton(ctx, id, done) {
+  const output = status();
+  const retry = button("Yeniden dene", () => whileDisabled(retry, output, async () => {
+    await ctx.api(`/observations/${id}/retry`, null, "POST");
+    done();
+  }));
+  return el("div", "scan-retry", retry, output);
+}
+
+function scanRow(obs, ctx, retries) {
   const path = `#/tara/${obs.id}`;
   const name = `${sources[obs.source]} · ${obs.room_name ?? "Oda bilinmiyor"}`;
   const card = link(null, path, "scan-card");
   card.append(el("div", "preview", previewImage(obs.preview_url, "", mediaDrawing(obs.source))),
     el("strong", "", name), el("small", "", time(obs.created_at)),
     el("span", "scan-state", `${stateLabel(obs)} · ${obs.sighting_count} eşya`));
-  return card;
+  if (!obs.retryable) return card;
+  // Başka bir tarama sonuçlanıp liste yenilense de bekleyen düğmeyi ve hatasını koru.
+  if (!retries.has(obs.id)) retries.set(obs.id, retryButton(ctx, obs.id, () => ctx.go(path)));
+  return el("div", "", card, retries.get(obs.id));
 }
 
 function historyList(ctx) {
   const list = el("div", "scan-grid");
+  const retries = new Map();
   const output = status();
   const previous = button("Önceki", () => move(offset - 20));
   const next = button("Sonraki", () => move(offset + 20));
@@ -94,13 +107,14 @@ function historyList(ctx) {
   async function read(start, ticket) {
     const rows = await ctx.api(`/observations?scans_only=true&limit=21&offset=${start}`);
     if (ticket !== version) return [];
+    if (start !== offset) retries.clear();
     offset = start;
     const page = rows.slice(0, 20);
     previous.hidden = offset === 0;
     next.hidden = rows.length <= 20;
     if (JSON.stringify(page) !== latest) {
       latest = JSON.stringify(page);
-      list.replaceChildren(...page.map(scanRow));
+      list.replaceChildren(...page.map(obs => scanRow(obs, ctx, retries)));
       if (!page.length) list.append(hint("İlk taramanı yaptığında burada göreceksin."));
       const running = page.filter(active).length;
       output.textContent = page.length ? `${offset + 1}–${offset + page.length} arası` +

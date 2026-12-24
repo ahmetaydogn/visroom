@@ -2,6 +2,7 @@
 
 import re
 from contextlib import nullcontext
+from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock
@@ -13,7 +14,7 @@ from PIL import Image, ImageChops
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
-from app import jobs, llm, main, media
+from app import jobs, llm, main, media, models
 from app.config import get_settings
 from app.db import get_session
 from app.models import Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Room, Sighting
@@ -172,6 +173,45 @@ def test_drawing_error_keeps_location_and_other_images(worker, db_session, scene
     assert obs.status == "done" and "kanıt kaydedilemedi" in caplog.text
     assert rows[thermos.id].evidence_path is None and rows[thermos.id].relation == Relation.on
     assert Path(rows[phone.id].evidence_path).is_file()
+
+
+def test_interrupted_scan_and_two_jobs_leave_one_set_of_sightings(worker, db_session, scene, monkeypatch):
+    obs, _, thermos, phone = scene
+    created = obs.created_at
+    assert obs.status_at is not None
+    now = created + timedelta(minutes=1)
+    monkeypatch.setattr(models, "utcnow", lambda: now)
+    commit = db_session.commit
+
+    def power_loss():
+        if obs.status == "processing":
+            return commit()
+        assert obs.status == "done" and db_session.query(Sighting).count() == 2
+        raise SystemExit
+
+    monkeypatch.setattr(db_session, "commit", power_loss)
+    with pytest.raises(SystemExit):
+        pipeline.process_observation(obs.id)
+    db_session.rollback()  # Kesilen bağlantının açık işlemi geri alınır.
+    assert obs.status == "processing" and obs.status_at == now.replace(tzinfo=None)
+    assert db_session.query(Sighting).count() == 0
+
+    monkeypatch.setattr(db_session, "commit", commit)
+    now += timedelta(minutes=21)
+    assert obs.stalled
+    pending = [obs.id]  # Eski iş de kuyrukta kalmış.
+    monkeypatch.setattr(jobs, "enqueue_observation", pending.append)
+    main.retry_observation(obs.id, db_session)
+    assert pending == [obs.id, obs.id]
+    now += timedelta(minutes=1)
+    pipeline.process_observation(pending[0])
+    assert obs.status == "done" and obs.status_at == now
+    now += timedelta(minutes=1)
+    pipeline.process_observation(pending[1])
+    rows = db_session.scalars(select(Sighting)).all()
+    assert sorted(row.item_id for row in rows) == [thermos.id, phone.id]
+    assert all(row.seen_at == created.replace(tzinfo=None) for row in rows)
+    assert obs.status_at < now
 
 
 @pytest.mark.parametrize("video", [False, True])

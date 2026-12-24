@@ -70,7 +70,7 @@ def _assert_schema(eng):
     assert books["nullable"] and isinstance(books["type"], JSON)
     with eng.connect() as connection:
         version = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert version == "0005_book_candidates"
+        assert version == "0006_status_at"
 
 
 def _seed(eng):
@@ -126,6 +126,7 @@ def test_init_stamps_legacy_database_without_data_loss(eng):
         connection.exec_driver_sql("ALTER TABLE sightings DROP COLUMN evidence_path")
         connection.exec_driver_sql("ALTER TABLE item_references DROP COLUMN bbox")
         connection.exec_driver_sql("ALTER TABLE observations DROP COLUMN book_candidates")
+        connection.exec_driver_sql("ALTER TABLE observations DROP COLUMN status_at")
         for name in FK_INDEXES:
             connection.exec_driver_sql(f"DROP INDEX {name}")
     assert "alembic_version" not in inspect(eng).get_table_names()
@@ -138,7 +139,7 @@ def test_init_stamps_legacy_database_without_data_loss(eng):
     _assert_schema(eng)
     before["sightings"] = [(*row, None) for row in before["sightings"]]
     before["item_references"] = [(*row, None) for row in before["item_references"]]
-    before["observations"] = [(*row, None) for row in before["observations"]]
+    before["observations"] = [(*row, None, None) for row in before["observations"]]
     assert _snapshot(eng) == before
 
 
@@ -187,6 +188,8 @@ def test_postgresql_sql_without_live_database():
     assert "ALTER TABLE item_references DROP COLUMN bbox" in sql
     assert "ALTER TABLE observations ADD COLUMN book_candidates JSON" in sql
     assert "ALTER TABLE observations DROP COLUMN book_candidates" in sql
+    assert "ALTER TABLE observations ADD COLUMN status_at TIMESTAMP WITH TIME ZONE" in sql
+    assert "ALTER TABLE observations DROP COLUMN status_at" in sql
     assert sql.count("VECTOR(384)") == 2
     for name, (table, column) in FK_INDEXES.items():
         assert f"CREATE INDEX {name} ON {table} ({column})" in sql and f"DROP INDEX {name}" in sql

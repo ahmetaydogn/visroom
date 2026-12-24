@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Annotated
 from urllib.parse import urlparse
 
@@ -21,9 +23,9 @@ from rq import Queue, Worker
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import jobs, llm, observation_books, removal, room_setup, ui_reads
 from .config import get_settings
@@ -70,14 +72,25 @@ class CrossSiteGuardMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def send_same_origin(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message)["Cross-Origin-Resource-Policy"] = "same-origin"
+            await send(message)
+
         if scope["type"] == "http" and scope["method"] not in SAFE_METHODS:
             headers = Headers(scope=scope)
             cross_site = headers.get("sec-fetch-site", "").strip().lower() == "cross-site"
             if cross_site or not all(map(_is_local_origin, headers.getlist("origin"))):
                 response = JSONResponse({"detail": "başka bir siteden gelen istek reddedildi"}, status_code=403)
-                await response(scope, receive, send)
+                await response(scope, receive, send_same_origin)
                 return
-        await self.app(scope, receive, send)
+        await self.app(scope, receive, send_same_origin)
+
+
+class VisroomAPI(FastAPI):
+    def build_middleware_stack(self) -> ASGIApp:
+        # Starlette 500 yanıtlarını add_middleware ile eklenen katmanların dışında üretir.
+        return CrossSiteGuardMiddleware(super().build_middleware_stack())
 
 
 @asynccontextmanager
@@ -87,9 +100,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     yield
 
 
-app = FastAPI(title="Visroom", version="0.1.0", lifespan=lifespan)
-app.add_middleware(CrossSiteGuardMiddleware)
-# Son eklenen en dışta çalışır. Kendi alan adını 127.0.0.1'e çözdüren site (DNS rebinding) hiçbir uca ulaşamaz.
+app = VisroomAPI(title="Visroom", version="0.1.0", lifespan=lifespan)
+# Kendi alan adını 127.0.0.1'e çözdüren site (DNS rebinding) hiçbir uca ulaşamaz.
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=[*sorted(LOCAL_HOSTS), "testserver"])
 WEB_DIR = Path(__file__).resolve().parent.parent.parent / "web"
 if not WEB_DIR.exists():  # docker içinde
@@ -265,10 +277,28 @@ def _queue_status() -> dict[str, bool | int | None]:
         return {"queue_visroom": None, "queue_voice": None, "workers": None, "redis_ok": False}
 
 
-def _media_bytes(media_dir: str | Path) -> int:
+_media_lock = Lock()
+_media_cache: tuple[Path, float, int] | None = None
+
+
+def _cached_media_bytes(media_dir: str | Path) -> int:
+    """Aynı anda gelen durum istekleri tek sayımı paylaşır."""
+    global _media_cache
+    root = Path(media_dir).resolve()
+    with _media_lock:
+        if _media_cache is not None:
+            folder, expires, total = _media_cache
+            if folder == root and time.monotonic() < expires:
+                return total
+        total = _media_bytes(root)
+        _media_cache = root, time.monotonic() + 300, total
+        return total
+
+
+def _media_bytes(root: Path) -> int:
     """Medya klasöründeki dosyaların toplam boyutu. Bağlantılar izlenmez, okunamayan dosya ve klasör atlanır."""
     total = 0
-    for folder, subfolders, names in os.walk(Path(media_dir).resolve()):
+    for folder, subfolders, names in os.walk(root):
         if Path(folder).resolve() != Path(folder):  # os.walk Windows dizin bağlantılarına (junction) girer
             subfolders.clear()
             continue
@@ -296,7 +326,7 @@ def system_status(request: Request):
         notebook_specialist_enabled=bool(s.notebook_specialist_weights.strip()),
         max_upload_bytes=MAX_UPLOAD_BYTES, video_max_upload_bytes=s.video_max_upload_bytes,
         video_max_seconds=s.video_max_candidates / s.video_sample_fps if s.video_sample_fps > 0 else 0,
-        video_delete_raw_after_process=s.video_delete_raw_after_process, media_bytes=_media_bytes(s.media_dir),
+        video_delete_raw_after_process=s.video_delete_raw_after_process, media_bytes=_cached_media_bytes(s.media_dir),
     )
 
 
@@ -805,14 +835,19 @@ def _queue_observation(db: Session, room_id: int, source: ObservationSource, pat
         db.rollback()
         Path(path).unlink(missing_ok=True)
         raise
+    return _enqueue_saved_observation(db, obs)
+
+
+def _enqueue_saved_observation(db: Session, obs: Observation) -> Observation:
     try:
         jobs.enqueue_observation(obs.id)
-    except RedisError as e:
+    except (RedisError, OSError) as e:
         # Hiçbir worker'ın görmeyeceği kayıt sonsuza kadar "queued" kalmasın.
         log.warning("gözlem %s kuyruğa eklenemedi (%s)", obs.id, type(e).__name__)
-        obs.status, obs.error = "failed", "İş kuyruğuna ulaşılamadı, dosya işlenmedi. Yeniden yükleyin."
+        message = "İş kuyruğuna ulaşılamadı. Taramayı biraz sonra yeniden dene."
+        obs.set_status("failed", message)
         db.commit()
-        raise HTTPException(503, f"{QUEUE_DOWN}; biraz sonra yeniden yükleyin") from None
+        raise HTTPException(503, message) from None
     return obs
 
 
@@ -846,6 +881,24 @@ def get_observation(obs_id: int, db: Session = Depends(get_session)):
     if not obs:
         raise HTTPException(404, "gözlem yok")
     return obs
+
+
+@app.post("/observations/{obs_id}/retry", response_model=ObservationOut)
+def retry_observation(obs_id: int, db: Session = Depends(get_session)):
+    obs = db.get(Observation, obs_id, with_for_update=True)
+    if obs is None:
+        raise HTTPException(404, "gözlem yok")
+    if not obs.can_retry_scan:
+        raise HTTPException(409, {
+            "code": "not_retryable", "message": "Yalnızca başarısız veya yarıda kalmış taramalar yeniden denenebilir.",
+        })
+    if resolve_media_path(obs.image_path, get_settings().media_dir) is None:
+        raise HTTPException(409, {
+            "code": "file_missing", "message": "Dosya artık yok. Fotoğrafı veya videoyu yeniden yükle.",
+        })
+    obs.set_status("queued")
+    db.commit()
+    return _enqueue_saved_observation(db, obs)
 
 
 @app.delete("/observations/{obs_id}")

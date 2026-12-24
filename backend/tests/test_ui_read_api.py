@@ -10,6 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 from PIL import Image
+from redis.exceptions import RedisError
 from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
 
@@ -17,7 +18,7 @@ with warnings.catch_warnings():
     warnings.filterwarnings("ignore", message="Using `httpx` with `starlette.testclient`")
     from fastapi.testclient import TestClient
 
-from app import main, whereabouts
+from app import main, models, whereabouts
 from app.config import get_settings
 from app.db import get_session
 from app.models import (
@@ -216,6 +217,7 @@ def test_preview_is_private_jpeg_for_photos_only(catalog, client, db_session):
     db_session.commit()
     response = client.get("/observations/2/image")
     assert response.status_code == 200 and response.headers["content-type"] == "image/jpeg"
+    assert response.headers["Cross-Origin-Resource-Policy"] == "same-origin"
     assert response.headers["cache-control"] == "private, max-age=300"
     with Image.open(BytesIO(response.content)) as image:
         assert image.format == "JPEG" and image.size == (480, 960)
@@ -309,6 +311,94 @@ def test_status_counts_active_states_separately(catalog, client, monkeypatch):
 
 
 @pytest.fixture
+def scan_file(monkeypatch):
+    path = Path(get_settings().media_dir) / "oda.jpg"
+    path.parent.mkdir()
+    path.write_bytes(b"oda")
+    monkeypatch.setattr(main.jobs, "enqueue_observation", Mock())
+    return str(path)
+
+
+@pytest.mark.parametrize("source", ["photo", "video"])
+@pytest.mark.parametrize("status", ["failed", "processing", "queued"])
+def test_retry_preserves_original_and_commits_before_queue(client, db_session, scan_file, source, status):
+    old = models.utcnow() - timedelta(days=1)
+    error = "İş kuyruğuna ulaşılamadı, dosya işlenmedi. Yeniden yükleyin." if status == "failed" else None
+    obs = Observation(source=source, image_path=scan_file, status=status, created_at=old, status_at=old, error=error)
+    db_session.add(obs)
+    db_session.commit()
+    path = f"/observations/{obs.id}"
+    before = client.get(path).json()
+    assert before["retryable"] and client.get("/observations").json()[0]["retryable"]
+    assert "Yeniden yükleyin" not in (before["error"] or "")
+
+    # SQLite kilit almaz. ORM'nin kilitli sorgu ürettiğini lehçeden bağımsız olarak denetle.
+    statements = []
+
+    @event.listens_for(db_session, "do_orm_execute")
+    def record_query(state):
+        statements.append(str(state.statement))
+
+    def enqueue(key):
+        assert not db_session.in_transaction()
+        assert key == obs.id and obs.status == "queued" and obs.error is None
+
+    main.jobs.enqueue_observation.side_effect = enqueue
+    start = models.utcnow()
+    result = client.post(path + "/retry")
+    assert result.status_code == 200
+    assert "FOR UPDATE" in statements[0]
+    assert result.json() == {**before, "status": "queued", "error": None, "stalled": False, "retryable": False}
+    assert start <= obs.status_at <= models.utcnow()
+    assert obs.image_path == scan_file and Path(scan_file).read_bytes() == b"oda"
+    again = client.post(path + "/retry")
+    assert again.status_code == 409 and again.json()["detail"]["code"] == "not_retryable"
+    main.jobs.enqueue_observation.assert_called_once_with(obs.id)
+
+
+@pytest.mark.parametrize("source,status", [
+    ("manual", "failed"), ("voice", "failed"), ("photo", "done"), ("video", "processing"), ("photo", "queued"),
+])
+def test_retry_rejects_other_sources_and_states(client, db_session, scan_file, source, status):
+    obs = Observation(source=source, status=status, image_path=scan_file)
+    db_session.add(obs)
+    db_session.commit()
+    assert obs.status_at is not None
+    assert not client.get("/observations/1").json()["retryable"]
+    response = client.post("/observations/1/retry")
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "not_retryable"
+    assert client.post("/observations/2/retry").status_code == 404
+    main.jobs.enqueue_observation.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["empty", "missing", "outside"])
+def test_retry_checks_file_only_on_post(client, db_session, scan_file, tmp_path, kind):
+    outside = tmp_path / "oda.jpg"
+    outside.write_bytes(b"oda")
+    path = {"empty": None, "missing": scan_file + ".yok", "outside": str(outside)}[kind]
+    obs = Observation(source="photo", status="failed", image_path=path, error="hata")
+    db_session.add(obs)
+    db_session.commit()
+    for row in (client.get("/observations").json()[0], client.get("/observations/1").json()):
+        assert row["retryable"] is bool(path) and "image_path" not in row
+    response = client.post("/observations/1/retry")
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "file_missing"
+    assert (obs.status, obs.error) == ("failed", "hata")
+    main.jobs.enqueue_observation.assert_not_called()
+
+
+def test_retry_redis_failure_keeps_file_and_allows_retry(client, db_session, scan_file):
+    obs = Observation(source="video", image_path=scan_file, status="failed")
+    db_session.add(obs)
+    db_session.commit()
+    main.jobs.enqueue_observation.side_effect = RedisError("gizli")
+    start = models.utcnow()
+    assert client.post("/observations/1/retry").status_code == 503
+    assert obs.status == "failed" and obs.status_at >= start and obs.retryable
+    assert "yeniden dene" in obs.error and "gizli" not in obs.error and Path(scan_file).is_file()
+
+
+@pytest.fixture
 def worker(db_session, monkeypatch):
     monkeypatch.setattr(pipeline, "SessionLocal", lambda: nullcontext(db_session))
     monkeypatch.setattr(pipeline, "_vision", Mock())
@@ -358,6 +448,8 @@ def test_processing_commit_failure_rolls_back_and_marks_failed(worker, db_sessio
     obs = Observation(source=ObservationSource.video)
     db_session.add(obs)
     db_session.commit()
+    now = models.utcnow() + timedelta(minutes=1)
+    monkeypatch.setattr(models, "utcnow", lambda: now)
     commit = db_session.commit
 
     def fail_first_commit():
@@ -372,6 +464,7 @@ def test_processing_commit_failure_rolls_back_and_marks_failed(worker, db_sessio
     db_session.rollback()
     db_session.refresh(obs)
     assert obs.status == "failed" and obs.error == "Gözlem kaydedilemedi."
+    assert obs.status_at == now.replace(tzinfo=None)
     pipeline._extract_frames.assert_not_called()
     pipeline.gpu_lock.assert_not_called()
 

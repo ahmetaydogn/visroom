@@ -18,18 +18,30 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   `queue_visroom`, `queue_voice`, `workers` alanları `null` olur. Anahtar, adres veya yerel yol döndürme.
   `video_max_seconds` değeri `video_max_candidates / video_sample_fps` ile hesaplanır.
   Kurulum ve Tara ekranları süre ve boyut sınırlarını bu uçtan okur.
+  Yalnızca `media_bytes` süreç içinde beş dakika saklanır. Süre `time.monotonic()` ile ölçülür.
+  Aynı anda gelen istekler kilit altında tek sayımı paylaşır. Medya dizini değişince yeniden sayılır.
+- `CrossSiteGuardMiddleware` tüm HTTP yanıtlarına `Cross-Origin-Resource-Policy: same-origin` ekler.
+  `/assets`, reddedilen istekler ve 500 yanıtları da kapsansın diye en dışta çalışır.
 - `PATCH /rooms/{id}` adı değiştirir. Ad çakışması 409 döner. `PATCH /anchors/{id}` ad, istem ve
   `shelf_levels` alır. Yalnızca raf sayısı `null` ile kaldırılabilir. `PATCH /items/{id}` ad, istem ve
   `aliases` metin listesi alır. Takma adlar `name_key` ile tekilleştirilir. Boş gövde 422 döner.
   Yalnızca gönderilen alanları yaz. Eşya istemi değiştiğinde referansları commit sonrası yeniden
   gömme kuyruğuna ekle. Eski gömmeleri koru. İlk RedisError veya OSError sonrasında döngüyü durdur,
   kuyruğa girmeyen referans sayısını tek uyarıda yaz. Düzenlemeyi geri alma.
-- Tarama durumları `queued` → `processing` → `done` veya `failed`. Worker ağır işten önce `processing`
-  durumunu kaydeder. `models.is_stalled` oluşturulalı altı saati aşan aktif gözlemleri belirler.
-  `ObservationOut.stalled` ve silme koruması aynı hesabı kullanır. Durum değişmez, otomatik tekrar yoktur.
+- Tarama durumları `queued` → `processing` → `done` veya `failed`. İlk kayıtta ve her geçişte `status_at` yazılır.
+  Worker ağır işten önce `processing` durumunu kaydeder. `models.is_stalled` son durumdan itibaren
+  kuyrukta 6 saati, işlemde 20 dakikayı (900 saniyelik RQ sınırı ve 5 dakika pay) aşan gözlemleri belirler.
+  `ObservationOut.stalled` ve silme koruması aynı hesabı kullanır. Otomatik tekrar yoktur.
+- `POST /observations/{id}/retry` gözlemi kilitler. Yalnızca `failed` veya `stalled` fotoğraf ve video
+  taramalarını kabul eder. Diğer durumlarda 409 `not_retryable`, `resolve_media_path` ile doğrulanamayan
+  dosyada 409 `file_missing` döner. Liste ve ayrıntıdaki `retryable` için durum ve kaynak koşullarına ek
+  olarak `image_path` dolu olmalıdır. Bu okumalarda dosya sistemine bakılmaz.
+  Durumu `queued` yap, hatayı temizle, commit sonrası işi kuyruğa ekle. Yanıt `ObservationOut` olur.
+  Redis hatasında dosya korunur, durum `failed` olur ve 503 döner. Oluşturma ve çekim zamanları korunur.
 - `backend/app/removal.py` silmeleri tek commit ile tamamlar. `DELETE /rooms/{id}`, `/anchors/{id}`,
   `/items/{id}` ve `/stacks/{id}` için herhangi bir süren tarama, `/observations/{id}` için yalnızca
-  hedefin süren taraması 409 `scan_active` döndürür. `stalled=true` engel olmaz.
+  hedefin süren taraması 409 `scan_active` döndürür. `stalled=true` engel olmaz. Süreler farklı olduğu
+  için en yeni kayıt yarıda kalmış olsa bile diğer etkin kayıtları denetle.
   Bağlı kayıt varsa `cascade=true` olmadan 409 `has_dependents` ve yalnızca
   pozitif `counts` döner. Oda silmede çapa veya gözlem üzerinden bağlı konumları bir kez say.
   Çapa ve gözlem kendi konumlarını, eşya ayrıca referanslarını ve yığın üyeliklerini siler.
@@ -57,6 +69,8 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   `0003_fk_indexes` göçü `sightings.observation_id`, `item_references.item_id` ve `anchors.room_id` indekslerini ekler.
   `0004_reference_bbox` ile `item_references.bbox`, `0005_book_candidates` ile `observations.book_candidates`
   boş kalabilen JSON sütunlarıdır. Adaylar yalnızca gerektiğinde yüklenir.
+  `0006_status_at` göçü saat dilimli `observations.status_at` sütununu ekler. Eski satırlar `NULL` kalır,
+  süre hesabında bu satırların `created_at` değeri kullanılır.
 - `backend/app/jobs.py`: iki RQ kuyruğu. Worker kuyrukları `voice visroom` sırasıyla dinler ve sıra önceliktir:
   kullanıcının beklediği ses işleri fotoğraf, video ve referans işlerinden önce alınır. Süren iş bölünmez.
   `rq` her işi ayrı süreçte (fork) çalıştırır: `pipeline._vision` dahil modeller işler arasında bellekte kalmaz,

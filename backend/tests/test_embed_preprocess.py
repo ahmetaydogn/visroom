@@ -1,5 +1,6 @@
 """DINOv2 kare dolgusu ve gömme akışı için GPU gerektirmeyen testler."""
 
+import logging
 import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -76,6 +77,61 @@ def test_pad_square_converts_to_rgb(mode, size):
 
 def test_embed_empty_skips_model_loading():
     assert Vision().embed([]) == []
+
+
+@pytest.fixture
+def transformers(monkeypatch):
+    torch = Mock(inference_mode=nullcontext)
+    torch.cuda.is_available.return_value = False
+    module = Mock()
+    module.AutoImageProcessor.from_pretrained.return_value.return_value.to.return_value = {}
+    module.pipeline.return_value.return_value = {"depth": Image.new("L", (2, 2))}
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "transformers", module)
+    return module
+
+
+@pytest.mark.parametrize("depth", [False, True])
+@pytest.mark.parametrize("missing", [None, "processor", "model"])
+def test_vision_loads_only_missing_component_online(transformers, caplog, depth, missing):
+    vision = Vision()
+    image = Image.new("RGB", (4, 3))
+    name = vision.s.depth_model if depth else vision.s.embed_model
+    processor = transformers.AutoImageProcessor.from_pretrained
+    model = (transformers.AutoModelForDepthEstimation if depth else transformers.AutoModel).from_pretrained
+    if missing == "processor":
+        # Gerçek metin: önbellekten söz etmez, eski metin denetimi bunu kaçırıp temiz kurulumu durduruyordu.
+        error = OSError(f"Can't load image processor for '{name}'.")
+        processor.side_effect = [error, processor.return_value]
+    if missing == "model":
+        model.side_effect = [OSError("Couldn't find them in the cached files"), model.return_value]
+    with caplog.at_level(logging.INFO, logger="visroom.worker.vision"):
+        for _ in range(2):
+            if depth:
+                assert vision.depth_map(image).shape == (3, 4)
+            else:
+                vision.embed([image])
+    local, download = call(name, local_files_only=True), call(name, local_files_only=False)
+    assert processor.call_args_list == ([local, download] if missing == "processor" else [local])
+    assert model.call_args_list == ([local, download] if missing == "model" else [local])
+    assert caplog.text.count("indiriliyor") == int(missing is not None)
+    if depth:
+        transformers.pipeline.assert_called_once_with(
+            "depth-estimation", model=model.return_value, image_processor=processor.return_value, device=-1,
+        )
+
+
+@pytest.mark.parametrize("error", [
+    RuntimeError("CUDA out of memory"), PermissionError("okunamadı"), ValueError("geçersiz model"),
+])
+def test_vision_does_not_download_on_unrelated_errors(transformers, error):
+    model = transformers.AutoModelForDepthEstimation.from_pretrained
+    model.side_effect = error
+    vision = Vision()
+    with pytest.raises(type(error), match=str(error)):
+        vision.depth_map(Image.new("RGB", (2, 2)))
+    model.assert_called_once_with(vision.s.depth_model, local_files_only=True)
+    transformers.pipeline.assert_not_called()
 
 
 def test_embed_pads_before_processing_and_normalizes_each_vector(monkeypatch):

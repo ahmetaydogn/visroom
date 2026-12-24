@@ -98,6 +98,7 @@ def observations(
     return [
         ObservationListOut(
             id=obs.id, room_id=obs.room_id, source=obs.source, status=obs.status, error=obs.error,
+            stalled=obs.stalled, retryable=obs.retryable,
             created_at=obs.created_at, room_name=room_name, sighting_count=total,
             preview_url=(f"/observations/{obs.id}/image"
                          if obs.source == ObservationSource.photo and obs.image_path

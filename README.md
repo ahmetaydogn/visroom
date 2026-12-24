@@ -191,7 +191,7 @@ Birden çok odan varsa hızlı yanıt ve dil modeline verilen olgular, son konum
 
 `POST /ask` ve `POST /voice/ask`, “Termosum nerede?” gibi tek eşyanın son yerini soran basit soruları dil modeli çağırmadan yanıtlar. `quick=true` ise aynı soruyu `POST /ask` üzerinden `{"question":"Termosum nerede?","use_llm":true}` gövdesiyle dil modeline de sorabilirsiniz. “Masanın üstünde ne var?” gibi tek bir çapadaki eşyaları listeleyen sorularda her zaman son konum kayıtları kullanılır. Bu durumda `quick=false` döner ve `use_llm` sonucu değiştirmez.
 
-`GET /status` kayıt ve tarama sayılarını, kuyruk uzunluklarını, worker sayısını, yükleme sınırlarını, etkin model ayarlarını ve medya klasörünün boyutunu bayt olarak döndürür. `video_max_seconds` videonun başından itibaren işlenen süreyi saniye cinsinden verir (`VIDEO_MAX_CANDIDATES / VIDEO_SAMPLE_FPS`). Redis'e ulaşılamazsa `redis_ok=false` olur. `queue_visroom`, `queue_voice` ve `workers` alanları `null` döner. Yanıtta anahtar, bağlantı adresi veya dosya yolu bulunmaz.
+`GET /status` kayıt ve tarama sayılarını, kuyruk uzunluklarını, worker sayısını, yükleme sınırlarını, etkin model ayarlarını ve medya klasörünün boyutunu bayt olarak döndürür. Yalnızca medya boyutu (`media_bytes`) beş dakika önbellekte tutulur. `video_max_seconds` videonun başından itibaren işlenen süreyi saniye cinsinden verir (`VIDEO_MAX_CANDIDATES / VIDEO_SAMPLE_FPS`). Redis'e ulaşılamazsa `redis_ok=false` olur. `queue_visroom`, `queue_voice` ve `workers` alanları `null` döner. Yanıtta anahtar, bağlantı adresi veya dosya yolu bulunmaz.
 
 ### Listeler ve tarama takibi
 
@@ -203,6 +203,7 @@ Birden çok odan varsa hızlı yanıt ve dil modeline verilen olgular, son konum
 | `GET /stacks` | Yığınlar ve üstten alta sıralı üyeleri |
 | `GET /observations` | Son gözlemler, oda adı, bilinen konum sayısı ve `preview_url`. `room_id` odayı seçer, `scans_only=true` yalnızca fotoğraf ve videoları getirir. |
 | `GET /observations/{id}`, `GET /observations/{id}/image` | Gözlem durumu veya yalnızca fotoğraflar için en fazla 960 piksellik JPEG önizlemesi |
+| `POST /observations/{id}/retry` | Başarısız veya yarıda kalmış fotoğraf ya da video taramasını kayıtlı dosyayla tekrar sıraya alır. Gövde gerekmez. Yanıt güncel gözlemdir. |
 | `GET /observations/{id}/sightings` | Konumu belirsiz tespitler dahil gözlemin sonuçları |
 | `GET /observations/{id}/books` | Henüz eklenmemiş kitap adayları, yazar, güven, güncel çapa adı ve biliniyorsa raf katı |
 | `POST /observations/{id}/books` | Örneğin `{"books":[{"key":"book-1","name":"Hobbit"}]}`. Yanıt eklenen eşyaları (`added`), atlanan adları (`skipped`) ve konumsuz eklenen sayısını (`unlocated`) içerir. |
@@ -213,7 +214,9 @@ Gözlem listesi ve eşya geçmişi en yeni kayıttan başlar. `limit` varsayıla
 
 Konumlarda, geçmişte, tarama sonuçlarında, sesli notta ve soru kanıtlarında `title` ekranda gösterilen “Masanın üstünde” gibi çekimli başlıktır. `text` kısa konum metnini korur. `last_seen` ve `most_frequent` içindeki `shelf_level` rafı alttan başlayarak 1’den itibaren belirtir. Kat bilinmiyorsa `null` döner.
 
-Fotoğraf ve video yüklemeleri önce kuyrukta bekler (`queued`). Worker işi alınca `processing`, başarıyla bitirince `done`, hata olursa `failed` görünür. Hata açıklaması `error` alanındadır. Oluşturulmasının üzerinden **altı saatten fazla** geçen bir gözlem hâlâ `queued` veya `processing` ise liste ve ayrıntıda `stalled=true` döner. Bu işaret durumu değiştirmez ve otomatik yeniden deneme başlatmaz.
+Fotoğraf ve video yüklemeleri önce kuyrukta bekler (`queued`). Worker işi alınca `processing`, başarıyla bitirince `done`, hata olursa `failed` görünür. Hata açıklaması `error` alanındadır. Kuyrukta **6 saati** veya işlemde **20 dakikayı** aşan taramalarda liste ve ayrıntı `stalled=true` döndürür. Bu işaret otomatik yeniden deneme başlatmaz.
+
+Tarama geçmişinde veya sonuç ekranında **Yeniden dene** düğmesini kullanabilirsiniz. Düğme, dosya yolu kayıtlı başarısız veya yarıda kalmış taramalarda görünür (`retryable=true`). Dosya ancak isteği gönderdiğinizde kontrol edilir. Dosya yoksa HTTP 409 `file_missing`, tarama artık uygun değilse HTTP 409 `not_retryable` döner. Yeniden deneme oluşturma ve çekim zamanlarını korur.
 
 ### Kısmi düzenleme
 
@@ -247,7 +250,7 @@ Başarıda `{"deleted":1}` gibi silinen kimlik döner. Kayıt yoksa HTTP 404 dö
 | `DELETE /sightings/{id}` | Tek konum ve varsa kanıt karesi. Son konum silinirse önceki geçerli kayıt kullanılır. |
 | `DELETE /items/{item_id}/references/{ref_id}` | Seçilen referans ve fotoğrafı. |
 
-**Süren tarama** varsa oda, çapa, eşya ve yığın silme işlemleri `cascade=true` verilse bile HTTP 409 ve `detail.code="scan_active"` döndürür. Gözlem silmede yalnızca hedef gözlemin durumu kontrol edilir. Tam altı saatte koruma sürer. `stalled=true` olan gözlem silmeyi engellemez.
+**Süren tarama** varsa oda, çapa, eşya ve yığın silme işlemleri `cascade=true` verilse bile HTTP 409 ve `detail.code="scan_active"` döndürür. Gözlem silmede yalnızca hedef gözlemin durumu kontrol edilir. İlgili süre sınırı aşılana kadar koruma sürer. `stalled=true` olan gözlem silmeyi engellemez.
 
 Veritabanı değişiklikleri tek işlemde kaydedilir. Ardından yalnızca `MEDIA_DIR` içinde kalan ve hiçbir kaydın kullanmadığı dosyalar silinir. Referans fotoğrafı ancak kendi kaydı da silinirse kaldırılır. Dosya silinemezse kayıt işlemi geçerli kalır ve uyarı günlüğe yazılır.
 
@@ -294,6 +297,8 @@ python -m app.referans_tekille
 ```
 
 `0005_book_candidates` göçü, taramadan çıkan kitap önerileri için `observations.book_candidates` JSON sütununu ekler. Eski gözlemlerde bu alan boş kalır.
+
+`0006_status_at` göçü, son durum değişikliğinin zamanını tutan `observations.status_at` sütununu ekler. Eski kayıtlarda ilk durum değişikliğine kadar süre hesabında `created_at` kullanılır.
 
 Geçerli sürümü `docker compose exec api alembic current` ile kontrol edebilirsiniz. Bağlantı adresi uygulamanın `DATABASE_URL` ayarından gelir. `backend/alembic.ini` içindeki `sqlalchemy.url` boş kalır.
 
@@ -487,7 +492,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2072 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2120 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### Oda kurma önerilerinin denetimi
 
@@ -696,4 +701,5 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev A16** — Aynı nesneyi videoda tek eşyaya yazma, eşya birleştirme, eklerken benzer eşyayı sorma ve özdeş referansları tekilleştirme.
 - [x] **Görev A17** — Yatak başlığını sandalye saymama ve üstünde çanta duran sandalyeyi kurulumda önerme.
 - [x] **Görev A18** — Kurulumda denetimin söylediği doğru mobilya adını kullanma.
+- [x] **Görev A19** — Taramayı yeniden deneme, medya boyutunu önbelleğe alma, modelleri önce diskten açma, köken koruması ve GitHub Actions testleri.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

@@ -260,6 +260,7 @@ nav [aria-current] { color: var(--ink); border-bottom-color: var(--focus); }
 .drop.hover { border-color: var(--focus); }
 .drop label { font-size: 1.1rem; }
 .scan-state { font-size: .92rem; }
+.scan-retry { margin-top: .5rem; }
 .book-list { max-width: 46rem; }
 .book-list .group { align-items: center; margin-bottom: .6rem; }
 .book-choice {

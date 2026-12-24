@@ -28,6 +28,7 @@ def isolate_settings(monkeypatch, tmp_path):
     for name in ("ITEM_VLM_MODEL", "ITEM_VLM_BASE_URL", "OPENROUTER_API_KEY", "SETUP_CHECK_ENABLED"):
         monkeypatch.delenv(name, raising=False)
     get_settings.cache_clear()
+    monkeypatch.setattr("app.main._media_cache", None)
     try:
         yield
     finally:

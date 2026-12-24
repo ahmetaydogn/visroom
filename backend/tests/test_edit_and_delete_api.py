@@ -7,7 +7,7 @@ from unittest.mock import Mock, call
 
 import pytest
 from redis.exceptions import RedisError
-from sqlalchemy import select
+from sqlalchemy import null, select
 from sqlalchemy.exc import IntegrityError
 
 with warnings.catch_warnings():
@@ -279,19 +279,29 @@ def test_active_scan_blocks_catalog_but_only_its_own_observation(client, catalog
     assert db_session.get(Observation, 2).status == status
 
 
+def test_processing_stall_allows_five_minutes_after_job_timeout():
+    assert main.jobs.OBSERVATION_JOB_TIMEOUT == 900
+    assert models.STALL_AFTER["processing"] == timedelta(seconds=main.jobs.OBSERVATION_JOB_TIMEOUT + 300)
+
+
 @pytest.mark.parametrize("status", ["queued", "processing", "done", "failed"])
 @pytest.mark.parametrize("seconds", [-1, 0, 1])
-def test_stalled_boundary_in_detail_list_and_delete(client, db_session, status, seconds, monkeypatch):
+@pytest.mark.parametrize("legacy", [True, False])
+def test_stalled_boundary_in_detail_list_and_delete(client, db_session, status, seconds, legacy, monkeypatch):
     now = datetime(2026, 12, 10, 12, tzinfo=timezone.utc)
     monkeypatch.setattr(models, "utcnow", lambda: now)
-    created_at = now - timedelta(hours=6, seconds=seconds)
-    db_session.add(Observation(id=1, status=status, source=ObservationSource.photo, created_at=created_at))
+    since = now - timedelta(minutes=20 if status == "processing" else 360, seconds=seconds)
+    db_session.add(Observation(
+        id=1, status=status, source=ObservationSource.photo, image_path="oda.jpg",
+        created_at=since if legacy else now - timedelta(days=1), status_at=null() if legacy else since,
+    ))
     db_session.add(Item(id=1, name="kalem", detector_prompt="pen"))
     db_session.commit()
     db_session.expire_all()
     active = status in {"queued", "processing"}
     for row in (client.get("/observations/1").json(), client.get("/observations").json()[0]):
         assert row["stalled"] is (active and seconds > 0)
+        assert row["retryable"] is (status == "failed" or row["stalled"])
         assert row["status"] == status
     for url in ("/items/1", "/observations/1"):
         response = client.delete(url)
@@ -301,11 +311,13 @@ def test_stalled_boundary_in_detail_list_and_delete(client, db_session, status, 
             assert response.json() == {"deleted": 1}
 
 
-def test_only_old_scan_can_be_deleted_while_new_scan_runs(client, db_session):
-    old = models.utcnow() - timedelta(days=1)
+def test_newer_stalled_scan_does_not_hide_older_active_scan(client, db_session):
+    now = models.utcnow()
     db_session.add_all([
-        Observation(id=1, status="processing", source=ObservationSource.video, created_at=old),
-        Observation(id=2, status="queued", source=ObservationSource.photo),
+        Observation(id=1, status="processing", source=ObservationSource.video,
+                    created_at=now - timedelta(hours=1), status_at=now - timedelta(hours=1)),
+        Observation(id=2, status="queued", source=ObservationSource.photo,
+                    created_at=now - timedelta(hours=2), status_at=now - timedelta(hours=2)),
         Stack(id=1, name="kitaplar"),
     ])
     db_session.commit()

@@ -119,7 +119,7 @@ def process_observation(observation_id: int, setup_key: int | None = None) -> No
         created: list[str] = []
         try:
             # Durum kare çıkarma ve GPU bekleyişi boyunca görünür olsun. Yarım kalan iş de buradan yeniden başlar.
-            obs.status, obs.error = "processing", None
+            obs.set_status("processing")
             session.commit()
             if is_video:
                 # Video çözme CPU ve disk işidir. Kilidi ancak kareler hazır olunca al, /ask boşuna beklemesin.
@@ -135,7 +135,8 @@ def process_observation(observation_id: int, setup_key: int | None = None) -> No
                     finally:
                         if s.unload_models_after_job:
                             vision().unload()
-            obs.status, obs.error = "done", None  # yeniden denenen gözlemde önceki hata kalmasın
+            # Konumlar ve son durum birlikte kalıcı olur. Kesilen iş geride kısmi konum bırakmaz.
+            obs.set_status("done")
             session.commit()
         except Exception as e:  # iş düşse bile kaydı işaretle
             for path in created:
@@ -145,10 +146,9 @@ def process_observation(observation_id: int, setup_key: int | None = None) -> No
                     log.warning("gözlem %s: kanıt dosyası silinemedi", observation_id, exc_info=True)
             try:
                 session.rollback()
-                obs.status = "failed"
                 # SQL hata metnindeki parametreler kayıtların içeriğini de taşır, hiç yazılmaz.
-                obs.error = (
-                    "Gözlem kaydedilemedi." if isinstance(e, SQLAlchemyError)
+                obs.set_status(
+                    "failed", "Gözlem kaydedilemedi." if isinstance(e, SQLAlchemyError)
                     else mask_local_paths(repr(e), s.media_dir)[:1000]
                 )
                 session.commit()

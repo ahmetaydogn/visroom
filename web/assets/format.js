@@ -129,6 +129,7 @@ export function privacy(status, scan = false) {
 }
 
 export function scanError(message = "") {
+  if (/kuyruğuna ulaşılamadı/.test(message)) return "İş kuyruğuna ulaşılamadı. Biraz sonra yeniden dene.";
   if (/zaman aşımı|Timeout/i.test(message)) return "Tarama zaman aşımına uğradı. Daha kısa bir kayıt dene.";
   if (/video kareleri|okunabilir kare/i.test(message)) return "Videodaki kareler okunamadı. Başka bir video dene.";
   if (/kaydedilemedi/i.test(message)) return "Gözlem kaydedilemedi. Taramayı yeniden başlat.";

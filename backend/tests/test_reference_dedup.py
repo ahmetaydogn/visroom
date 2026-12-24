@@ -60,7 +60,7 @@ def test_active_scan_blocks_command_but_stalled_does_not(files, db_session, args
     with pytest.raises(SystemExit, match="Tarama sürüyor"):
         referans_tekille.main(args)
     assert files[1].exists() and db_session.query(ItemReference).count() == 8
-    obs.created_at = utcnow() - timedelta(hours=7)
+    obs.status_at = obs.created_at = utcnow() - timedelta(hours=7)
     db_session.commit()
     referans_tekille.main(args)
     assert files[1].exists() == bool(args)

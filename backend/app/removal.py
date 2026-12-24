@@ -84,12 +84,12 @@ def _require(db: Session, model: type, row_id: int, label: str) -> None:
 
 
 def _check_scan(db: Session, observation_id: int | None = None) -> None:
-    query = select(Observation.status, Observation.created_at).where(Observation.status.in_(ACTIVE_STATUSES))
+    query = select(Observation.status, Observation.created_at, Observation.status_at).where(
+        Observation.status.in_(ACTIVE_STATUSES)
+    )
     if observation_id is not None:
         query = query.where(Observation.id == observation_id)
-    # En yenisi bile yarıda kalmışsa daha eskiler de silmeyi engellemez.
-    latest = db.execute(query.order_by(Observation.created_at.desc()).limit(1)).first()
-    if latest and not is_stalled(latest.status, latest.created_at):
+    if any(not is_stalled(*row) for row in db.execute(query)):
         raise HTTPException(409, {
             "code": "scan_active", "message": "Tarama sürüyor. Tamamlandıktan sonra yeniden deneyin.",
         })

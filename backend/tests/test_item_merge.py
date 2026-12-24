@@ -155,7 +155,7 @@ def test_active_scan_guard_matches_deletion(client, db_session, status):
     response = client.post("/items/1/merge", json={"into": 2})
     assert response.status_code == 409 and response.json()["detail"]["code"] == "scan_active"
     assert db_session.query(Item).count() == 3
-    obs.created_at = utcnow() - timedelta(hours=7)
+    obs.status_at = obs.created_at = utcnow() - timedelta(hours=7)
     db_session.commit()
     assert client.post("/items/1/merge", json={"into": 2}).status_code == 200
 

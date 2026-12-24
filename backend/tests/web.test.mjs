@@ -583,6 +583,45 @@ test("Raftaki 60 kitap tek tek bağlantı olur ve satırlara sarılabilir", t =>
   assert.match(css, /\.shelf-items\.spines\s*\{[^}]*max-width: 100%;[^}]*flex-wrap: wrap;/);
 });
 
+for (const view of [scans, scan]) {
+  test(`${view === scans ? "Geçmiş" : "Sonuç"} yeniden denemede tek istek gönderir ve takibe döner`, async t => {
+    const Element = stubDom(t);
+    const page = new Element("main");
+    const signal = new AbortController().signal;
+    const state = view === scan ? { status: "failed", error: "İş kuyruğuna ulaşılamadı." }
+      : { status: "processing", stalled: true };
+    const obs = { id: 7, source: "video", retryable: true, ...state };
+    const calls = [], navigation = [];
+    t.mock.method(globalThis, "fetch", async (path, options) => {
+      if (path === "/rooms") return Response.json([]);
+      if (path.startsWith("/observations?")) return Response.json([obs, { ...obs, id: 8, retryable: false }]);
+      if (path === "/observations/7") return Response.json(obs);
+      calls.push([path, options.method]);
+      return calls.length === 1 ? Response.json({ detail: { code: "file_missing" } }, { status: 409 })
+        : Response.json({ ...obs, status: "queued", stalled: false, retryable: false });
+    });
+    await view({
+      id: view === scan ? 7 : undefined, page, signal, title: new Element("h1"),
+      privacy: () => new Element("p"), api: (...args) => request(signal, ...args),
+      go: path => navigation.push(path), reload: () => navigation.push("yenile"),
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    if (view === scan) assert.match(page.textContent, /Biraz sonra yeniden dene/);
+    const buttons = tree(page).filter(n => n.tag === "button" && n.textContent === "Yeniden dene");
+    assert.equal(buttons.length, 1);
+    const [retry] = buttons;
+    const pending = retry.onclick();
+    assert.equal(retry.disabled, true);
+    await Promise.all([pending, retry.onclick()]);
+    assert.equal(retry.disabled, false);
+    assert.deepEqual(calls, [["/observations/7/retry", "POST"]]);
+    assert.deepEqual(navigation, []);
+    assert.ok(page.textContent.includes("Dosya artık yok. Fotoğrafı veya videoyu yeniden yükle."));
+    await retry.onclick();
+    assert.deepEqual(navigation, [view === scan ? "yenile" : "#/tara/7"]);
+  });
+}
+
 test("Tarama, raftan okunanları seçer, düzenlemeyi hatada korur ve ekledikten sonra sonuçlara odaklanır", async t => {
   const Element = stubDom(t);
   const page = new Element("div");

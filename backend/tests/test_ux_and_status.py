@@ -3,9 +3,11 @@ GPU, Redis, Ollama ve PostgreSQL gerektirmez."""
 
 import re
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -634,7 +636,6 @@ def test_blank_specialist_path_is_disabled(client, monkeypatch, redis_down):
 
 
 def test_media_bytes_counts_only_readable_files_inside_media(client, redis_down, media_file, tmp_path, monkeypatch):
-    assert client.get("/status").json()["media_bytes"] == 0  # klasör henüz yok
     media_file().write_bytes(b"x" * 100)
     media_file("foto.jpg", "observations").write_bytes(b"x" * 23)
     media_file("kilitli.jpg").write_bytes(b"x" * 1000)
@@ -660,6 +661,40 @@ def test_media_bytes_counts_only_readable_files_inside_media(client, redis_down,
     assert client.get("/status").json()["media_bytes"] == 123
 
 
+def test_status_media_cache_expires_and_tracks_directory(client, redis_down, media_file, tmp_path, monkeypatch):
+    clock = Mock(return_value=100)
+    monkeypatch.setattr(main, "time", SimpleNamespace(monotonic=clock))
+    count = Mock(wraps=main._media_bytes)
+    monkeypatch.setattr(main, "_media_bytes", count)
+    assert client.get("/status").json()["media_bytes"] == 0  # klasör henüz yok
+    media_file().write_bytes(b"123")
+    clock.return_value = 399.99
+    assert client.get("/status").json()["media_bytes"] == 0
+    clock.return_value = 400
+    assert client.get("/status").json()["media_bytes"] == 3
+    other = tmp_path / "ikinci"
+    other.mkdir()
+    (other / "test.jpg").write_bytes(b"12")
+    get_settings().media_dir = str(other)
+    assert client.get("/status").json()["media_bytes"] == 2
+    assert count.call_count == 3
+
+
+def test_concurrent_status_requests_share_one_count(monkeypatch, tmp_path):
+    start = Barrier(8, timeout=5)
+    count = Mock(wraps=main._media_bytes)
+    monkeypatch.setattr(main, "_media_bytes", count)
+    (tmp_path / "test.jpg").write_bytes(b"123")
+
+    def read(_):
+        start.wait()
+        return main._cached_media_bytes(tmp_path)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert list(pool.map(read, range(8))) == [3] * 8
+    count.assert_called_once()
+
+
 # --------------------------------------------------------------------------- GET /observations
 
 def test_observations_newest_first_with_limit(home, client, db_session):
@@ -675,7 +710,7 @@ def test_observations_newest_first_with_limit(home, client, db_session):
     body = client.get("/observations").json()
     assert len(body) == 20 and [o["id"] for o in body[:3]] == [ids[1], ids[2], ids[0]]  # eşit zamanda yeni kayıt önce
     assert set(body[0]) == {
-        "id", "room_id", "source", "status", "stalled", "error", "created_at",
+        "id", "room_id", "source", "status", "stalled", "retryable", "error", "created_at",
         "room_name", "sighting_count", "preview_url",
     }
     assert [o["id"] for o in client.get("/observations?limit=1").json()] == [ids[1]]

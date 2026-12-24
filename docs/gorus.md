@@ -39,6 +39,12 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
 - Tespit istemleri virgülle eşanlamlı alabilir (`textmatch.prompt_list`): "bottle, plastic bottle". Kelime seçimi
   çok önemli: "water bottle" 3/6, "bottle" 6/6; "notebook" laptop ile karışıyor, "open notebook" daha iyi.
 - `backend/app/worker/`: GPU işleri (`vision.py` modeller, `pipeline.py` akış, `matching.py` eşleştirme).
+  DINOv2 ve Depth Anything için `vision._load_pretrained` her bileşeni önce `local_files_only=True` ile açar.
+  `OSError` gelirse bilgi satırı yazıp o bileşeni indirir. Hata metnine bakma: eksik önbellekte her bileşenin
+  metni farklıdır. Bellek ve izin hatalarını yeniden deneme. Derinlikte `AutoImageProcessor` ve `AutoModelForDepthEstimation` nesnelerini doğrudan
+  `pipeline` işlevine ver. RQ her işte yeni süreç açar, disk önbelleği işler arasında kalır.
+  `process_observation` konumları ve `done` durumunu tek commit ile kaydeder. Kesintide kısmi konum kalmaz.
+  Tek worker aynı gözlemin ikinci işinde `done` görürse dosyayı açmadan ve GPU kilidi almadan döner.
   `pipeline._detect_frame` fotoğraf ve seçilen her video karesi için ana geçiş, destek geçişi, mobilyaya ikinci bakış,
   kesik kitaplık yedeği ve TV ünitesi sırasını izler. `vision.second_look` raflı çapaların ve eşyaların istemleri
   çıkarıldıktan sonra kalan tüm çapa gruplarını tek geçişte arar. Uygun istem yoksa geçişi atla.

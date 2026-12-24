@@ -18,20 +18,26 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .config import get_settings
 from .db import Base
+from .jobs import OBSERVATION_JOB_TIMEOUT
 
 EMBED_DIM = get_settings().embed_dim
-ACTIVE_STATUSES = frozenset({"queued", "processing"})  # worker bu gözlemlerin dosyasına hâlâ ihtiyaç duyar
+STALL_AFTER = {
+    "queued": timedelta(hours=6),
+    "processing": timedelta(seconds=OBSERVATION_JOB_TIMEOUT, minutes=5),  # RQ süresine 5 dakika pay
+}
+ACTIVE_STATUSES = frozenset(STALL_AFTER)  # worker bu gözlemlerin dosyasına hâlâ ihtiyaç duyar
 
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def is_stalled(status: str, created_at: datetime) -> bool:
-    """Altı saati aşan aktif gözlemi yarıda kalmış say. SQLite saat dilimini saklamaz."""
-    if created_at.tzinfo is None:
-        created_at = created_at.replace(tzinfo=timezone.utc)
-    return status in ACTIVE_STATUSES and created_at < utcnow() - timedelta(hours=6)
+def is_stalled(status: str, created_at: datetime, status_at: datetime | None = None) -> bool:
+    """Eski kayıtlarda durum zamanı yoktur. SQLite saat dilimini saklamaz."""
+    since = status_at or created_at
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    return status in ACTIVE_STATUSES and since < utcnow() - STALL_AFTER[status]
 
 
 class Relation(str, enum.Enum):
@@ -112,7 +118,25 @@ class Observation(Base):
     status: Mapped[str] = mapped_column(String(20), default="queued")  # queued → processing → done/failed
     error: Mapped[str | None] = mapped_column(String(1000))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    status_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=utcnow)
     book_candidates: Mapped[list[dict] | None] = mapped_column(JSON(none_as_null=True), deferred=True)
+
+    def set_status(self, status: str, error: str | None = None) -> None:
+        self.status, self.error, self.status_at = status, error, utcnow()
+
+    @property
+    def stalled(self) -> bool:
+        return is_stalled(self.status, self.created_at, self.status_at)
+
+    @property
+    def can_retry_scan(self) -> bool:
+        return self.source in (ObservationSource.photo, ObservationSource.video) and (
+            self.status == "failed" or self.stalled
+        )
+
+    @property
+    def retryable(self) -> bool:
+        return bool(self.image_path) and self.can_retry_scan
 
 
 class Sighting(Base):

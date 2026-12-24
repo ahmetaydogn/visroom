@@ -91,6 +91,17 @@ def _load_detector(weights: str):
     return YOLOE(weights)
 
 
+def _load_pretrained(component, name: str):
+    """Model diskteyse internete hiç çıkma. Eksik önbellek her bileşende ayrı metinli OSError verir, metne bakma."""
+    try:
+        return component.from_pretrained(name, local_files_only=True)
+    except PermissionError:
+        raise
+    except OSError:
+        log.info("%s önbellekten açılamadı, Hugging Face üzerinden indiriliyor.", name)
+    return component.from_pretrained(name, local_files_only=False)
+
+
 def _weights_available(weights: str) -> bool:
     if Path(weights).is_file():
         return True
@@ -241,8 +252,8 @@ class Vision:
 
         if self._embedder is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
-            proc = AutoImageProcessor.from_pretrained(self.s.embed_model)
-            model = AutoModel.from_pretrained(self.s.embed_model).to(device).eval()
+            proc = _load_pretrained(AutoImageProcessor, self.s.embed_model)
+            model = _load_pretrained(AutoModel, self.s.embed_model).to(device).eval()
             self._embedder = (proc, model, device)
         proc, model, device = self._embedder
         with torch.inference_mode():
@@ -255,11 +266,13 @@ class Vision:
     # --- derinlik (Depth Anything V2): önde/arkada ayrımı ---
     def depth_map(self, image: Image.Image) -> np.ndarray:
         import torch
-        from transformers import pipeline
+        from transformers import AutoImageProcessor, AutoModelForDepthEstimation, pipeline
 
         if self._depth is None:
             device = 0 if torch.cuda.is_available() else -1
-            self._depth = pipeline("depth-estimation", model=self.s.depth_model, device=device)
+            proc = _load_pretrained(AutoImageProcessor, self.s.depth_model)
+            model = _load_pretrained(AutoModelForDepthEstimation, self.s.depth_model)
+            self._depth = pipeline("depth-estimation", model=model, image_processor=proc, device=device)
         depth = self._depth(image)["depth"]
         return np.asarray(depth.resize(image.size), dtype=np.float32)
 

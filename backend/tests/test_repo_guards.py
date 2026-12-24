@@ -93,6 +93,25 @@ def test_env_example_covers_all_settings():
         assert filled == 0
 
 
+def test_github_actions_runs_offline_suite_with_read_only_permissions():
+    source = (REPO / ".github/workflows/test.yml").read_text(encoding="utf-8")
+    workflow = yaml.safe_load(source)
+    assert workflow["on"] == {event: {"branches": ["main"]} for event in ("push", "pull_request")}
+    assert workflow["permissions"] == {"contents": "read"} and "secrets" not in source.lower()
+    assert workflow["concurrency"]["cancel-in-progress"] is True
+    assert "github.ref" in workflow["concurrency"]["group"]
+    job = workflow["jobs"]["test"]
+    assert job["runs-on"] == "ubuntu-latest" and job["timeout-minutes"] == 15
+    assert job["defaults"]["run"]["working-directory"] == "backend"
+    steps = job["steps"]
+    actions = {s["uses"].split("@")[0]: s.get("with", {}) for s in steps if "uses" in s}
+    assert actions["actions/setup-python"]["python-version"] == "3.12"
+    assert actions["actions/setup-node"]["node-version"] == "22"
+    assert [s["run"] for s in steps if "run" in s] == [
+        'pip install -e ".[dev]"', "python -m pytest -q -W error -p no:cacheprovider",
+    ]
+
+
 def test_docker_compose_security_and_vram_guards():
     services = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
 

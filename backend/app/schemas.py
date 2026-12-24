@@ -2,14 +2,14 @@ from datetime import datetime
 from typing import Annotated, Any, Self
 
 from pydantic import (
-    AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, computed_field,
+    AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints,
     field_serializer, field_validator, model_validator,
 )
 from pydantic.json_schema import SkipJsonSchema
 
 from .config import get_settings
 from .media import mask_local_paths
-from .models import ObservationSource, Relation, is_stalled
+from .models import ObservationSource, Relation
 from .textmatch import name_key
 
 # models.py sütun sınırları. PostgreSQL uzun değeri 500 ile reddetmeden önce 422 dönülür.
@@ -207,14 +207,13 @@ class ObservationOut(BaseModel):
     status: str
     error: str | None
     created_at: datetime
-
-    @computed_field
-    @property
-    def stalled(self) -> bool:
-        return is_stalled(self.status, self.created_at)
+    stalled: bool
+    retryable: bool
 
     @field_serializer("error")
     def safe_error(self, value: str | None) -> str | None:
+        if value and self.retryable:
+            value = value.removesuffix(" Yeniden yükleyin.")  # Eski kuyruk hatasında dosya hâlâ kullanılabilir.
         # Eski kayıtlardaki hata metni de yerel yolu açığa çıkarmasın.
         return mask_local_paths(value, get_settings().media_dir) if value else value
 

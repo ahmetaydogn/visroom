@@ -18,6 +18,12 @@ function responseError(status, detail) {
   if (status === 409 && detail?.code === "scan_active") {
     return new Feedback("Tarama sürerken bu kaydı silemezsin. Tarama bitince yeniden dene.");
   }
+  if (status === 409 && detail?.code === "file_missing") {
+    return new Feedback("Dosya artık yok. Fotoğrafı veya videoyu yeniden yükle.");
+  }
+  if (status === 409 && detail?.code === "not_retryable") {
+    return new Feedback("Bu tarama şu anda yeniden denenemez. Durumu yenile.");
+  }
   if (status === 422 && detail?.code === "multiple_rooms") {
     return new Feedback(detail.message, "text");
   }

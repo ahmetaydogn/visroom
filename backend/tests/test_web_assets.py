@@ -13,6 +13,7 @@ with warnings.catch_warnings():
     warnings.filterwarnings("ignore", message="Using `httpx` with `starlette.testclient`")
     from fastapi.testclient import TestClient
 
+from app.db import get_session
 from app.main import WEB_DIR, app
 
 ASSETS = WEB_DIR / "assets"
@@ -22,6 +23,30 @@ ASSETS = WEB_DIR / "assets"
 def client():
     # Bağlam yöneticisi kullanma. Sunucunun veritabanı açılışı bu teste ait değil.
     return TestClient(app)
+
+
+@pytest.mark.parametrize("method,path,headers,status", [
+    ("GET", "/", {}, 200),
+    ("GET", "/assets/app.js", {}, 200),
+    ("GET", "/assets/yok.js", {}, 404),
+    ("GET", "/", {"Host": "yabanci.example"}, 400),
+    ("POST", "/observations/1/retry", {"Origin": "https://yabanci.example"}, 403),
+    ("GET", "/yok", {}, 404),
+])
+def test_same_origin_on_all_responses(client, method, path, headers, status):
+    response = client.request(method, path, headers=headers)
+    assert response.status_code == status
+    assert response.headers["Cross-Origin-Resource-Policy"] == "same-origin"
+
+
+def test_same_origin_on_server_error(monkeypatch):
+    def unavailable():
+        raise RuntimeError("bağlantı yok")
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, unavailable)
+    response = TestClient(app, raise_server_exceptions=False).get("/rooms")
+    assert response.status_code == 500
+    assert response.headers["Cross-Origin-Resource-Policy"] == "same-origin"
 
 
 def test_csp_only_for_shell(client):
