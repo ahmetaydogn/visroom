@@ -495,6 +495,17 @@ def delete_anchor(anchor_id: int, cascade: bool = False, db: Session = Depends(g
 
 
 # --- eşyalar ---
+def _has_where(where: str | None, room_id: int | None) -> bool:
+    """Boşluk dışındaki konum cümlesi için oda zorunludur; yalnızca boşluktan oluşan metin yok sayılır."""
+    if not (where and where.strip()):
+        return False
+    if room_id is None:
+        raise HTTPException(422, {
+            "code": "room_required", "field": "room_id", "message": "Konum cümlesi için oda seç.",
+        })
+    return True
+
+
 @app.post("/items", response_model=ItemOut)
 def create_item(
     # "name: ItemName = Form(...)" yazımında FastAPI, ItemName'in doğrulayıcılarını sessizce atlar.
@@ -508,20 +519,19 @@ def create_item(
 ):
     """'Bu benim termosum, çalışma masamın üstünde': ad + referans foto + isteğe bağlı konum cümlesi.
     detector_prompt virgülle birden çok istem alabilir: "thermos, bottle".
-    Hepsi tek commit'te yazılır: konum (olmayan oda → 404, anlaşılmayan cümle → 422) ya da fotoğraf (400/413)
-    hatalıysa yarım kayıt kalmaz. Gömme işi ancak commit başarılı olunca kuyruğa atılır."""
+    Hepsi tek commit'te yazılır: konum (odasız cümle → 422, olmayan oda → 404, anlaşılmayan cümle → 422) ya da
+    fotoğraf (400/413) hatalıysa yarım kayıt kalmaz. Gömme işi ancak commit başarılı olunca kuyruğa atılır."""
+    has_where = _has_where(where, room_id)
     alias_names = [a.strip() for a in aliases.split(",") if a.strip()]
     item = Item(name=name, detector_prompt=detector_prompt, aliases=alias_names)
-    db.add(item)
-    db.flush()
-    sg = None
-    if where and room_id is not None:
-        sg = _manual_sighting(db, item.id, ManualSightingIn(room_id=room_id, text=where))
     ref = None
-    if image is not None:
-        ref = ItemReference(item_id=item.id, image_path=_save_upload(image, "references"))
-        db.add(ref)
     try:
+        db.add(item)
+        db.flush()
+        sg = _manual_sighting(db, item.id, ManualSightingIn(room_id=room_id, text=where)) if has_where else None
+        if image is not None:
+            ref = ItemReference(item_id=item.id, image_path=_save_upload(image, "references"))
+            db.add(ref)
         db.commit()
     except BaseException:
         db.rollback()
@@ -684,7 +694,7 @@ def _placement_room_mentions(
 
 def _manual_sighting(
     db: Session, item_id: int, body: ManualSightingIn, stack_detail: dict | None = None, *,
-    source: ObservationSource = ObservationSource.manual,
+    source: ObservationSource = ObservationSource.manual, observation_id: int | None = None,
 ) -> Sighting:
     """Elle veya sesle bildirilen konumu hazırla. İşlemi çağıran tamamlar. Oda veya çapa yoksa 404.
     Çapası ya da ilişkisi belirsiz konum hiç yazılmaz (422): yanlış konum, konum olmamasından kötüdür.
@@ -742,11 +752,13 @@ def _manual_sighting(
         shelf = parse_shelf_level(body.text, anchor.shelf_levels)
     if shelf is not None:
         detail["shelf_level"] = shelf
-    obs = Observation(room_id=body.room_id, source=source, status="done")
-    db.add(obs)
-    db.flush()
+    if observation_id is None:
+        obs = Observation(room_id=body.room_id, source=source, status="done")
+        db.add(obs)
+        db.flush()
+        observation_id = obs.id
     sg = Sighting(
-        item_id=item_id, observation_id=obs.id, anchor_id=anchor.id, relation=Relation(relation),
+        item_id=item_id, observation_id=observation_id, anchor_id=anchor.id, relation=Relation(relation),
         detail=detail, confidence=1.0,
     )
     db.add(sg)
@@ -799,7 +811,7 @@ def delete_stack(stack_id: int, db: Session = Depends(get_session)):
 def create_stack(body: StackIn, db: Session = Depends(get_session)):
     """Kitap yığını. Boş başlık ya da aynı kitap iki kez geçerse 400 (StackMember birincil anahtarı çakışırdı → 500).
     Tekrar kontrolü ve kayıtlı kitap araması name_key ile: 'İnce Memed' ve ' ince memed ' aynı kitaptır.
-    'where' verilip oda yoksa 404, konum anlaşılmazsa 422 döner; tek commit olduğundan yarım yığın kalmaz."""
+    'where' odasız verilirse 422, oda yoksa 404, konum anlaşılmazsa 422 döner; bütün yığın tek gözleme bağlanır."""
     seen: set[str] = set()
     for title in body.titles:
         key = name_key(title)
@@ -808,28 +820,36 @@ def create_stack(body: StackIn, db: Session = Depends(get_session)):
         if key in seen:
             raise HTTPException(400, f"yığında aynı kitap birden çok kez geçiyor: {title.strip()}")
         seen.add(key)
+    has_where = _has_where(body.where, body.room_id)
     known: dict[str, Item] = {}
     for it in db.scalars(select(Item).order_by(Item.id)):
         known.setdefault(name_key(it.name), it)
     stack = Stack(name=body.name)
-    db.add(stack)
-    db.flush()
     ids = []
-    for pos, title in enumerate(body.titles, start=1):
-        item = known.get(name_key(title))
-        if item is None:
-            item = Item(name=title.strip(), detector_prompt="book", aliases=[])
-            db.add(item)
-            db.flush()
-        db.add(StackMember(stack_id=stack.id, item_id=item.id, position=pos))
-        ids.append(item.id)
-        if body.where and body.room_id is not None:
-            sg = _manual_sighting(
-                db, item.id, ManualSightingIn(room_id=body.room_id, text=body.where),
-                stack_detail={"stack_position": pos, "stack_size": len(body.titles)},
-            )
-            sg.stack_id = stack.id
-    db.commit()
+    observation_id: int | None = None
+    try:
+        db.add(stack)
+        db.flush()
+        for pos, title in enumerate(body.titles, start=1):
+            item = known.get(name_key(title))
+            if item is None:
+                item = Item(name=title.strip(), detector_prompt="book", aliases=[])
+                db.add(item)
+                db.flush()
+            db.add(StackMember(stack_id=stack.id, item_id=item.id, position=pos))
+            ids.append(item.id)
+            if has_where:
+                sg = _manual_sighting(
+                    db, item.id, ManualSightingIn(room_id=body.room_id, text=body.where),
+                    stack_detail={"stack_position": pos, "stack_size": len(body.titles)},
+                    observation_id=observation_id,
+                )
+                observation_id = sg.observation_id
+                sg.stack_id = stack.id
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
     return StackOut(id=stack.id, name=stack.name, item_ids=ids)
 
 

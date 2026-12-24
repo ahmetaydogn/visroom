@@ -111,7 +111,7 @@ Her işte geçerli olanlar:
 - **Arayüz:** Derleme, CDN, satır içi betik ve `innerHTML` yok. Sunucu metnini `textContent` ile yaz.
 
 ## Komutlar
-GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **2172 passed**.
+GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **2180 passed**.
 Arayüz testlerini proje kökünde `node --test backend/tests/web.test.mjs` ile de çalıştırabilirsin.
 Node bulunmazsa pytest yalnızca bu adımı atlar.
 

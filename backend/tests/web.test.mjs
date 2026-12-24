@@ -1357,6 +1357,21 @@ test("Birden çok oda hatası cümle alanında veya form sonunda yeniden gönder
   });
 });
 
+test("Odasız konum cümlesi hatası oda alanına bağlanır", async t => {
+  const detail = { code: "room_required", field: "room_id", message: "Konum cümlesi için oda seç." };
+  t.mock.method(globalThis, "fetch", async () => Response.json({ detail }, { status: 422 }));
+  await assert.rejects(request(new AbortController().signal, "/items", new FormData()), error => {
+    assert.ok(error instanceof Feedback);
+    assert.equal(error.message, detail.message);
+    assert.deepEqual(error.fields, { room_id: detail.message });
+    assert.equal(error.retryRoom, undefined);
+    assert.deepEqual(mapErrors(error, new Set(["room_id", "where"])), {
+      fields: new Map([["room_id", detail.message]]), general: "",
+    });
+    return true;
+  });
+});
+
 test("Oda çelişkisi alanda görünür ve ancak tıklanınca yeni odayla gönderilir", async t => {
   const Element = stubDom(t);
   const label = new Element("small");

@@ -80,7 +80,10 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
 ## Metin, konum ve yanıtlar
 - `backend/app/textmatch.py`: Türkçe ad eşleştirme (ekler, ünsüz yumuşaması) ve "üstünde / en alt rafta" ayrıştırma.
   `parse_placement` cümledeki asıl çapayı, ilişkiyi ve komşuları bulur, belirsizse `None` döner.
-  Elle bildirim, sesli not, eşya ve yığın eklerken verilen `where` aynı `main._manual_sighting` yolundan yazılır.
+  Elle bildirim, sesli not, `POST /items` ve `POST /stacks` ile verilen `where` aynı `main._manual_sighting` yolundan yazılır.
+  `POST /items` ve `POST /stacks` uçlarında `where` boşluk dışında metin içeriyor ve `room_id` yoksa hiçbir kayıt veya dosya
+  oluşturulmadan 422 `room_required` (`field="room_id"`) döner; yalnızca boşluktan oluşan `where` yok sayılır.
+  Bir yığının konumları tek `Observation(source=manual)` satırında toplanır.
   Çapa veya ilişki belirsizse 422 döner. `room_mentions` tam oda adlarını bulur, daha uzun eşya ve mobilya
   adlarının içindeki sözcükleri ayırır. Birden çok farklı oda geçerse 422 `multiple_rooms` döner.
   Mesaj odaları ilk geçtikleri sırayla listeler. Bu kontrol sesli notta oda seçiminden önce de uygulanır.

@@ -107,6 +107,7 @@ Eşya sayfasında **Son görüldüğü yer** bölümünde varsa o kaydın kanıt
 
 Elle bildirimde, sesli notta, eşya ve yığın eklerken yalnızca eşyanın şimdi bulunduğu odayı belirt. “Yatak odası kumandası” veya “salon sehpası” gibi kayıtlı eşya ve mobilya adlarının içindeki oda adları ayrıca sayılmaz.
 
+- `POST /items` ve `POST /stacks` isteklerinde `where` boşluk dışında metin içeriyor ancak `room_id` verilmemişse API hiçbir eşya, yığın veya dosya kaydetmeden HTTP 422 ve `detail.code="room_required"` (`detail.field="room_id"`) döndürür. Yalnızca boşluktan oluşan `where` yok sayılır. Konum cümlesiyle eklenen bir yığının bütün konumları tek `manual` gözlemine bağlanır.
 - Birden çok farklı oda belirtirsen API kayıt yapmadan HTTP 422 ve `detail.code="multiple_rooms"` döndürür. Bu kural oda seçmediğin sesli notlarda da geçerlidir. Mesaj odaları cümledeki sırayla listeler ve konum alanında, bu alan yoksa form sonunda görünür. Yeniden gönderme düğmesi çıkmaz.
 - Tek bir oda belirtirsen ve bu oda seçtiğinden farklıysa API kayıt yapmadan HTTP 422 ve `detail.code="room_mismatch"` döndürür. Yanıtta iki odanın da adı ve kimliği bulunur. Oda alanındaki düğmeyle söylediğin odayı seçip tek dokunuşla yeniden gönderebilirsin.
 
@@ -501,7 +502,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2172 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2180 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### Oda kurma önerilerinin denetimi
 
@@ -713,4 +714,5 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev A19** — Taramayı yeniden deneme, medya boyutunu önbelleğe alma, modelleri önce diskten açma, köken koruması ve GitHub Actions testleri.
 - [x] **Görev A20** — Fotoğraf veya video notundan ad, sahiplik ve seçim önerme, kaçan nesneleri bulma ve onaydan sonra tarama.
 - [x] **Görev A21** — Videodaki konuşmayı yerelde yazıya dökme ve her nesneyi söylendiği andaki karelerde bulma.
+- [x] **Görev A22** — Odasız konum cümlesini `room_required` ile reddetme ve yığın konumlarını tek gözlemde toplama.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

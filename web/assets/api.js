@@ -27,6 +27,9 @@ function responseError(status, detail) {
   if (status === 422 && detail?.code === "multiple_rooms") {
     return new Feedback(detail.message, "text");
   }
+  if (status === 422 && detail?.code === "room_required") {
+    return new Feedback(detail.message, detail.field);
+  }
   if ([409, 422].includes(status) && detail?.field && detail.message) {
     return new Feedback(detail.message, detail.field);
   }

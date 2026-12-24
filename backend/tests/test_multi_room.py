@@ -103,6 +103,18 @@ def test_mismatch_rejects_entire_write(api, home, db_session, monkeypatch, path)
     _assert_no_writes(db_session)
 
 
+def test_stack_failure_after_first_book_leaves_no_observation(api, home, db_session):
+    """İlk kitap kendi adındaki oda sözcüğünü örter, ikinci kitapta oda çelişkisi çıkınca gözlem de geri alınır."""
+    response = api.post("/stacks", json={
+        "name": "romanlar",
+        "titles": ["Yatak odası günlüğü", "Oblomov", "Nutuk"],
+        "room_id": home.living.id,
+        "where": "Yatak odası günlüğü masanın üstünde",
+    })
+    assert response.status_code == 422 and response.json()["detail"]["code"] == "room_mismatch"
+    _assert_no_writes(db_session)
+
+
 @pytest.mark.parametrize("path", ["manual", "voice", "voice_auto", "stack", "item"])
 @pytest.mark.parametrize("text, names", [
     ("salondan aldım mutfaktaki masanın üstünde", "salon, mutfak"),

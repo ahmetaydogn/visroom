@@ -14,7 +14,7 @@ with warnings.catch_warnings():
 
 from app import main
 from app.db import get_session
-from app.models import Item, ItemReference, Relation, Room, Sighting, Stack
+from app.models import Item, ItemReference, Observation, ObservationSource, Relation, Room, Sighting, Stack, StackMember
 
 
 @pytest.fixture
@@ -233,6 +233,75 @@ def test_stack_ok_with_shelf(api):
     rows = db.query(Sighting).order_by(Sighting.id).all()
     assert [(s.relation, s.detail["shelf_level"], s.detail["stack_position"]) for s in rows] == [
         (Relation.inside, 1, 1), (Relation.inside, 1, 2)]
+
+
+@pytest.mark.parametrize("where", ["masanın üstünde", "  masanın üstünde \n"])
+def test_where_without_room_422_leaves_nothing(api, where):
+    client, db, enqueue, tmp_path = api
+    expected = {"code": "room_required", "field": "room_id", "message": "Konum cümlesi için oda seç."}
+    r = client.post("/items", data={"name": "termos", "detector_prompt": "thermos", "where": where}, files=_files())
+    assert r.status_code == 422 and r.json()["detail"] == expected
+    r = client.post("/stacks", json={"name": "yığın", "titles": ["Oblomov", "Devlet"], "where": where})
+    assert r.status_code == 422 and r.json()["detail"] == expected
+    for table in (Item, ItemReference, Stack, StackMember, Observation, Sighting):
+        assert db.query(table).count() == 0
+    enqueue.assert_not_called()
+    assert _photo_count(tmp_path) == 0
+
+
+@pytest.mark.parametrize("where", ["   ", "\t\n ", None])
+def test_whitespace_or_missing_where_is_ignored(api, where):
+    client, db, *_ = api
+    room = _room(client)
+    for idx, room_id in enumerate((None, room)):
+        item_data = {"name": f"termos-{idx}", "detector_prompt": "thermos"}
+        stack_body = {"name": f"yığın-{idx}", "titles": [f"Kitap A{idx}", f"Kitap B{idx}"]}
+        if room_id is not None:
+            item_data["room_id"] = room_id
+            stack_body["room_id"] = room_id
+        if where is not None:
+            item_data["where"] = where
+            stack_body["where"] = where
+        assert client.post("/items", data=item_data).status_code == 200
+        assert client.post("/stacks", json=stack_body).status_code == 200
+    assert db.query(Observation).count() == 0 and db.query(Sighting).count() == 0
+    assert db.query(Stack).count() == 2 and db.query(Item).count() == 6
+
+
+def test_three_book_stack_shares_single_observation(api):
+    client, db, *_ = api
+    room = _room(client)
+    shelf = client.post(
+        f"/rooms/{room}/anchors", json={"name": "kitaplık", "detector_prompt": "bookshelf", "shelf_levels": 4},
+    ).json()["id"]
+    r = client.post("/stacks", json={
+        "name": "yığın", "titles": ["Oblomov", "Devlet", "Nutuk"],
+        "room_id": room, "where": "kitaplığın en alt rafında",
+    })
+    assert r.status_code == 200
+    payload = r.json()
+    assert len(payload["item_ids"]) == 3
+    obs = db.query(Observation).one()
+    assert (obs.room_id, obs.source, obs.status) == (room, ObservationSource.manual, "done")
+    rows = db.query(Sighting).order_by(Sighting.id).all()
+    assert [s.item_id for s in rows] == payload["item_ids"]
+    assert {(s.observation_id, s.anchor_id, s.stack_id) for s in rows} == {(obs.id, shelf, payload["id"])}
+    assert [(s.relation, s.detail["shelf_level"], s.detail["stack_position"], s.detail["stack_size"]) for s in rows] == [
+        (Relation.inside, 1, 1, 3), (Relation.inside, 1, 2, 3), (Relation.inside, 1, 3, 3),
+    ]
+
+
+def test_three_book_stack_bad_where_leaves_nothing(api):
+    client, db, *_ = api
+    room = _room(client)
+    _anchor(client, room, "masa")
+    r = client.post("/stacks", json={
+        "name": "yığın", "titles": ["Oblomov", "Devlet", "Nutuk"],
+        "room_id": room, "where": "kanepenin üstünde",
+    })
+    assert r.status_code == 422
+    for table in (Stack, StackMember, Item, Observation, Sighting):
+        assert db.query(table).count() == 0
 
 
 # --- gözlem (fotoğraf) yükleme: commit hatasında dosya kalmaz ---
