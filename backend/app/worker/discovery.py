@@ -1,6 +1,7 @@
-"""Oda taslağı için yalnızca yerel YOLOE ile öneri üretimi."""
+"""Oda taslağı için yerel YOLOE ile öneri üretimi ve isteğe bağlı bulut denetimi."""
 
 import logging
+import math
 import uuid
 from collections import Counter, defaultdict
 from collections.abc import Generator
@@ -9,7 +10,7 @@ from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageDraw
 from sqlalchemy import func, select
 
 from ..config import get_settings
@@ -17,19 +18,22 @@ from ..db import SessionLocal
 from ..drafts import MAX_VIDEO_FRAMES, Draft, DraftFiles, Photo, SimilarItem, Suggestion
 from ..gpulock import gpu_lock, unload_ollama_if_loaded
 from ..kesfet import dedupe_room_anchors
-from ..kinds import ANCHOR_KINDS, DEFAULT_MIN_CONFIDENCE, ITEM_KINDS, Kind
+from ..kinds import ANCHOR_KINDS, CHECK_LABELS, DEFAULT_MIN_CONFIDENCE, ITEM_KINDS, Kind
 from ..media import mask_local_paths, open_media_image
 from ..models import Anchor, Item, ItemReference
 from ..spatial import SAME_OBJECT_IOU, Box, is_edge_clipped
 from ..textmatch import prompt_list
 from .video import extract_keyframes, keyframe_options
 from .vision import (
-    TV_STAND_PROMPTS, Detection, Vision, detect_furniture, find_tv_stand, resize_for_inference, scale_box,
-    with_tv_stand, without_rug_beds,
+    TV_STAND_PROMPTS, Detection, JobTimeoutException, Vision, detect_furniture, find_tv_stand, resize_for_inference,
+    scale_box, with_tv_stand, without_rug_beds,
 )
+from .vlm import VlmPool, check_suggestion, vlm_budget, vlm_budget_exhausted
 
 MIN_ITEM_AREA = 0.001  # fotoğrafın binde birinden küçük kesitleri kullanıcı seçsin
 MAX_ITEMS = 3
+CHECK_WORKERS = 8
+CHECK_SECONDS = 60
 DISTRACTORS = {"monitor", "lamp", "keyboard", "person", "book", "television", "window", "door"}
 log = logging.getLogger(__name__)
 
@@ -191,6 +195,65 @@ def _save_video_frames(files: DraftFiles, draft: Draft) -> Draft:
         return updated
 
 
+def _check_crop(image: Image.Image, box: Box) -> Image.Image:
+    """Özgün kareden eşit payla kes, kutuyu son ölçekte çiz."""
+    pad = max(box.w, box.h) * 0.40
+    left, top = max(0, math.floor(box.x1 - pad)), max(0, math.floor(box.y1 - pad))
+    right, bottom = min(image.width, math.ceil(box.x2 + pad)), min(image.height, math.ceil(box.y2 + pad))
+    piece = image.crop((left, top, right, bottom))
+    side = max(piece.size)
+    scale = min(640, max(320, side)) / side
+    if scale != 1:
+        size = tuple(max(1, round(n * scale)) for n in piece.size)
+        piece = piece.resize(size, Image.Resampling.LANCZOS)
+    x1, x2 = (min(piece.width - 1, max(0, round((x - left) * scale))) for x in (box.x1, box.x2))
+    y1, y2 = (min(piece.height - 1, max(0, round((y - top) * scale))) for y in (box.y1, box.y2))
+    ImageDraw.Draw(piece).rectangle((x1, y1, x2, y2), outline="red", width=3)
+    return piece
+
+
+@contextmanager
+def _optional_check():
+    """Bir kesitin hatası taslağı veya diğer önerileri etkilemesin. Sağlayıcı metnini günlüğe yazma."""
+    try:
+        yield
+    except JobTimeoutException:
+        raise
+    except Exception as exc:
+        log.warning("Öneri denetlenemedi (%s)", type(exc).__name__)
+
+
+def _check_suggestions(files: DraftFiles, draft: Draft) -> None:
+    by_photo = defaultdict(list)
+    for suggestion in draft.suggestions:
+        by_photo[suggestion.photo_index].append(suggestion)
+    active = (files.directory / "draft.json").is_file
+    pending = []
+    with vlm_budget(CHECK_SECONDS), VlmPool(CHECK_WORKERS) as pool:
+        for index, suggestions in by_photo.items():
+            if not active() or vlm_budget_exhausted():
+                break
+            # Aynı yüksek çözünürlüklü fotoğrafı her öneri için yeniden açma.
+            with _optional_check(), open_media_image(files.file(draft.photos[index].filename)) as image:
+                for suggestion in suggestions:
+                    if not active() or vlm_budget_exhausted():
+                        break
+                    with _optional_check():
+                        piece = _check_crop(image, Box(*suggestion.bbox))
+                        future = pool.submit(check_suggestion, piece, CHECK_LABELS[suggestion.type], active)
+                        pending.append((suggestion, future))
+
+        for suggestion, future in pending:
+            with _optional_check():
+                result = pool.result(future)
+                if result is None:
+                    continue
+                correct, suggestion.check_object = result
+                suggestion.check = "doubt" if correct is False else "ok"
+                if correct is False:
+                    suggestion.selected = False
+
+
 def discover_room(draft_id: str) -> None:
     try:
         files = DraftFiles(get_settings().media_dir, draft_id)
@@ -214,7 +277,13 @@ def discover_room(draft_id: str) -> None:
                 .outerjoin(ItemReference).group_by(Item.id).order_by(Item.id)
             ))
         draft.suggestions = select_suggestions(photos, anchors, items)
+        if get_settings().setup_check_active and draft.suggestions:
+            _check_suggestions(files, draft)
         draft.status = "done"
+    except JobTimeoutException:
+        draft.status = "failed"
+        draft.error = "Oda önerileri hazırlanırken iş süresi doldu."
+        raise
     except Exception as exc:
         if not (files.directory / "draft.json").is_file():
             return  # İptal edildi. Açık dosyaların kapanması klasör temizliğinden uzun sürebilir.
@@ -225,7 +294,9 @@ def discover_room(draft_id: str) -> None:
                            "Videodan okunabilir kare çıkarılamadı. Başka bir video dene.")
         else:
             draft.error = mask_local_paths(str(exc) or "Fotoğraflar işlenemedi.", files.root)[:1000]
-    try:
-        files.save(draft, update=True)
-    except FileNotFoundError:
-        pass  # İş sürerken iptal edilen taslak geri gelmesin.
+    finally:
+        if draft.status in ("failed", "done"):
+            try:
+                files.save(draft, update=True)
+            except FileNotFoundError:
+                pass  # İş sürerken iptal edilen taslak geri gelmesin.

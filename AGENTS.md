@@ -12,10 +12,12 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   yanıta veya `repr` içine anahtar yazma.
   Bulut LLM'e soru metni ve konum olguları, bulut VLM'e işaretli fotoğraf, video karesi veya
   kitap sırtı kırpımı gönderilir. Bulut VLM raf listesini temizlemek için okunan sırt metinlerini de alır.
+  Kurulum denetimi varsayılan olarak kapalıdır. Açık onayla etkinleştirilirse her önerinin türü
+  ve kırmızı kutulu kesiti kullanıcı önerileri onaylamadan önce bulut hizmetine gider.
   Eksik eşya taraması açıksa bulut VLM'e küçültülmüş tam görüntü
   ile eşya ve çapa istemleri de gönderilir. Referansla arama açıksa eşya türü, referans fotoğraflarından
   kesitler, küçültülmüş tam görüntü ve aday kesiti gönderilir. Yerel tespitte eşya bulunamazsa kaydedilen
-  kesit referans fotoğrafının tamamını kapsar. Ayrı hizmet açıksa bu eşya görselleri ve istemleri ona,
+  kesit referans fotoğrafının tamamını kapsar. Ayrı hizmet açıksa kurulum kesitleri, eşya görselleri ve istemleri ona,
   yedek sorular ve kitap verileri ana hizmete gider. Ses kaydı ve video dosyası yerelde kalır.
 - **GPU: RTX 4060, 8 GB VRAM.** Modeller aynı anda bellekte tutulmaz: tek GPU worker işleri sırayla yapar,
   aşama aşama boşaltır (taban tespit → `unload_detector()` → gerekiyorsa sırayla H2+ dedektörleri
@@ -127,26 +129,34 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   Bir gözlemdeki bütün VLM çağrıları `VLM_BUDGET_SECONDS=300` süresini paylaşır. Süre dolunca kalan çağrılar atlanır.
 - Ayrı eşya modeli yalnızca `VLM_PROVIDER=openai_compat` ve dolu `ITEM_VLM_MODEL` ile etkindir.
   `/status` yalnızca `item_vlm_enabled` bayrağını verir. Model doluysa `OPENROUTER_API_KEY` gerekir.
-  `ITEM_VLM_BASE_URL` varsayılanı `https://openrouter.ai/api/v1`. `ask_on` ve `find_missing_items` ilk
+  `ITEM_VLM_BASE_URL` varsayılanı `https://openrouter.ai/api/v1`. `ask_on`, `find_missing_items` ve `check_suggestion` ilk
   denemede eşya modelini, hata olursa ikinci denemede ana modeli kullanır. `find_reference` içinde
   aramayı eşya modeli, bulunan kutunun onayını her zaman ana model yapar. Onayı eşya modeline verme: aynı 14 doğru
   karede beş turda 11-13, ana model beşinde de 14 bildi. Aramada ağ veya HTTP hatası, zaman aşımı ya da bozuk
   yanıt gelirse aramayı ana model yapar. İstemler iki düzende aynıdır. Yalnızca eşya modeline giden oda fotoğrafını
   `item_photo` ile kısa kenarı 1024 olacak şekilde 32'nin katlarına küçült. 768'de termos kaçtı, ana modelin görselleri değişmez. Geçerli ret veya boş sonuç hataları sıfırlar. `JobTimeoutException` aynen yükselir.
   Eşya isteği en çok 30 sn ve kalan bütçe kadar bekler. Aynı `vlm_budget` içinde art arda iki eşya sorusu
-  başarısız olursa bir kez uyar ve gözlem sonuna kadar ana modeli kullan. Kitap okuma, liste temizleme ve
+  başarısız olursa bir kez uyar ve gözlem veya taslak sonuna kadar ana modeli kullan. `VlmPool` her işe
+  `copy_context()` ile aynı bütçeyi taşır. Uyarı ve hata sayacını kilitle koru. İki hata sonrasında geç
+  gelen başarılı bir yanıt eşya modelini yeniden açmaz. `JobTimeoutException` ana iş parçacığında yükselir,
+  bekleyen işleri iptal et. Kitap okuma, liste temizleme ve
   metin yanıtlarında eşya modelini kullanma. Geri dönüş için `ITEM_VLM_MODEL=` değerini boş bırakıp
   `docker compose up -d api worker` çalıştır.
 - Eksik eşya taraması `VLM_MISSING_ITEMS_ENABLED=false` ile kapalıdır ve ek çağrı maliyeti yoktur.
   `VLM_ENABLED` ayarından bağımsızdır. Açıldığında YOLOE'nin hiç bulamadığı adaylar fotoğraf başına
   tek JSON isteğinde sorulur. Referanslı eşyalar, kitaplar, yığın üyeleri ve ortak istemli adaylar hariçtir.
+  `_missing_items` son bilinen konumu başka odada olanları (`catalog.elsewhere`) da eler.
+  Hiç görülmemiş veya son yeri bu oda olan eşyalar aynı kurallarla sorulur.
   `VIDEO_MAX_MISSING_VLM_FRAMES=5` taramayı en net beş uygun kareyle sınırlar. `0` yalnızca videoda taramayı kapatır.
 - Referansla arama varsayılan olarak kapalıdır. `VLM_REFERENCE_SEARCH_ENABLED=true`, `VLM_PROVIDER=openai_compat`
   ve pozitif süre bütçesi birlikte gerekir. `/status` bu koşulların sonucunu `vlm_reference_search_enabled` ile verir.
   `Vision.unload()` sonrasında ortak `vlm_budget` içinde, konum doğrulamasından önce çalışır. İki arama ve
   `VLM_ENABLED` bağımsızdır. Kitap olmayan, gömmesi olan ve hiçbir karede tespit edilmeyen eşyalar adaydır.
   Çapa yoksa sorma. Videoda eşya başına en net `VIDEO_MAX_MISSING_VLM_FRAMES` kareyi sırayla dene.
-  İlk kabulde dur. `0` videoda iki aramayı da kapatır.
+  İlk kabulde dur. `0` videoda iki aramayı da kapatır. `_find_references` en çok altı farklı eşyayı
+  paralel arar. Oturum, ORM nesneleri ve referans kesitlerinin hazırlanması ana iş parçacığında kalır.
+  Örtüşme denetimi, `_locate`, `sightings` ve `uncertain` yazımları ana iş parçacığında artan eşya
+  kimliğiyle yapılır. Örtüşme varsa yalnızca o eşyanın sonraki karesinden devam et.
   `worker/vlm.py` içindeki iki ölçülmüş istemi koru. Kimlik sırasından eşit aralıklarla en çok dört referans
   kesiti seç. Önce oda görüntüsünde bul (en az 80/100 ve özgün görüntüde en az 8×8 piksel), sonra her yanda
   %15 payla alınan kesiti aynı referanslarla doğrula. Başka bir eşya veya çapayla IoU ≥ 0,50 ise reddet.
@@ -295,8 +305,8 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   ve üstündeki eşya yandaki mobilyaya yazılabilir.
 - Referanssız eşyanın son bilinen yeri başka bir odaysa yeni odaya ancak tespit güveni en az 0,50 ise yazılır
   (`MOVE_ROOM_CONFIDENCE`). Aynı odada veya ilk görülüşte eşik değişmez.
-- `worker/discovery.py` GPU kilidi altında yalnızca yerel YOLOE çalıştırır. Derinlik, gömme, VLM veya
-  bulut çağrısı ekleme. `kinds.py` ve `places.js` içindeki ad, tespit istemi ve çizim türünü eş tut.
+- `worker/discovery.py` GPU kilidi altında yalnızca yerel YOLOE çalıştırır. Kilit altında derinlik,
+  gömme veya VLM çağrısı yapma. `kinds.py` ve `places.js` içindeki ad, tespit istemi ve çizim türünü eş tut.
   `detect_photo` ana geçişe ek olarak `vision.detect_furniture` ile raflar dahil tüm mobilyaları arar.
   Bu geçişte yalnızca `carpet` ve `rug` çeldiricilerini ekle. Eşya istemlerini ana geçişte tut.
   Mobilya kutularını aynı ölçeğe getir ve `unique_boxes` ile tekilleştir. Desenli halı büyük
@@ -311,6 +321,18 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   Kesik veya fotoğrafın binde birinden küçük eşyalar ve kayıtlı eşyalarla ortak istemli öneriler
   kullanıcı seçimini bekler. Kesik mobilya seçilebilir. Mobilyada tür başına en güvenli tek kutuyu
   göster. `seen_count` tek karedeki en yüksek sayıdır. Bu sayı başka kareye aitse `seen_photo_index` ver.
+- `SETUP_CHECK_ENABLED=false` varsayılandır. Yalnızca `true` ve `VLM_PROVIDER=openai_compat` birlikteyken
+  `/status` içinde `setup_check_enabled=true` olur. Yükleme ekranında kesitlerin onaydan önce gideceği
+  hizmeti açıkça belirt. Kapalıysa kurulum buluta istek yapmaz. Denetim açıksa `discover_room` yalnızca
+  öneriler hazır olduktan ve dedektör ile GPU kilidi bırakıldıktan sonra kesitleri gönderir. Taslağa özel 60 sn bütçeyi en çok
+  sekiz paralel istek paylaşır. Öneri başına bir kez sor, yalnızca ayrı eşya modeli hata verirse ana modele dön.
+  Özgün karede kutunun uzun kenarının %40'ı kadar her yanda pay bırak. Kesitin uzun kenarını 320–640 px
+  aralığına getir, kırmızı kutu çiz ve JPEG 90 gönder. `kinds.CHECK_LABELS` ve `vlm.check_suggestion`
+  istemini koru. Sıcaklık 0, `max_tokens=200`. Geçerli yanıtta `check_object` en çok 40 karakterdir.
+  Karanlık kesitlerde tuhaf adlar üretebildiği için arayüzde gösterme, yalnızca genel notu yaz.
+  `correct=false` ise `check=doubt` ve `selected=false` olur. Arayüzde grubun sonunda notla göster, seçime izin ver.
+  `check=ok` seçimi değiştirmez. İstek hatasında veya bütçe dolunca öneriyi koru ve taslağı tamamla. Eski taslaklarda
+  iki alan da `None` olur. İptal edilmiş taslağı geri getirme.
 - `similar_items` taslak anındaki `id`, `name` ve `reference_count` değerlerini taşır. İlk benzer eşya
   varsayılan referans hedefidir, işareti kullanıcı koyar. Onayda her eşya için yalnızca `name` veya
   `item_id` gönder. Kimliği o önerinin benzerleriyle karşılaştır ve mevcut hedefleri işlemde kilitle.
@@ -327,7 +349,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   rollback sonrasında satırları okur. Hata durumunda yeni dosyaları kaldır ve taslağı koru.
 
 ## Komutlar
-GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **1964 passed**.
+GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **2002 passed**.
 Arayüz testlerini proje kökünde `node --test backend/tests/web.test.mjs` ile de çalıştırabilirsin.
 Node bulunmazsa pytest yalnızca bu adımı atlar.
 
@@ -437,3 +459,4 @@ README.md'deki "Yol haritası" bölümüne bak ve aşama bitince işaretle.
 - [x] **Görev A12** — Yerelde bulunamayan kişisel eşyayı bulut VLM ile referans kesitlerinden arama ve ikinci kesitle doğrulama.
 - [x] **Görev A13** — Raftan okunan kitapları tarama sonucunda gözden geçirme ve seçilenleri tek onayla ekleme.
 - [x] **Görev A14** — Eşya sorularını isteğe bağlı ayrı bir bulut modeline yönlendirme ve hata halinde ana modele dönme.
+- [x] **Görev A15** — Kurulum önerilerini isteğe bağlı denetleme, eksik eşya taramasında son odayı koruma ve altı eşyaya kadar paralel referans araması.

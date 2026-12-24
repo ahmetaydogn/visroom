@@ -9,10 +9,13 @@ import logging
 import math
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from contextvars import ContextVar
-from dataclasses import dataclass
+from contextvars import ContextVar, copy_context
+from dataclasses import dataclass, field
 from datetime import datetime
+from queue import Empty, SimpleQueue
+from threading import Event, Lock
 from typing import TypeVar
 
 import httpx
@@ -48,6 +51,8 @@ class _Budget:
     deadline: float
     warned: bool = False
     item_failures: int = 0
+    lock: Lock = field(default_factory=Lock)
+    cancelled: Event = field(default_factory=Event)
 
 
 _budget: ContextVar[_Budget | None] = ContextVar("vlm_budget", default=None)
@@ -66,12 +71,62 @@ def vlm_budget(seconds: float) -> Iterator[None]:
 def vlm_budget_exhausted() -> bool:
     """Ortak süre doldu mu? Uyarı her gözlemde bir kez yazılır."""
     budget = _budget.get()
-    if budget is None or time.monotonic() < budget.deadline:
+    if budget is None:
         return False
-    if not budget.warned:
-        budget.warned = True
-        log.warning("VLM süre bütçesi (%g sn) doldu, kalan VLM çağrıları atlanıyor", budget.seconds)
+    if budget.cancelled.is_set():
+        return True
+    if time.monotonic() < budget.deadline:
+        return False
+    with budget.lock:
+        if not budget.warned:
+            budget.warned = True
+            log.warning("VLM süre bütçesi (%g sn) doldu, kalan VLM çağrıları atlanıyor", budget.seconds)
     return True
+
+
+class VlmPool:
+    """Yanıtları çağıranın istediği sırada ver, herhangi bir işin süre aşımını hemen ilet."""
+
+    def __init__(self, workers: int):
+        self.executor = ThreadPoolExecutor(max_workers=workers)
+        self.finished: SimpleQueue[Future] = SimpleQueue()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is not None and (budget := _budget.get()) is not None:
+            budget.cancelled.set()
+        self.executor.shutdown(wait=False, cancel_futures=True)
+
+    def submit(self, fn: Callable[..., T], *args) -> Future[T | None]:
+        def run():
+            if vlm_budget_exhausted():
+                return None
+            try:
+                return fn(*args)
+            except JobTimeoutException:
+                if (budget := _budget.get()) is not None:
+                    budget.cancelled.set()
+                raise
+
+        # Her iş ayrı bağlamda, aynı bütçe ve hata sayacıyla çalışır.
+        future = self.executor.submit(copy_context().run, run)
+        future.add_done_callback(self.finished.put)
+        return future
+
+    def result(self, future: Future[T]) -> T | None:
+        budget = _budget.get()
+        while not future.done():
+            remaining = None if budget is None else max(0.0, budget.deadline - time.monotonic())
+            try:
+                done = self.finished.get(timeout=remaining)
+            except Empty:
+                vlm_budget_exhausted()
+                return None
+            if isinstance(done.exception(), JobTimeoutException):
+                done.result()
+        return future.result()
 
 
 def _request_timeout(*, item: bool = False) -> float:
@@ -81,10 +136,17 @@ def _request_timeout(*, item: bool = False) -> float:
     return limit if budget is None else min(limit, max(0.0, budget.deadline - time.monotonic()))
 
 
+def _item_disabled() -> bool:
+    budget = _budget.get()
+    if budget is None:
+        return False
+    with budget.lock:
+        return budget.item_failures >= ITEM_FAILURE_LIMIT
+
+
 def _item_settings(s: Settings) -> Settings | None:
     """Bağlantının üç alanını birlikte değiştir. Önbellekteki ana ayarlar olduğu gibi kalsın."""
-    budget = _budget.get()
-    if not s.item_vlm_enabled or (budget is not None and budget.item_failures >= ITEM_FAILURE_LIMIT):
+    if not s.item_vlm_enabled or _item_disabled():
         return None
     return s.model_copy(update={
         "cloud_api_base_url": s.item_vlm_base_url,
@@ -98,16 +160,22 @@ def _record_item_result(success: bool) -> None:
     budget = _budget.get()
     if budget is None:
         return
-    budget.item_failures = 0 if success else budget.item_failures + 1
-    if budget.item_failures == ITEM_FAILURE_LIMIT:
-        log.warning("Eşya modeli art arda iki kez başarısız oldu, bu gözlemde ana modelle devam ediliyor")
+    with budget.lock:
+        # Daha önce başlamış bir isteğin geç gelen başarısı modeli yeniden açamaz.
+        if budget.item_failures >= ITEM_FAILURE_LIMIT:
+            return
+        budget.item_failures = 0 if success else budget.item_failures + 1
+        if budget.item_failures == ITEM_FAILURE_LIMIT:
+            log.warning("Eşya modeli art arda iki kez başarısız oldu, bu işte ana modelle devam ediliyor")
 
 
-def _ask_item(ask: Callable[[Settings | None], T | None], retries: int) -> T | None:
+def _ask_item(ask: Callable[[Settings | None], T | None], retries: int, *, retry_main: bool = True) -> T | None:
     """İlk denemeyi varsa eşya modeline ayır. Yalnızca None başarısızlıktır."""
     item_settings = _item_settings(get_settings())
     if item_settings is not None:
         retries = min(retries, 1)
+    elif not retry_main:
+        retries = 0
     for _ in range(retries + 1):
         if vlm_budget_exhausted():
             break
@@ -184,12 +252,15 @@ def _encode(image: Image.Image) -> str:
 def _chat(
     encoded: str, prompt: str, num_predict: int, *, repeat_penalty: float | None = None,
     usage: cloud_ai.TokenUsage | None = None, item_settings: Settings | None = None,
+    cloud_max_tokens: int | None = None,
 ) -> str | None:
     if vlm_budget_exhausted() or (timeout := _request_timeout(item=item_settings is not None)) <= 0:
         return None
     s = item_settings or get_settings()
     try:
         if s.vlm_provider == "openai_compat":
+            if item_settings is not None and _item_disabled():
+                return None
             messages = [{
                 "role": "user",
                 "content": [
@@ -199,7 +270,8 @@ def _chat(
             }]
             # Kısa yanıtta akıl yürütme, OCR'de uzun başlık listesi için pay bırak.
             return cloud_ai.chat_completion(
-                messages, model=s.cloud_vlm_model, max_tokens=64 if num_predict <= 16 else max(num_predict, 1024),
+                messages, model=s.cloud_vlm_model,
+                max_tokens=cloud_max_tokens or (64 if num_predict <= 16 else max(num_predict, 1024)),
                 temperature=0, timeout=timeout, settings=s, usage=usage,
             )
 
@@ -242,6 +314,49 @@ def _ask_once(
 ) -> bool | None:
     text = _chat(_encode(mark(image, box)), question(item, anchor), 5, item_settings=item_settings)
     return parse_answer(text) if text else None
+
+
+def _json_object(text: str) -> dict:
+    """Modeller JSON'u kod bloğuna sarabiliyor veya önüne bir cümle yazabiliyor. Liste geçerli yanıt değildir."""
+    text = strip_thinking(text)
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or "[" in text[:start]:
+        raise ValueError("Yanıtta JSON nesnesi yok")
+    data = json.loads(text[start:end + 1])
+    if not isinstance(data, dict):
+        raise ValueError("Yanıt JSON nesnesi olmalı")
+    return data
+
+
+def check_suggestion(image: Image.Image, label: str, active: Callable[[], bool]) -> tuple[bool, str] | None:
+    """Kurulumda yalnızca kırmızı kutulu kesiti gönder. Hatalı yanıtta seçimi koru."""
+    if not get_settings().setup_check_active or not active():
+        return None
+    encoded = _encode(image)
+    prompt = (
+        f'An automatic detector, which is often wrong, labelled the object inside the red box as "{label}". '
+        'Look at the object itself, not at things next to it. First name what it really is, then decide whether '
+        'the label is correct. A partly visible, dark or blurry object of that kind is still correct. '
+        'Return ONLY JSON: {"object": "what it is, in Turkish, at most 4 words", "correct": true or false}'
+    )
+
+    def ask(item_settings: Settings | None) -> tuple[bool, str] | None:
+        if not active():
+            return None
+        text = _chat(encoded, prompt, 200, cloud_max_tokens=200, item_settings=item_settings)
+        if not isinstance(text, str) or vlm_budget_exhausted():
+            return None
+        try:
+            data = _json_object(text)
+        except (ValueError, RecursionError):
+            return None
+        if type(data.get("correct")) is not bool or not isinstance(data.get("object"), str):
+            return None
+        printable = "".join(c if c.isprintable() else " " for c in data["object"])
+        name = " ".join(printable.split())[:40].rstrip()
+        return (data["correct"], name) if name else None
+
+    return _ask_item(ask, retries=1, retry_main=False)
 
 
 def missing_items_question(items: list[str], anchors: list[str]) -> str:
@@ -332,15 +447,7 @@ def reference_sample(ordered: list[T]) -> list[T]:
 def _reference_json(text: str) -> dict:
     if not isinstance(text, str):
         raise ValueError("Referans yanıtı metin olmalı")
-    # Modeller JSON'u kod bloğuna sarabiliyor veya önüne bir cümle yazabiliyor. Liste geçerli yanıt değildir.
-    text = strip_thinking(text)
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or "[" in text[:start]:
-        raise ValueError("Referans yanıtında JSON nesnesi yok")
-    data = json.loads(text[start:end + 1])
-    if not isinstance(data, dict):
-        raise ValueError("Referans yanıtı JSON nesnesi olmalı")
-    return data
+    return _json_object(text)
 
 
 def parse_reference_box(text: str, size: tuple[int, int]) -> Box | None:
@@ -396,6 +503,8 @@ def _reference_request(
     for _ in range(attempts):
         if vlm_budget_exhausted() or (timeout := _request_timeout(item=item)) <= 0:
             raise ReferenceSearchError("VLM süre bütçesi doldu")
+        if item and _item_disabled():
+            raise _ItemModelError
         try:
             text = cloud_ai.chat_completion(
                 [{"role": "user", "content": content}], model=s.cloud_vlm_model, temperature=0, max_tokens=1024,

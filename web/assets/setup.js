@@ -9,7 +9,7 @@ import { drawSetup } from "./scene.js";
 import { active } from "./scans.js";
 
 const start = "#/odalar/kur";
-const local = "Mobilya ve eşyalar bu bilgisayarda bulunur. Yalnızca onayladıkların kaydedilir.";
+const confirmation = "Yalnızca onayladıkların kaydedilir.";
 const target = roomId => roomId ? `#/odalar/${roomId}` : "#/odalar";
 const restart = roomId => roomId ? `${start}?room_id=${roomId}` : start;
 
@@ -39,6 +39,16 @@ export function validateSetupFiles(files, status) {
   const limit = count ? status?.video_max_upload_bytes : status?.max_upload_bytes;
   for (const file of files) checkFile(file, limit, "images");
   return count ? "video" : "images";
+}
+
+function setupPrivacy(status) {
+  if (!status) return "Öneri denetimi ayarı bekleniyor.";
+  if (!status.setup_check_enabled) return "Mobilya ve eşyalar bu bilgisayarda bulunur. " + confirmation;
+  const service = status.item_vlm_enabled
+    ? "ayrı bir bulut hizmetine gönderilir. Hata olursa aynı kesit ana bulut hizmetine gider."
+    : "bulut hizmetine gönderilir.";
+  return "Önerileri bul dediğinde fotoğraf veya video karesinden alınan her öneri kesiti ve türü " +
+    "onaydan önce " + service + " Video dosyan bu bilgisayarda kalır. " + confirmation;
 }
 
 function uploader(ctx, room) {
@@ -103,7 +113,7 @@ function uploader(ctx, room) {
     drop.classList.remove("hover");
     add([...event.dataTransfer.files]);
   };
-  return editor("Önerileri bul", [field("Oda adı", name, true), drop, hint(local)], async output => {
+  return editor("Önerileri bul", [field("Oda adı", name, true), drop, ctx.notice(setupPrivacy)], async output => {
     if (!name.value.trim()) throw new Feedback("Odaya bir ad ver.", "name");
     const key = validateSetupFiles([...selected.keys()], ctx.status);
     const body = new FormData();
@@ -262,7 +272,7 @@ export function selectionLabel({ room_id, anchors, items }) {
 
 function choice(s, number, mark, saved, video) {
   const check = input("select-" + s.key, "", {
-    type: "checkbox", checked: saved?.checked ?? s.selected, autocomplete: "off",
+    type: "checkbox", checked: saved?.checked ?? (s.check !== "doubt" && s.selected), autocomplete: "off",
   });
   check.setAttribute("aria-label", `${number}. ${s.name} seç`);
   const image = previewImage(s.image_url, "", el("span", "", "—"));
@@ -280,6 +290,7 @@ function choice(s, number, mark, saved, video) {
     fields.append(field(title, target), count);
   }
   fields.append(nameField);
+  if (s.check === "doubt") fields.append(hint(`Denetim: Bu, ${s.name} olmayabilir. Fotoğrafa bak.`));
   const levels = input("shelf_levels", "İsteğe bağlı", { type: "number", min: 1, value: saved?.levels ?? "" });
   if (s.type === "shelf") fields.append(field("Raf sayısı", levels));
   if (s.seen_count > 1) {
@@ -314,6 +325,9 @@ function review(ctx, draft, existing, cancel) {
   const saved = history.state?.draftId === draft.id ? history.state : null;
   const room = nameInput(saved?.room ?? draft.room_name);
   room.readOnly = !!draft.room_id;
+  // Satırlar, kutu numaraları ve ilk görünen kare aynı sırayı kullansın.
+  const order = s => (s.category === "item" ? 2 : 0) + Number(s.check === "doubt");
+  draft = { ...draft, suggestions: [...draft.suggestions].sort((a, b) => order(a) - order(b)) };
   const { board, mark } = photoBoard(draft, ctx.signal);
   const rows = draft.suggestions.map((s, i) => choice(s, i + 1, mark, saved?.choices?.[s.key], draft.video));
   const list = el("div", "proposal-list");
@@ -420,7 +434,7 @@ export async function setup(ctx) {
     remember(null);
     ctx.go(target(draft.room_id));
   }), "quiet");
-  ctx.page.append(ctx.title, step, hint(local), content, output);
+  ctx.page.append(ctx.title, step, hint(confirmation), content, output);
   function fallback(text) {
     content.replaceChildren(hint(text), group(link("Başka bir çekim dene", restart(draft.room_id), "action"),
       link("Elle ekle", target(draft.room_id)), cancel));

@@ -1,7 +1,9 @@
 """Yerel eşleştirme, bulut araması ve konum doğrulamasının ortak akışı."""
 
 import logging
+from collections import defaultdict
 from pathlib import Path
+from threading import Barrier, Event, Lock, get_ident
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -259,3 +261,159 @@ def test_video_frame_limit_per_item_and_overlap_continues(scene, limit):
     ]
     assert any(sg.item_id == other.id for sg in rows) == (limit == 2)
     pipeline.ask_on.assert_not_called()
+
+
+@pytest.mark.parametrize("first", ["thermos", "mug"])
+def test_parallel_overlap_is_resolved_in_id_order_on_main_thread(scene, monkeypatch, first):
+    other = scene.item("Kupa", "mug")
+    main = get_ident()
+    crops, locate = pipeline._reference_crops, pipeline._locate
+    prepared, located, calls = [], [], defaultdict(list)
+    both, answered = Barrier(2, timeout=5), Event()
+
+    def prepare(item, directory):
+        assert get_ident() == main
+        prepared.append(item.id)
+        return crops(item, directory)
+
+    def find(image, name, refs):
+        assert get_ident() != main
+        assert [ref.size for ref in refs] == [(30, 60)]
+        score = image.getpixel((0, 0))[0]
+        calls[name].append(score)
+        if score == 90:
+            both.wait()
+            if name == first:
+                answered.set()
+            else:
+                assert answered.wait(5)
+            return ON_DESK
+        if score == 70:
+            return Box(0, 200, 150, 360)  # Çapanın yarısı, bu kare de elenmeli.
+        return ON_DESK
+
+    def locate_on_main(item_id, *args, **kwargs):
+        assert get_ident() == main
+        located.append(item_id)
+        return locate(item_id, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "_reference_crops", prepare)
+    monkeypatch.setattr(pipeline, "_locate", locate_on_main)
+    monkeypatch.setattr(pipeline, "find_reference", find)
+    rows = scene.run(video=[(n, [DESK]) for n in (30, 50, 90, 70)])
+    assert prepared == located == [scene.target.id, other.id]
+    assert calls == {"thermos": [90], "mug": [90, 70, 50]}
+    assert [sg.item_id for sg in rows] == located
+    assert [c.args[0].getpixel((0, 0))[0] for c in pipeline.save_evidence_image.call_args_list] == [90, 50]
+
+
+def test_six_parallel_items_each_use_five_sequential_frames(scene, monkeypatch):
+    for i in range(7):
+        scene.item(f"Eşya {i}", f"item{i}")
+    lock, first_six = Lock(), Barrier(6, timeout=5)
+    active = peak = 0
+    calls = defaultdict(list)
+    budgets = []
+
+    def find(image, name, refs):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(active, peak)
+            calls[name].append(image.getpixel((0, 0))[0])
+            budgets.append(vlm._budget.get())
+            index = len(budgets)
+        if index <= 6:
+            first_six.wait()
+        with lock:
+            active -= 1
+        return None
+
+    monkeypatch.setattr(pipeline, "find_reference", find)
+    assert scene.run(video=[(n, [DESK]) for n in (1, 6, 3, 2, 5, 4)]) == []
+    assert peak == 6 and len(budgets) == 40 and len(calls) == 8
+    assert budgets[0] is not None and all(b is budgets[0] for b in budgets)
+    assert all(scores == [6, 5, 4, 3, 2] for scores in calls.values())
+
+
+def test_parallel_deadline_blocks_followup_frames_and_fallback(scene, monkeypatch, caplog):
+    scene.item("Kupa", "mug")
+    scene.s.item_vlm_model = "eşya"
+    scene.s.vlm_budget_seconds = 7
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(vlm, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    both = Barrier(2, timeout=5)
+    calls = []
+
+    def respond(*args, **kwargs):
+        calls.append((kwargs["model"], kwargs["timeout"]))
+        both.wait()
+        clock.now = 7
+        raise httpx.ReadTimeout("süre doldu")
+
+    monkeypatch.setattr(vlm.cloud_ai, "chat_completion", respond)
+    monkeypatch.setattr(pipeline, "find_reference", vlm.find_reference)
+    assert scene.run(video=[(1, [DESK]), (2, [DESK])]) == []
+    assert calls == [("eşya", 7)] * 2
+    assert caplog.text.count("VLM süre bütçesi") == 1
+
+
+def test_two_parallel_errors_disable_item_model_even_after_late_success(scene, monkeypatch, caplog):
+    scene.item("Kupa", "mug")
+    scene.item("Telefon", "phone")
+    scene.s.item_vlm_model, scene.s.cloud_vlm_model = "eşya", "ana"
+    first_three, fallbacks = Barrier(3, timeout=5), Barrier(2, timeout=5)
+    switched = Event()
+    calls = defaultdict(list)
+
+    def respond(messages, **kwargs):
+        name = messages[0]["content"][0]["text"].split()[-1].rstrip(".")
+        calls[name].append(kwargs["model"])
+        if kwargs["model"] == "eşya":
+            first_three.wait()
+            if name != "phone":
+                raise httpx.ConnectError("erişilemiyor")
+            assert switched.wait(5)
+        elif name != "phone" and len(calls[name]) == 2:
+            # İkinci hata da sayılana kadar ilk yedeği beklet. Geç gelen başarı bundan sonra dönsün.
+            fallbacks.wait()
+            assert vlm._item_disabled()
+            switched.set()
+        return '{"found":false}'
+
+    monkeypatch.setattr(vlm.cloud_ai, "chat_completion", respond)
+    monkeypatch.setattr(pipeline, "find_reference", vlm.find_reference)
+    assert scene.run(video=[(3, [DESK]), (1, [DESK]), (2, [DESK])]) == []
+    assert calls["thermos"] == calls["mug"] == ["eşya", "ana", "ana", "ana"]
+    assert calls["phone"] == ["eşya", "ana", "ana"]
+    assert caplog.text.count("art arda iki kez") == 1
+
+
+def test_job_timeout_interrupts_wait_for_earlier_item_and_cancels_rest(scene, monkeypatch):
+    for i in range(8):
+        scene.item(f"Eşya {i}", f"item{i}")
+    started, release, finished = Event(), Event(), Event()
+    error = pipeline.JobTimeoutException("iş süresi doldu")
+    calls = []
+
+    def find(image, name, refs):
+        calls.append(name)
+        if name == "thermos":
+            started.set()
+            release.wait(5)
+            finished.set()
+        elif name == "item0":
+            assert started.wait(5)
+            raise error
+        return None
+
+    monkeypatch.setattr(pipeline, "find_reference", find)
+    try:
+        with pytest.raises(pipeline.JobTimeoutException) as caught:
+            scene.run(video=[(2, [DESK]), (1, [DESK])])
+        assert caught.value is error and not finished.is_set()
+        assert "item7" not in calls
+    finally:
+        release.set()
+    assert finished.wait(5)
+    assert calls.count("thermos") == 1

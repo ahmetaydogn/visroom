@@ -107,11 +107,21 @@ Elle bildirimde, sesli notta, eşya ve yığın eklerken yalnızca eşyanın şi
 ### Fotoğraf veya videodan oda kur
 
 1. `#/odalar/kur` ekranında odanın adını yazıp 1–3 fotoğraf veya bir video seç ya da sürükleyip bırak. Mevcut oda için **Fotoğraf veya videodan ekle** seçeneğini kullan. Fotoğrafı biraz geriden çek. Video çekerken odayı yavaşça gez, mobilyalar bütün görünsün. Varsayılan ayarlarla ilk 30 saniye işlenir. Güncel süre ve boyut sınırlarını burada ve **Tara** ekranında görebilirsin.
-2. **Önerileri bul** ile yerel YOLOE çalışır. Videoda en net ve birbirinden farklı kareler otomatik seçilir. İşleyici seçilen karelerin tümünde öneri arar. Bu sırada buluta görüntü gönderilmez. `#/odalar/kur/{taslak}` adresini yenileyerek devam edebilirsin. **İptal et** taslağı ve geçici dosyalarını siler.
+2. **Önerileri bul** ile yerel YOLOE çalışır. Videoda en net ve birbirinden farklı kareler otomatik seçilir. İşleyici seçilen karelerin tümünde öneri arar. Varsayılan ayarlarda kurulum yereldir. Öneri denetimini açtıysan her önerinin kesiti **onaydan önce** bulut hizmetine gider. `#/odalar/kur/{taslak}` adresini yenileyerek devam edebilirsin. **İptal et** taslağı ve geçici dosyalarını siler.
 3. İlk önerinin bulunduğu görüntü açılır. Videoda yalnızca öneri içeren karelerin sekmeleri görünür. Camgöbeği kutular mobilyaları, yeşil kutular eşyaları gösterir. Numaraya dokunup ilgili satıra git. Kitaplığın raf sayısını girebilirsin. Yeni oda için en az bir mobilya seç. Her türden bir mobilya ekleyebilirsin. Aynı sandalye iki karede görünürse bir kez sayılır.
 4. Kayıtlı bir eşyayla ortak tespit kelimesi varsa ilk benzer eşya referans hedefi olarak gelir. **Kesiti kontrol et, doğru eşyayı seç ve satırı işaretle.** Aynı eşyaya birden çok kesit ekleyebilirsin. Ayrı bir eşya için **Yeni eşya olarak ekle** seçeneğini seçip adını yaz. Sayfayı yenilediğinde seçimlerin korunur.
 5. **Odan böyle görünecek** çizimini ve düğmedeki sayıları kontrol et. **Kurduktan sonra bu videoyu tara** seçiliyse onaydan sonra aynı video tek taramada işlenir. Fotoğraflarda **Kurduktan sonra bu fotoğrafları tara** her fotoğraf için ayrı tarama başlatır. Bu aşamada etkin görsel sağlayıcının gizlilik ayarları geçerlidir. Taramayı kapatırsan medya dosyalarından yalnızca seçtiğin eşyaların referans kesitleri saklanır.
 6. Ana ekran kurduğun odanın başlığına gider. Süren taramaları başlığın yanında izleyebilirsin. Her tarama bittiğinde çizim yenilenir ve o anda baktığın oda yerinde kalır.
+
+#### İsteğe bağlı öneri denetimi
+
+`SETUP_CHECK_ENABLED=false` varsayılandır. Yalnızca kesitlerin paylaşılmasını onaylıyorsan `VLM_PROVIDER=openai_compat` ile birlikte `SETUP_CHECK_ENABLED=true` seç. `GET /status` yanıtındaki `setup_check_enabled` iki ayarın birlikte etkin olup olmadığını gösterir. Yükleme ekranında hangi hizmete gönderim yapılacağını görebilirsin. Kurulumdan sonraki taramayı kapatman bu denetimi etkilemez.
+
+İşleyici dedektörü ve GPU kilidini bıraktıktan sonra her mobilya ve eşya önerisi için tür açıklamasını ve kırmızı kutulu kesiti gönderir. Özgün görüntüden keserken kutunun uzun kenarının %40'ı kadar her yanda pay bırakır. Kesitin uzun kenarı 320–640 pikseldir. Aynı anda en çok sekiz istek çalışır. Taslağın 60 saniyelik ortak süresi, taramadaki `VLM_BUDGET_SECONDS` ve `VLM_ENABLED` ayarlarından bağımsızdır.
+
+Model etiketi yanlış bulursa öneri kendi grubunun sonunda işaretsiz görünür. Örneğin Bardak satırında “Denetim: Bu, Bardak olmayabilir. Fotoğrafa bak.” yazar. Doğru olduğunu düşünüyorsan satırı seçebilirsin. Modelin onayı kendiliğinden seçim yapmaz. Süre dolarsa veya hizmetten geçerli yanıt alınamazsa ilgili öneri değişmeden kalır ve taslak tamamlanır.
+
+#### Yerel tespit eşikleri
 
 Geliştirme fotoğraflarında ölçülen puanlara göre oda kurulumunda şu eşikler uygulanır. Eşiğe eşit puan yeterlidir.
 
@@ -129,7 +139,7 @@ TV ünitesi kendi adından çok televizyondan bulunur: televizyonun hemen altın
 
 Kurulumda mobilyalar iki çözünürlükte aranır. Aynı nesnenin kutularından güven puanı daha yüksek olan kalır. Desenli halı büyük karede yatak sanıldığı için oradaki yatak küçük karede de görülmelidir. Yalnızca küçük karede görülen yatak önerilir. Eşyalar ana geçişte aranır. Her tür için en çok üç kesit önerilir. Kareler bu sınıra kadar kesit sayısına, eşitlikte en yüksek güven puanına göre sıralanır.
 
-Taramada referans fotoğrafı olmayan bir eşya, son görüldüğü odadan başka bir odaya ancak güçlü bir tespitle taşınır.
+Referans fotoğrafı olmayan bir eşyanın son bilinen odasını değiştirmek için yerel dedektörün güven puanı en az 0,50 olmalıdır. Eksik eşya taraması bu eşyayı başka odada aramaz.
 
 Kadrajdan taşan mobilyalar hazır işaretlenebilir. Kenardan kesik, fotoğrafın binde birinden küçük veya kayıtlı bir eşyayla ortak kelime taşıyan eşyaları kendin işaretlersin. Termos türünde eşleşen kelime `thermos` ise önerilen ad **Termos**, diğer durumlarda **Su şişesi** olur. Her iki ad için de `thermos, bottle, water bottle` kullanılır.
 
@@ -149,6 +159,8 @@ Kadrajdan taşan mobilyalar hazır işaretlenebilir. Kenardan kesik, fotoğrafı
 API videoyu çözmeden kaydeder. Video biçimleri ve yükleme sınırı `POST /observations/video` ile aynıdır. İşleyici GPU kilidinden önce taramanın kare seçicisini çalıştırır. Kurulumda en çok `min(VIDEO_MAX_FRAMES, 10)` kare kullanılır. Önizlemeler ve eşya kesitleri bu karelerden alınır.
 
 Önerinin `matched_prompt` alanı kutuyla eşleşen kelimeyi verir. Mobilyada `seen_count` aynı türün tek fotoğraftaki en yüksek sayısıdır. En güvenli kutu başka bir fotoğraftaysa sayının geldiği kareyi `seen_photo_index` gösterir. `similar_items` ortak kelimesi olan kayıtlı eşyaların `id`, `name` ve `reference_count` değerlerini içerir.
+
+Denetim sonucu `check` alanında `ok` veya `doubt`, modelin nesneye verdiği ad `check_object` alanında en çok 40 karakter olarak döner. `doubt` için `selected=false` olur. Sonuç yoksa veya taslak eskiyse iki denetim alanı da `null` olur.
 
 Onayda her eşya satırında `key` ile birlikte yeni eşya için `name` veya kayıtlı eşya için `item_id` gönder. Örnekteki anahtarları ve 12 yerine kullanılacak kimliği kendi taslağından al.
 
@@ -289,12 +301,13 @@ Uygulamadan önce `backend/alembic/versions/` altındaki dosyanın her iki yön�
 | `LLM_PROVIDER=openai_compat` | Soru metni ve ilgili konum bilgileri. Sesli sorularda yazıya dökülen metin kullanılır. |
 | `VLM_PROVIDER=openai_compat` | Konum doğrulaması için işaretli fotoğraf veya video karesi, kitap okumak için ilgili kırpım ve raf listesini temizlemek için okunan sırt metinleri gönderilir. Eksik eşya taraması da açıksa küçültülmüş tam görüntü ile eşya ve çapa istemleri gönderilir. |
 | Ayrıca `VLM_REFERENCE_SEARCH_ENABLED=true` | Eşyanın türü, referans fotoğraflarından en çok dört kesit, küçültülmüş tam oda fotoğrafı veya video karesi ve doğrulama için aday eşyanın kesiti gönderilir. Yerel dedektör referansta kutu bulamadıysa kesit referans fotoğrafının tamamını kapsar. |
+| Ayrıca `SETUP_CHECK_ENABLED=true` | Oda kurarken önerileri onaylamadan önce her önerinin türü ve fotoğraf veya video karesinden alınan kırmızı kutulu kesiti gönderilir. |
 
 **Ses kaydı ve video dosyası yerelde kalır.** VLM için görüntü kabul eden bir model seçin. Dış sunucularda HTTPS zorunludur. `CLOUD_API_KEY` ve `OPENROUTER_API_KEY` değerlerini yalnızca `.env` içinde tutun. OpenRouter örneğini [`.env.example`](.env.example) dosyasında bulabilirsiniz. Değişiklikleri `docker compose up -d api worker` ile uygulayın.
 
 #### Eşya soruları için ayrı bir model (A14)
 
-Varsayılan `ITEM_VLM_MODEL=` ayarında tüm görsel sorular seçtiğiniz VLM'e gider. Bulut VLM kullanıyorsanız maliyeti düşürmek için “üstünde mi?” sorularını, eksik eşya taramasını ve referansla aramayı ayrı bir hizmete yönlendirebilirsiniz. Bu hizmet yukarıdaki tabloda ilgili işlem için belirtilen görüntüleri ve istemleri alır. Kitap sırtlarını ve raf listesini ana görsel model işler. Metin yanıtları için `LLM_PROVIDER` seçiminiz korunur.
+Varsayılan `ITEM_VLM_MODEL=` ayarında tüm görsel sorular seçtiğiniz VLM'e gider. Bulut VLM kullanıyorsanız maliyeti düşürmek için “üstünde mi?” sorularını, eksik eşya taramasını, referansla aramayı ve kurulum önerilerinin denetimini ayrı bir hizmete yönlendirebilirsiniz. Bu hizmet yukarıdaki tabloda ilgili işlem için belirtilen görüntüleri ve istemleri alır. Kitap sırtlarını ve raf listesini ana görsel model işler. Metin yanıtları için `LLM_PROVIDER` seçiminiz korunur.
 
 **Ayrı modeli açmak için** önce bu hizmetle görüntü paylaşımını onayladığınızdan emin olun. `.env` içinde `VLM_PROVIDER=openai_compat` seçin. Ana hizmetin `CLOUD_API_BASE_URL`, `CLOUD_API_KEY` ve `CLOUD_VLM_MODEL` ayarlarını koruyun. Aşağıdaki örnekte `OPENROUTER_API_KEY` satırına ayrı hizmetin anahtarını yazın.
 
@@ -306,7 +319,7 @@ OPENROUTER_API_KEY=
 
 `docker compose up -d api worker` ile uygulayın. `GET /status` yanıtında `item_vlm_enabled` değeri `true` olur. Bu seçim kapalı tarama özelliklerini açmaz. Ollama seçiliyken görseller yerelde kalır.
 
-Eşya modeline yapılan her isteğin süre sınırı 30 saniyedir. Gözlemin kalan süresi daha kısaysa o süre kullanılır. Ağ veya HTTP hatası, zaman aşımı ya da bozuk yanıtta aynı soru ve ilgili görseller bir kez ana hizmete gider. Referansla aramada eşyayı ayrı model arar, bulduğu kesiti her zaman ana model onaylar. Onay yalnızca bir aday bulununca gerekir. Geçerli “hayır” ve boş sonuçlar yeniden sorulmaz. Art arda iki hatadan sonra gözlemin kalan sorularını ana model yanıtlar. Yeni gözlemde eşya modeli tekrar denenir.
+Eşya modeline yapılan her isteğin süre sınırı 30 saniyedir. Gözlemin veya kurulum taslağının kalan süresi daha kısaysa o süre kullanılır. Ağ veya HTTP hatası, zaman aşımı ya da bozuk yanıtta aynı soru ve ilgili görseller bir kez ana hizmete gider. Referansla aramada eşyayı ayrı model arar, bulduğu kesiti her zaman ana model onaylar. Onay yalnızca bir aday bulununca gerekir. Geçerli “hayır” ve boş sonuçlar yeniden sorulmaz. Art arda iki hatadan sonra kalan soruları ana model yanıtlar. Yeni gözlemde veya taslakta eşya modeli tekrar denenir.
 
 **Geri dönüş için** `.env` içinde model adını silerek satırı `ITEM_VLM_MODEL=` şeklinde bırakın ve `docker compose up -d api worker` çalıştırın. Ayrı hizmetin adresi ve anahtarı dosyada kalabilir.
 
@@ -329,6 +342,7 @@ Varsayılan `VLM_MISSING_ITEMS_ENABLED=false` ayarında tarama ek çağrı veya 
 
 - Yalnızca raf dışı bir çapanın üstünde açıkça görülen eşyalar kaydedilir.
 - Referans fotoğrafı bulunan eşyalar, kitaplar, yığın üyeleri ve aynı tespit istemini paylaşan adaylar taramaya girmez.
+- Son bilinen konumu başka bir odada olan eşya sorulmaz. Hiç görülmemiş veya son konumu taranan odada olan eşyalar diğer koşulları sağlıyorsa sorulur.
 - Tarama, konum doğrulamasını ve kitap okumayı yöneten `VLM_ENABLED` ayarından bağımsızdır.
 - `VIDEO_MAX_MISSING_VLM_FRAMES=5` taramayı video başına en net beş uygun kareyle sınırlar. `0` yalnızca videodaki eksik eşya taramasını kapatır.
 
@@ -344,7 +358,7 @@ Worker yerel eşleştirmenin bulamadığı, gömmesi hazır kişisel eşyaları 
 2. Model, kutunun her yanında %15 pay bırakılarak alınan kesiti aynı referanslarla karşılaştırır. İkinci onay gelmezse veya kutu başka bir eşya ya da çapayla çakışırsa (IoU ≥ 0,50) aday elenir.
 3. Konum geometriyle ve açıksa mevcut VLM doğrulamasıyla belirlenir. Belirsiz konum kaydedilmez. Kanıt karesinde eşya kutusu çizilir. Kayıtta `detail.source=vlm_reference` ve güven 0,70 olur.
 
-Videoda her eşya için çapa görünen en net `VIDEO_MAX_MISSING_VLM_FRAMES` kare sırayla denenir. İlk kabulde o eşya için arama durur. `0` iki aramayı da yalnızca videoda kapatır. Aramaya doğrudan ana modelle başlanırsa bozuk yanıt aynı adımda bir kez yinelenir. Tüm çağrılar gözlemin `VLM_BUDGET_SECONDS` süresini paylaşır.
+Aynı anda en çok altı farklı eşya aranır. Yanıtlar hangi sırada gelirse gelsin kutular küçük eşya kimliğinden başlayarak değerlendirilir. Videoda her eşya için çapa görünen en net `VIDEO_MAX_MISSING_VLM_FRAMES` kare sırayla denenir. Kutu çakışırsa sıradaki kareye geçilir. İlk kabulde o eşya için arama durur. `0` iki aramayı da yalnızca videoda kapatır. Aramaya doğrudan ana modelle başlanırsa bozuk yanıt aynı adımda bir kez yinelenir. Tüm çağrılar gözlemin `VLM_BUDGET_SECONDS` süresini paylaşır.
 
 Geliştirme setinde aramayı tek başına ölçmek için worker ortamında aşağıdaki komutu kullanın. Bu komut da aynı bulut iznini gerektirir. Referansları yerel dedektörle keser, ardından taramadaki iki adımı çalıştırır. Veritabanına yazmaz. `_DOKUNMA.txt` içeren setleri reddeder.
 
@@ -460,7 +474,13 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`1964 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2002 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+
+### Oda kurma önerilerinin denetimi
+
+Gözle etiketlenen 75 öneride (oda videosu ve `data/odalar` içinden 14 fotoğraf, `qwen/qwen3.7-flash`) üç tur ölçüldü. 17 yanlış öneriden her turda **11'i** yakalandı, 58 doğru öneriden **0, 1 ve 1'i** elendi. Videodaki iki tuvalet kâğıdı rulosu üç turda da yakalandı. Kaçanlar çoğunlukla bardak biçimli mumlardı. 14 çeldirici kelimenin hiçbiri ruloyu yerel dedektörde ayıramadı. Bir kurulumun maliyeti yaklaşık 0,02 sent, süresi 3-6 saniyedir. Modelin Türkçe tarifleri karanlık kesitlerde tuhaf olabildiği için ekranda gösterilmez.
+
+**Paralel referans araması.** Yerel tanıma kapatılıp 7 referanslı eşyanın hepsi buluta bırakıldığında aynı videonun taraması **142 saniyeden 85 saniyeye** indi. Olağan taramada 95 saniye yerine 68 saniye ölçüldü. Bulunan eşyalar ve çağrı sayısı pratikte aynı kaldı.
 
 ### Eşya soruları için ayrı model
 
@@ -655,4 +675,5 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev A12** — Yerelde bulunamayan kişisel eşyayı bulut VLM ile referans kesitlerinden arama ve ikinci kesitle doğrulama.
 - [x] **Görev A13** — Raftan okunan kitapları tarama sonucunda gözden geçirme ve seçilenleri tek onayla ekleme.
 - [x] **Görev A14** — Eşya sorularını isteğe bağlı ayrı bir bulut modeline yönlendirme ve hata halinde ana modele dönme.
+- [x] **Görev A15** — Kurulum önerilerini isteğe bağlı denetleme, eksik eşya taramasında son odayı koruma ve altı eşyaya kadar paralel referans araması.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

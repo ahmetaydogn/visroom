@@ -193,6 +193,30 @@ def test_photo_only_missing_items_needs_unload(scene, db_session, enabled):
     assert sg.bbox is None and sg.confidence == 0.65
 
 
+@pytest.mark.parametrize("last_room", [None, "aynı", "başka"])
+def test_missing_search_cannot_move_unreferenced_item(scene, db_session, last_room):
+    obs, desk, item, _, _ = scene
+    if last_room:
+        previous = desk if last_room == "aynı" else Anchor(room=Room(name="Salon"), name="Masa", detector_prompt="desk")
+        db_session.add(previous)
+        db_session.flush()
+        note = Observation(room_id=previous.room_id, source=ObservationSource.manual)
+        db_session.add(note)
+        db_session.flush()
+        db_session.add(Sighting(item=item, observation_id=note.id, anchor=previous, relation=Relation.on))
+        db_session.commit()
+
+    pipeline._process(db_session, obs)
+    rows = db_session.query(Sighting).filter_by(observation_id=obs.id).all()
+    if last_room == "başka":
+        pipeline.find_missing_items.assert_not_called()
+        assert not rows and db_session.query(Sighting).one().anchor_id == previous.id
+    else:
+        pipeline.find_missing_items.assert_called_once()
+        assert pipeline.find_missing_items.call_args.args[1:] == (["headphones"], ["desk"])
+        assert [(sg.item_id, sg.anchor_id) for sg in rows] == [(item.id, desk.id)]
+
+
 def test_photo_excludes_seen_referenced_books_and_shared_prompts(scene, db_session):
     obs, _, _, v, settings = scene
     settings.vlm_enabled = True

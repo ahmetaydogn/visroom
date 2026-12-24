@@ -44,6 +44,8 @@ class Suggestion(BaseModel):
     bbox: tuple[float, float, float, float]
     confidence: float
     selected: bool
+    check: Literal["ok", "doubt"] | None = None
+    check_object: str | None = Field(default=None, max_length=40)
     seen_count: int = 1
     seen_photo_index: int | None = None
     similar_items: list[SimilarItem] = Field(default_factory=list)

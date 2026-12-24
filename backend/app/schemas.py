@@ -296,6 +296,7 @@ class SystemStatusOut(BaseModel):
     vlm_enabled: bool
     vlm_missing_items_enabled: bool
     vlm_reference_search_enabled: bool
+    setup_check_enabled: bool
     notebook_specialist_enabled: bool
     video_delete_raw_after_process: bool
     media_bytes: int

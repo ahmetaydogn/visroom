@@ -410,6 +410,29 @@ test("Kurulumda video sınırı fotoğraftan bağımsızdır, iki video ve karı
   }
 });
 
+test("Yükleme ekranı denetim kesitlerinin onaydan önce nereye gittiğini açıklar", async t => {
+  const Element = stubDom(t);
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  async function upload(status) {
+    const page = new Element("main");
+    await setup({ id: {}, page, title: new Element("h1"), signal: controller.signal,
+      status, notice: format => format(status) });
+    return tree(page).find(n => n.tag === "form").textContent;
+  }
+  assert.doesNotMatch(await upload(null), /bu bilgisayarda|bulut/);
+  const s = { vlm_enabled: false, vlm_missing_items_enabled: false, vlm_provider: "openai_compat",
+    setup_check_enabled: false, max_upload_bytes: 3, video_max_upload_bytes: 5, video_max_seconds: 20 };
+  assert.match(await upload(s), /bu bilgisayarda bulunur/);
+  assert.doesNotMatch(await upload(s), /bulut/);
+  s.setup_check_enabled = true;
+  assert.match(await upload(s), /fotoğraf veya video karesinden.*kesiti ve türü onaydan önce bulut hizmetine/);
+  assert.equal(visualProvider(s), "openai_compat");
+  assert.doesNotMatch(privacy(s, true), /bulut/);
+  s.item_vlm_enabled = true;
+  assert.match(await upload(s), /onaydan önce ayrı bir bulut hizmetine.*ana bulut hizmetine/);
+});
+
 test("Kurulum ve Tara aynı süreyi gösterir, bırakılan video önizlemesiz ve tek dosya olarak gönderilir", async t => {
   const Element = stubDom(t);
   const controller = new AbortController();
@@ -764,6 +787,55 @@ test("Kurulumda seçim, kutu odağı, adlar ve tarama tercihi yenilemede korunur
   assert.ok(front("coffeetable").height < front("desk").height);
   controller.abort();
   assert.equal(disconnected, 3);
+});
+
+test("Şüpheli öneri grubunun sonuna gelir, notu görünür ve kullanıcı seçebilir", async t => {
+  const Element = stubDom(t);
+  const controller = new AbortController();
+  const old = { history: globalThis.history, ResizeObserver: globalThis.ResizeObserver };
+  globalThis.history = { replaceState(value) { this.state = value; } };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  t.after(() => {
+    controller.abort();
+    for (const [key, value] of Object.entries(old)) {
+      if (value === undefined) delete globalThis[key];
+      else globalThis[key] = value;
+    }
+  });
+  const id = "b".repeat(32);
+  const base = "/room-drafts/" + id;
+  const draft = {
+    id, status: "done", room_name: "Salon",
+    photos: [0, 1].map(i => ({ width: 500, height: 500, preview_url: base + "/photos/" + i })),
+    suggestions: [
+      ["anchor", "chair", "Sandalye", "doubt", "kutu"],
+      ["anchor", "desk", "Masa", "ok", "çalışma masası"],
+      ["item", "cup", "Bardak", "doubt", "tuvalet kağıdı"],
+      ["item", "pen", "Kalem", null, null],
+      ["item", "wallet", "Cüzdan", "ok", "cüzdan"],
+    ].map(([category, type, name, check, check_object]) => ({
+      category, type, name, check, check_object, detector_prompt: type, selected: check !== "doubt", similar_items: [],
+      key: type + "-1", bbox: [50, 50, 270, 270], photo_index: check === "doubt" ? 0 : 1,
+      image_url: base + "/suggestions/" + type + "-1/image",
+    })),
+  };
+  const page = new Element("main");
+  await setup({ id: { draftId: id }, page, title: new Element("h1"), signal: controller.signal,
+    api: async () => draft, privacy: () => new Element("p") });
+  const rows = tree(page).filter(n => n.className?.startsWith("proposal-row "));
+  const checks = rows.map(row => tree(row).find(n => n.type === "checkbox"));
+  assert.deepEqual(checks.map(n => n["aria-label"]),
+    ["1. Masa seç", "2. Sandalye seç", "3. Kalem seç", "4. Cüzdan seç", "5. Bardak seç"]);
+  assert.deepEqual(checks.map(n => n.checked), [true, false, true, true, false]);
+  assert.match(rows[1].textContent, /Denetim: Bu, Sandalye olmayabilir\. Fotoğrafa bak\./);
+  assert.match(rows[4].textContent, /Denetim: Bu, Bardak olmayabilir/);
+  assert.doesNotMatch(page.textContent, /tuvalet kağıdı|kutu olabilir/);  // modelin tarifi tuhaf olabiliyor
+  assert.equal(page.textContent.match(/Denetim:/g).length, 2);
+  assert.deepEqual(tree(page).filter(n => n.className === "setup-frame").map(n => n.hidden), [true, false]);
+  checks[4].checked = true;
+  const form = tree(page).find(n => n.tag === "form");
+  assert.deepEqual(form.oninput().items.map(row => row.key), ["pen-1", "wallet-1", "cup-1"]);
+  assert.equal(history.state.choices["cup-1"].checked, true);
 });
 
 test("Videoda yalnız önerili kareler açılır, ilk öneri ve sekme özgün kare numarasını korur", async t => {

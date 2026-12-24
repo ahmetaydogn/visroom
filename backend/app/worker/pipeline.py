@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -40,7 +40,7 @@ from .vision import (
     scale_box, second_look, select_reference_box, select_shelf_with_fallback, with_depth, with_tv_stand,
 )
 from .vlm import (
-    ReferenceSearchError, ask_on, book_listing_enabled, clean_book_candidates, find_missing_items, find_reference,
+    ReferenceSearchError, VlmPool, ask_on, book_listing_enabled, clean_book_candidates, find_missing_items, find_reference,
     has_vertical_spines, read_book_spines, reference_sample, vlm_budget, vlm_budget_exhausted,
 )
 
@@ -48,6 +48,7 @@ log = logging.getLogger("visroom.worker")
 _vision: Vision | None = None
 
 VIDEO_VLM_FRAMES = 2  # konumu belirsiz eşya başına VLM'e sorulan en net kare sayısı
+REFERENCE_WORKERS = 6
 MOVE_ROOM_CONFIDENCE = 0.50  # referanssız eşyayı başka odaya taşımak için gereken tespit güveni
 CLOCK_TOLERANCE = timedelta(minutes=5)  # kamera ile sunucu saati arasındaki kabul edilen fark
 OBSERVATION_LOCK_TTL = 960  # sn: RQ iş süresinden (900) uzun, kilit iş bitmeden kendiliğinden düşmesin
@@ -572,6 +573,19 @@ def _reference_crops(item: Item, media_dir: str) -> list[Image.Image]:
     return crops
 
 
+def _search_frames(
+    images: list[Image.Image], prompt: str, refs: list[Image.Image], start: int,
+) -> tuple[int, Box] | None:
+    """Yalnızca görüntüler ve istemle çalış. İlk adayda örtüşme kararını ana iş parçacığına bırak."""
+    for index in range(start, len(images)):
+        if vlm_budget_exhausted():
+            break
+        original = find_reference(images[index], prompt, refs)
+        if original is not None:
+            return index, original
+    return None
+
+
 def _find_references(
     frames: list[_Frame], obs: Observation, catalog: _Catalog, s: Settings,
     sharpness: Callable[[_Frame], float] | None = None,
@@ -587,37 +601,49 @@ def _find_references(
             return
         eligible.sort(key=sharpness, reverse=True)
         eligible = eligible[:s.video_max_missing_vlm_frames]
-    for item in candidates:
-        if vlm_budget_exhausted():
-            return
-        prompts = prompt_list(item.detector_prompt)
-        if not prompts or not (refs := _reference_crops(item, s.media_dir)):
-            continue
-        for frame in eligible:
-            if vlm_budget_exhausted():
+    images = [frame.image for frame in eligible]
+    remaining = iter(sorted(candidates, key=lambda item: item.id))
+    pending = deque()
+    with VlmPool(REFERENCE_WORKERS) as pool:
+        while True:
+            # Kesitleri oturumun sahibi hazırlar. Bellekte en çok altı eşyanın kesitlerini tut.
+            while len(pending) < REFERENCE_WORKERS and not vlm_budget_exhausted():
+                item = next(remaining, None)
+                if item is None:
+                    break
+                prompts = prompt_list(item.detector_prompt)
+                if prompts and (refs := _reference_crops(item, s.media_dir)):
+                    future = pool.submit(_search_frames, images, prompts[0], refs, 0)
+                    pending.append((item.id, prompts[0], refs, future))
+            if not pending:
                 return
+            item_id, prompt, refs, future = pending.popleft()
             try:
-                original = find_reference(frame.image, prompts[0], refs)
+                match = pool.result(future)
             except ReferenceSearchError as exc:
-                log.warning("Gözlem %s, eşya %s atlandı (%s)", obs.id, item.id, exc)
-                break
-            if original is None:
+                if not vlm_budget_exhausted():
+                    log.warning("Gözlem %s, eşya %s atlandı (%s)", obs.id, item_id, exc)
                 continue
-            # Tespitler özgün, çapalar çalışma boyutunda. Önceki VLM tespitleri de kutularını tüketir.
-            if any(sg.bbox and box_iou(original, Box(*sg.bbox)) >= SAME_OBJECT_IOU for sg in frame.sightings):
+            if match is None:
                 continue
+            index, original = match
+            frame = eligible[index]
+            # Tespitler özgün, çapalar çalışma boyutunda. Küçük kimlikli eşya önce kutusunu tüketir.
             box = scale_box(original, 1.0 / frame.to_orig)
-            if any(box_iou(box, anchor) >= SAME_OBJECT_IOU for anchor in frame.anchor_boxes.values()):
+            if (any(sg.bbox and box_iou(original, Box(*sg.bbox)) >= SAME_OBJECT_IOU for sg in frame.sightings)
+                    or any(box_iou(box, anchor) >= SAME_OBJECT_IOU for anchor in frame.anchor_boxes.values())):
+                if index + 1 < len(images) and not vlm_budget_exhausted():
+                    future = pool.submit(_search_frames, images, prompt, refs, index + 1)
+                    pending.appendleft((item_id, prompt, refs, future))
                 continue
             box = with_depth(box, frame.depth)
             sg = _locate(
-                item.id, obs, box, frame.anchor_boxes, catalog.anchor_by_id, 0.70, frame.depth, frame.to_orig,
+                item_id, obs, box, frame.anchor_boxes, catalog.anchor_by_id, 0.70, frame.depth, frame.to_orig,
                 img_h=frame.work_img.height, seen_at=catalog.seen_at,
             )
             sg.detail = {**sg.detail, "source": "vlm_reference"}
             frame.sightings.append(sg)
-            frame.uncertain.append((sg, box, prompts[0]))
-            break
+            frame.uncertain.append((sg, box, prompt))
 
 
 def _missing_items(
@@ -628,7 +654,8 @@ def _missing_items(
     seen = {sg.item_id for sg in frame.sightings} | located
     missing = []
     for it in catalog.no_ref:
-        if it.id in seen:
+        # Tür eşleşmesi, başka odada görülen referanssız eşyanın taşındığını kanıtlamaz.
+        if it.id in seen or it.id in catalog.elsewhere:
             continue
         prompts = catalog.item_prompts[it.id]
         if prompts and all(catalog.no_ref_owners[p] == 1 for p in prompts):

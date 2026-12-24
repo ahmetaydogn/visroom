@@ -92,6 +92,10 @@ export function imageAllowed(url) {
 }
 
 export function visualProvider(status) {
+  return status?.setup_check_enabled ? status.vlm_provider : scanProvider(status);
+}
+
+function scanProvider(status) {
   if (!status) return null;
   if (status.vlm_enabled === false && status.vlm_missing_items_enabled === false &&
       !status.vlm_reference_search_enabled) return "off";
@@ -99,7 +103,7 @@ export function visualProvider(status) {
 }
 
 export function privacy(status, scan = false) {
-  const provider = scan ? visualProvider(status) : status?.llm_provider;
+  const provider = scan ? scanProvider(status) : status?.llm_provider;
   if (provider === "ollama" || provider === "off") {
     return scan ? "Görüntüler bu bilgisayarda taranır." : "Soruların bu bilgisayarda yanıtlanır.";
   }
