@@ -16,8 +16,8 @@ from PIL import Image, ImageOps
 from ..config import get_settings
 from ..media import open_media_image as open_image
 from ..spatial import (
-    SAME_OBJECT_IOU, Box, box_iou, furniture_under_tv, prefer_wider_shelf, select_anchor_parts, shelf_looks_cropped,
-    stands_before, stands_on,
+    SAME_OBJECT_IOU, Box, box_iou, furniture_under_tv, is_headboard, prefer_wider_shelf, select_anchor_parts,
+    shelf_looks_cropped, stands_before, stands_on,
 )
 
 try:
@@ -34,6 +34,7 @@ WEAK_OPENVOCAB_GROUPS: dict[str, frozenset[str]] = {
     "earbuds case": frozenset({"earbuds case", "earphone case", "airpods case", "charging case"}),
 }
 
+HEADBOARD_BED_CONF = 0.35  # başlık kuralı bu güvenin altındaki yataklarda ölçülmedi
 LOW_RES_SIDE = 1280  # TV ünitesi eşikleri bu boyutta ölçüldü, 2048 px'ten doğrudan geçişte iki kare kaçtı
 RUG_PROMPTS = frozenset({"carpet", "rug"})
 
@@ -323,6 +324,13 @@ def without_rug_beds(primary: list[Detection], small: list[Detection]) -> list[D
     ]
 
 
+def without_headboards(detections: list[Detection]) -> list[Detection]:
+    """Deri veya kumaş yatak başlığı 0,78 güvenle sandalye sanılabiliyor. "headboard" istemi puan almadığı için
+    başlığı yatağa göre yerinden tanı."""
+    beds = [d.box for d in detections if d.prompt == "bed" and d.conf >= HEADBOARD_BED_CONF]
+    return [d for d in detections if d.prompt != "chair" or not any(is_headboard(d.box, bed) for bed in beds)]
+
+
 def merge_furniture(
     primary: list[Detection], small: list[Detection], groups: list[set[str]],
 ) -> list[Detection]:
@@ -342,7 +350,7 @@ def merge_furniture(
                 chosen.append(dets[i].box)
                 keep.add(i)
     # Ortak bir istem bir çapa için elense bile başka çapanın adayı olabilir.
-    return [d for i, d in enumerate(dets) if i in keep]
+    return without_headboards([d for i, d in enumerate(dets) if i in keep])
 
 
 def second_look(

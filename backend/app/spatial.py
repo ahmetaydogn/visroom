@@ -649,6 +649,17 @@ def stands_before(obj: Box, furniture: Box) -> bool:
     return furniture.x1 <= obj.cx <= furniture.x2 and obj.y1 < furniture.y2 < obj.y2
 
 
+def is_headboard(chair: Box, bed: Box) -> bool:
+    """Sandalye sanılan kutu yatağın başlığı mı? Başlık yatağın üst kenarında biter ve neredeyse onun kadar geniştir.
+    169 karede başlıklar yatağın en az 0,91'i, yatağın arkasındaki gerçek sandalyeler en çok 0,45'i kadar genişti."""
+    if not chair.w or not chair.h or not bed.w:
+        return False
+    return (
+        chair.w >= 0.7 * bed.w and x_overlap(chair, bed) >= 0.8 * chair.w
+        and -0.15 <= (chair.y2 - bed.y1) / chair.h <= 0.35
+    )
+
+
 def furniture_under_tv(tv: Box, candidates: list[Box]) -> list[int]:
     """Televizyonu taşıyan mobilya olabilecek kutuların sıraları.
     TV ünitesi kendi adıyla neredeyse hiç tespit edilmiyor, ama yeri bellidir: televizyonun hemen altında başlar,

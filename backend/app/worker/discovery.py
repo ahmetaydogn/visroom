@@ -18,7 +18,7 @@ from ..db import SessionLocal
 from ..drafts import MAX_VIDEO_FRAMES, Draft, DraftFiles, Photo, SimilarItem, Suggestion
 from ..gpulock import gpu_lock, unload_ollama_if_loaded
 from ..kesfet import dedupe_room_anchors
-from ..kinds import ANCHOR_KINDS, CHECK_LABELS, DEFAULT_MIN_CONFIDENCE, ITEM_KINDS, Kind
+from ..kinds import ANCHOR_KINDS, CHECK_LABELS, CHECK_SELECTS, DEFAULT_MIN_CONFIDENCE, ITEM_KINDS, Kind
 from ..media import mask_local_paths, open_media_image
 from ..models import Anchor, Item, ItemReference
 from ..spatial import SAME_OBJECT_IOU, Box, is_edge_clipped
@@ -26,7 +26,7 @@ from ..textmatch import prompt_list
 from .video import extract_keyframes, keyframe_options
 from .vision import (
     TV_STAND_PROMPTS, Detection, JobTimeoutException, Vision, detect_furniture, find_tv_stand, resize_for_inference,
-    scale_box, with_tv_stand, without_rug_beds,
+    scale_box, with_tv_stand, without_headboards, without_rug_beds,
 )
 from .vlm import VlmPool, check_suggestion, vlm_budget, vlm_budget_exhausted
 
@@ -70,10 +70,14 @@ def unique_boxes(photo: PhotoDetections) -> list[Detection]:
         f"{d.prompt}:{i}": d for i, d in enumerate(photo.detections)
         if d.prompt in THRESHOLDS and d.conf >= THRESHOLDS[d.prompt] and d.box.w and d.box.h
     }
-    kept = dedupe_room_anchors(
-        {k: d.box for k, d in candidates.items()}, {k: d.conf for k, d in candidates.items()}, SAME_OBJECT_IOU,
-    )
-    return [candidates[k] for k in kept]
+    kept = set()
+    # Üstündeki çanta sandalyenin kutusunu kaplayabilir. Mobilya ile eşya birbirini elemesin, çeldiriciler ikisini de elesin.
+    for other in (ITEMS, ANCHORS):
+        group = {k: d for k, d in candidates.items() if d.prompt not in other}
+        kept.update(dedupe_room_anchors(
+            {k: d.box for k, d in group.items()}, {k: d.conf for k, d in group.items()}, SAME_OBJECT_IOU,
+        ))
+    return [candidates[k] for k in sorted(kept, key=lambda k: (-candidates[k].conf, k))]
 
 
 def _preselect(d: Detection, photo: PhotoDetections, kind: Kind) -> bool:
@@ -158,7 +162,7 @@ def detect_photo(vision: Vision, path: Path) -> PhotoDetections:
         primary = vision.detect(work, PROMPTS)
         furniture = detect_furniture(vision, work, set(ANCHORS))
         found = with_tv_stand(
-            without_rug_beds(primary, furniture) + furniture,
+            without_headboards(without_rug_beds(primary, furniture) + furniture),
             find_tv_stand(vision, work, "tv stand"), set(TV_STAND_PROMPTS),
             set(ANCHORS) - TV_STAND_PROMPTS,
         )
@@ -252,6 +256,8 @@ def _check_suggestions(files: DraftFiles, draft: Draft) -> None:
                 suggestion.check = "doubt" if correct is False else "ok"
                 if correct is False:
                     suggestion.selected = False
+                elif suggestion.type in CHECK_SELECTS:
+                    suggestion.selected = True
 
 
 def discover_room(draft_id: str) -> None:

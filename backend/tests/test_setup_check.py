@@ -291,3 +291,16 @@ def test_answer_in_code_block_or_sentence_is_read(setup, wrap):
     suggestion, = setup.run()
     assert (suggestion.check, suggestion.check_object, suggestion.selected) == ("doubt", "tuvalet kağıdı", False)
     assert setup.chat.call_count == 1
+
+
+@pytest.mark.parametrize("reply,selected", [
+    ('{"object":"sandalye","correct":true}', True), ('{"object":"mor lamba","correct":false}', False), ("bozuk", False),
+])
+def test_only_a_confirmed_weak_chair_is_preselected(setup, reply, selected):
+    setup.detections[:] = [
+        Detection("chair", Box(100, 100, 400, 500), 0.39), Detection("bed", Box(500, 300, 900, 700), 0.39),
+    ]
+    setup.chat.return_value = reply
+    chair, bed = setup.run()
+    assert (chair.type, chair.selected) == ("chair", selected)
+    assert (bed.type, bed.selected) == ("bed", False)

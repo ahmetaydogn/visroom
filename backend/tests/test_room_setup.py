@@ -930,3 +930,20 @@ def test_retention_cannot_erase_a_live_draft_photo(api):
     report = cleanup_media(api.db, media_dir=api.root, retention_days=1, clean_orphans=True)
     assert report.files == report.drafts == report.orphan_files == 0
     assert photo.exists() and obs.image_path == str(photo)
+
+
+def test_bag_on_the_chair_hides_neither_suggestion():
+    rows = select_suggestions([frame(det("backpack", .78, 540, 300, 400), det("chair", .39, 480, 300, 420))])
+    assert [(s.type, s.selected) for s in rows] == [("chair", False), ("bag", True)]
+    # Çeldirici mobilyayı da eşyayı da elemeye devam eder.
+    assert not select_suggestions([frame(det("person", .9), det("chair", .8), det("backpack", .7))])
+
+
+def test_setup_photo_ignores_the_headboard(tmp_path):
+    Image.new("RGB", (1000, 1000), "white").save(tmp_path / "oda.png")
+    bed = Detection("bed", Box(730, 450, 1000, 1000), .56)
+    headboard = Detection("chair", Box(700, 80, 1000, 460), .78)
+    vision = Mock()
+    vision.detect.side_effect = lambda image, prompts, imgsz=None: [bed, headboard] if "chair" in prompts else []
+    found = discovery.detect_photo(vision, tmp_path / "oda.png")
+    assert {d.prompt for d in found.detections} == {"bed"}

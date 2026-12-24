@@ -12,7 +12,7 @@ from PIL import Image
 from app import gpulock, kesfet
 from app.config import Settings
 from app.models import Anchor, Item, Observation, Room
-from app.spatial import Box
+from app.spatial import Box, is_headboard
 from app.worker import pipeline, vision
 from app.worker.vision import Detection, merge_furniture
 
@@ -161,3 +161,27 @@ def test_measurement_tools_use_worker_second_look(tmp_path, monkeypatch, capsys,
     spy.assert_called_once()
     assert spy.call_args.args[0] is v
     assert [c.kwargs for c in v.detect.call_args_list] == [{}, {}, {"imgsz": 640}]
+
+
+HEADBOARD, HEADBOARD_BED = Box(700, 80, 1000, 460), Box(730, 450, 1000, 1000)  # gerçek kare: deri başlık
+
+
+@pytest.mark.parametrize("chair,bed,expected", [
+    (HEADBOARD, HEADBOARD_BED, True),
+    (Box(100, 0, 500, 300), Box(0, 250, 1000, 900), False),      # yatağın arkasındaki sandalye, genişlik 0,40
+    (Box(0, 0, 900, 200), Box(0, 500, 1000, 900), False),        # yatağa değmiyor
+    (Box(0, 300, 900, 800), Box(0, 400, 1000, 900), False),      # yatağın önünde
+    (Box(600, 0, 1500, 300), Box(0, 250, 1000, 900), False),     # yana taşıyor
+    (Box(0, 0, 0, 0), HEADBOARD_BED, False),
+])
+def test_headboard_is_as_wide_as_the_bed_and_ends_at_its_top(chair, bed, expected):
+    assert is_headboard(chair, bed) is expected
+
+
+@pytest.mark.parametrize("bed_conf,left", [(.45, ["bed"]), (.34, ["bed", "chair"])])
+def test_scan_and_setup_drop_the_headboard_but_keep_the_real_chair(bed_conf, left):
+    bed = Detection("bed", HEADBOARD_BED, bed_conf)
+    headboard = Detection("chair", HEADBOARD, .78)
+    assert sorted(d.prompt for d in merge_furniture([bed], [bed, headboard], [{"bed"}, {"chair"}])) == left
+    real = Detection("chair", Box(100, 600, 400, 950), .39)
+    assert real in merge_furniture([bed], [bed, headboard, real], [{"bed"}, {"chair"}])

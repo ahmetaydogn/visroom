@@ -57,6 +57,9 @@ ANCHOR_KINDS = (
 )
 
 # Denetimdeki açıklama, yerel dedektörün eşanlamlı istemlerinden bağımsızdır.
+# Denetim doğrularsa hazır seçim eşiğinin altında kalsa da işaretli gelir. Eşik altındaki 10 onaylı sandalyenin 10'u da
+# doğruydu, diğer türlerde ölçülmedi.
+CHECK_SELECTS = {"chair"}
 CHECK_LABELS = {
     "bottle": "drink bottle or thermos",
     "notebook": "paper notebook or notepad",

@@ -319,6 +319,9 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   Mobilya kutularını aynı ölçeğe getir ve `unique_boxes` ile tekilleştir. Desenli halı büyük
   karede yatak sanılıyor: oradaki yatak küçük karede onay ister, küçük karedeki yatak tek başına yeterlidir
   (`vision.without_rug_beds`, 65 salon karesinde küçük geçiş hiç yanlış yatak vermedi). TV geçişi ayrıdır.
+  Yatak başlığı 0,78 güvenle sandalye sanılıyor ve "headboard" istemi hiç puan almıyor. `spatial.is_headboard` yatağın üst
+  kenarında biten ve en az 0,7'si kadar geniş "sandalyeyi" eler (`vision.without_headboards`, kurulum ve tarama ortak).
+  `unique_boxes` mobilya ile eşyayı ayrı tekilleştirir: üstündeki çanta sandalyeyi eliyordu. Çeldiriciler ikisini de eler.
   Eşya karesini seçerken kutu sayısını `MAX_ITEMS` ile sınırla. Eşitlikte en yüksek güven puanını kullan.
   Kitap ve klavye yalnızca çeldiricidir. Liste ve hazır seçim eşikleri `kinds.py` içinde tür bazındadır.
   Varsayılan 0,35 / 0,50, kitaplık 0,25 / 0,40, koltuk 0,30 / 0,50. TV ünitesi 0,30 ve dolap 0,40
@@ -338,7 +341,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   istemini koru. Sıcaklık 0, `max_tokens=200`. Geçerli yanıtta `check_object` en çok 40 karakterdir.
   Karanlık kesitlerde tuhaf adlar üretebildiği için arayüzde gösterme, yalnızca genel notu yaz.
   `correct=false` ise `check=doubt` ve `selected=false` olur. Arayüzde grubun sonunda notla göster, seçime izin ver.
-  `check=ok` seçimi değiştirmez. İstek hatasında veya bütçe dolunca öneriyi koru ve taslağı tamamla. Eski taslaklarda
+  `check=ok` yalnızca `kinds.CHECK_SELECTS` türlerini (sandalye, 10 zayıf kutunun 10'u doğruydu) işaretler. İstek hatasında veya bütçe dolunca öneriyi koru ve taslağı tamamla. Eski taslaklarda
   iki alan da `None` olur. İptal edilmiş taslağı geri getirme.
 - `similar_items` taslak anındaki `id`, `name` ve `reference_count` değerlerini taşır. İlk benzer eşya
   varsayılan referans hedefidir, işareti kullanıcı koyar. Onayda her eşya için yalnızca `name` veya
@@ -356,7 +359,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   rollback sonrasında satırları okur. Hata durumunda yeni dosyaları kaldır ve taslağı koru.
 
 ## Komutlar
-GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **2039 passed**.
+GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **2052 passed**.
 Arayüz testlerini proje kökünde `node --test backend/tests/web.test.mjs` ile de çalıştırabilirsin.
 Node bulunmazsa pytest yalnızca bu adımı atlar.
 
@@ -470,3 +473,4 @@ README.md'deki "Yol haritası" bölümüne bak ve aşama bitince işaretle.
 - [x] **Görev A14** — Eşya sorularını isteğe bağlı ayrı bir bulut modeline yönlendirme ve hata halinde ana modele dönme.
 - [x] **Görev A15** — Kurulum önerilerini isteğe bağlı denetleme, eksik eşya taramasında son odayı koruma ve altı eşyaya kadar paralel referans araması.
 - [x] **Görev A16** — Aynı nesneyi videoda tek eşyaya yazma, eşya birleştirme, eklerken benzer eşyayı sorma ve özdeş referansları tekilleştirme.
+- [x] **Görev A17** — Yatak başlığını sandalye saymama ve üstünde çanta duran sandalyeyi kurulumda önerme.
