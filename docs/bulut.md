@@ -74,7 +74,9 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   aralığına getir, kırmızı kutu çiz ve JPEG 90 gönder. `kinds.CHECK_LABELS` ve `vlm.check_suggestion`
   istemini koru. Sıcaklık 0, `max_tokens=200`. Geçerli yanıtta `check_object` en çok 40 karakterdir.
   Karanlık kesitlerde tuhaf adlar üretebildiği için arayüzde gösterme, yalnızca genel notu yaz.
-  `correct=false` ise `check=doubt` ve `selected=false` olur. Arayüzde grubun sonunda notla göster, seçime izin ver.
+  `correct=false` ise `check=doubt` ve `selected=false` olur. Mobilyayı arayüzde grubun sonunda notla göster. Eşyayı
+  kapalı “Elenenler” listesine koy, notta geçiyorsa listede bırak. Hepsinde seçime izin ver. 200 odadan rastgele örnekte
+  48 eşya reddinin 1'i, 40 mobilya reddinin 3'ü kesin yanlıştı. Reddedilen mobilyaların yarısı yanlış adlı gerçek mobilyaydı.
   `check=ok` yalnızca `kinds.CHECK_SELECTS` türlerini (sandalye, 10 zayıf kutunun 10'u doğruydu) işaretler.
   Denetim reddettiği mobilyaya başka bir ad verdiyse `kinds.renamed_kind` yalnızca `CHECK_RENAMES` içindeki ölçülmüş çiftleri
   kabul eder. Taslakta veya odada o tür yoksa `discovery.use_checked_names` öneriyi yeni türle işaretli sunar, eski adı

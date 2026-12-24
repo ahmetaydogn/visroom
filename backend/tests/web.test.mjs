@@ -1098,10 +1098,60 @@ test("Şüpheli öneri grubunun sonuna gelir, notu görünür ve kullanıcı se�
   assert.doesNotMatch(page.textContent, /tuvalet kağıdı|kutu olabilir/);  // modelin tarifi tuhaf olabiliyor
   assert.equal(page.textContent.match(/Denetim:/g).length, 3);
   assert.deepEqual(tree(page).filter(n => n.className === "setup-frame").map(n => n.hidden), [true, false]);
+  // Reddedilen eşya kapalı listede durur, reddedilen mobilya görünür kalır.
+  const details = tree(page).find(n => n.tag === "details");
+  assert.ok(!details.open && details.textContent.startsWith("Elenenler (1)"));
+  assert.deepEqual(rows.map(row => tree(details).includes(row)), [false, false, false, false, false, true]);
+  const marker = tree(page).find(n => n["aria-label"] === "6. Bardak satırına git");
+  assert.ok(marker.classList.values.has("gone"));
+  details.open = true;
+  details.ontoggle();
+  assert.ok(!marker.classList.values.has("gone"));
+  details.open = false;
+  details.ontoggle();
+  assert.ok(marker.classList.values.has("gone"));
   checks[5].checked = true;
   const form = tree(page).find(n => n.tag === "form");
   assert.deepEqual(form.oninput().items.map(row => row.key), ["pen-1", "wallet-1", "cup-1"]);
   assert.equal(history.state.choices["cup-1"].checked, true);
+  assert.ok(!marker.classList.values.has("gone"));  // işaretlenen eşyanın kutusu liste kapansa da görünür
+});
+
+test("Yalnızca elenenlerin bulunduğu karenin düğmesi gizlenir, nottaki eşya ve seçilmiş eşya gizlenmez", async t => {
+  const Element = stubDom(t);
+  const controller = new AbortController();
+  const old = { history: globalThis.history, ResizeObserver: globalThis.ResizeObserver };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  t.after(() => {
+    controller.abort();
+    for (const [key, value] of Object.entries(old)) {
+      if (value === undefined) delete globalThis[key];
+      else globalThis[key] = value;
+    }
+  });
+  const id = "d".repeat(32);
+  const base = "/room-drafts/" + id;
+  for (const checked of [false, true]) {
+    globalThis.history = { replaceState(value) { this.state = value; } };
+    if (checked) history.state = { draftId: id, choices: { "cup-1": { checked: true } } };
+    const draft = {
+      id, status: "done", room_id: 1, room_name: "Salon", video: true, note: "kalem benim",
+      photos: [0, 1].map(i => ({ width: 500, height: 500, preview_url: base + "/photos/" + i })),
+      suggestions: [["cup", "Bardak", 0, null], ["pen", "Kalemim", 1, "mine"]].map(([type, name, photo_index, note]) => ({
+        category: "item", type, name, photo_index, note, check: "doubt", detector_prompt: type, selected: false,
+        similar_items: [], key: type + "-1", bbox: [50, 50, 270, 270], image_url: base + "/suggestions/" + type + "-1/image",
+      })),
+    };
+    const page = new Element("main");
+    await setup({ id: { draftId: id }, page, title: new Element("h1"), signal: controller.signal,
+      api: async path => path.startsWith("/room-drafts") ? draft : [], privacy: () => new Element("p") });
+    const details = tree(page).find(n => n.tag === "details");
+    assert.match(details.textContent, /Bardak/);
+    assert.doesNotMatch(details.textContent, /Kalemim/);
+    assert.equal(!!details.open, checked);
+    const tab = tree(page).find(n => n.tag === "button" && n.textContent === "Kare 1");
+    assert.equal(!!tab.hidden, !checked);
+  }
 });
 
 test("Videoda yalnız önerili kareler açılır, ilk öneri ve sekme özgün kare numarasını korur", async t => {

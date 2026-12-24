@@ -603,12 +603,14 @@ nav [aria-current] { color: var(--ink); border-bottom-color: var(--focus); }
 .proposal circle { stroke: currentColor; stroke-width: 2; fill: #102535; }
 .proposal text { fill: white; font-size: 12px; font-weight: 750; }
 .proposal.muted { opacity: .45; }
+.proposal.gone { display: none; }
 .proposal:is(.highlight, .pointed, :focus, :hover) { opacity: 1; outline: 0; }
 .proposal:is(.highlight, .pointed, :hover) .outline { stroke-width: 4; fill: currentColor; fill-opacity: .18; }
 .proposal:is(.highlight, :focus, :hover) circle { fill: currentColor; }
 .proposal:is(.highlight, :focus, :hover) text { fill: #102535; }
 .proposal-list h3 { margin-block: .6rem; }
 .proposal-list .item-name { margin-top: 1.5rem; }
+.proposal-list details { margin-top: 1rem; }
 .proposal-row {
   display: grid;
   grid-template-columns: auto 1fr;

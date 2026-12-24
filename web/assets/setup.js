@@ -173,16 +173,11 @@ function photoBoard(draft, signal) {
   const observer = new ResizeObserver(entries => {
     for (const { target, contentRect: { width, height } } of entries) {
       if (!width || !height) continue;
-      const { layer, marks } = frames.find(f => f.image === target);
-      layer.setAttribute("width", width);
-      layer.setAttribute("height", height);
-      const points = marks.map(({ x, y }) => ({ x: x * width, y: y * height }));
-      placeBadges(points, width, height, board.clientWidth).forEach(({ x, y }, i) => {
-        const { marker, line } = marks[i];
-        marker.setAttribute("transform", `translate(${x} ${y})`);
-        line.setAttribute("x2", x);
-        line.setAttribute("y2", y);
-      });
+      const entry = frames.find(f => f.image === target);
+      entry.layer.setAttribute("width", width);
+      entry.layer.setAttribute("height", height);
+      entry.size = [width, height];
+      place(entry);
     }
   });
   signal.addEventListener("abort", () => observer.disconnect(), { once: true });
@@ -203,6 +198,19 @@ function photoBoard(draft, signal) {
     frames.push({ index, layer, outlines, frame, image, tab, marks: [] });
   });
 
+  function place({ marks, size }) {
+    if (!size) return;
+    const [width, height] = size;
+    const shown = marks.filter(m => m.visible);
+    const points = shown.map(({ x, y }) => ({ x: x * width, y: y * height }));
+    placeBadges(points, width, height, board.clientWidth).forEach(({ x, y }, i) => {
+      const { marker, line } = shown[i];
+      marker.setAttribute("transform", `translate(${x} ${y})`);
+      line.setAttribute("x2", x);
+      line.setAttribute("y2", y);
+    });
+  }
+
   function show(index) {
     frames.forEach(({ frame, tab, index: i }) => {
       frame.hidden = index !== i;
@@ -212,7 +220,8 @@ function photoBoard(draft, signal) {
 
   function mark(s, number, row, check) {
     const photo = draft.photos[s.photo_index];
-    const { layer, outlines, marks } = frames.find(f => f.index === s.photo_index);
+    const entry = frames.find(f => f.index === s.photo_index);
+    const { layer, outlines, marks } = entry;
     const geometry = boxGeometry(s.bbox, photo);
     const rect = svg("rect", { ...geometry, class: "outline", rx: 3 });
     const x = (s.bbox[0] + s.bbox[2]) / (2 * photo.width);
@@ -229,7 +238,8 @@ function photoBoard(draft, signal) {
     marker.append(svg("rect", { x: -22, y: -22, width: touchSize, height: touchSize, fill: "transparent" }),
       svg("circle", { r: 11 }), label);
     layer.append(marker);
-    marks.push({ marker, line, x, y });
+    const badge = { marker, line, x, y, visible: true };
+    marks.push(badge);
     function toggle(key, value) {
       box.classList.toggle(key, value);
       marker.classList.toggle(key, value);
@@ -252,7 +262,17 @@ function photoBoard(draft, signal) {
       toggle("highlight", true);
     });
     row.addEventListener("focusout", () => toggle("highlight", false));
-    return checked => toggle("muted", !checked);
+    return (checked, visible = true) => {
+      toggle("muted", !checked);
+      if (badge.visible === visible) return;
+      badge.visible = visible;
+      toggle("gone", !visible);
+      place(entry);
+      // Karede yalnızca elenenler varsa düğmesi de açıklamasız kalır.
+      entry.tab.hidden = !marks.some(m => m.visible);
+      const next = entry.tab.hidden && !entry.frame.hidden && frames.find(f => !f.tab.hidden);
+      if (next) show(next.index);
+    };
   }
   show(draft.suggestions[0].photo_index);
   return { board, mark };
@@ -313,7 +333,7 @@ function choice(s, number, mark, saved, video) {
   }
   const row = el("div", "proposal-row " + s.category, el("label", "pick", check, image), fields);
   const setSelected = mark(s, number, row, check);
-  function read(index) {
+  function read(index, visible = true) {
     const key = `${s.category}s.${index}`;
     name.name = key + ".name";
     levels.name = key + ".shelf_levels";
@@ -327,11 +347,15 @@ function choice(s, number, mark, saved, video) {
     nameField.hidden = !!itemId;
     name.disabled = !check.checked || !!itemId;
     levels.disabled = !check.checked;
-    setSelected(check.checked);
+    setSelected(check.checked, visible || check.checked);
     return { suggestion: s, checked: check.checked, name: name.value, levels: levels.value, itemId };
   }
-  return { row, read, category: s.category };
+  return { row, read, category: s.category, rejected: rejected(s) };
 }
+
+// 200 odada denetimin reddettiği 48 eşyanın yalnızca biri kesin doğruydu. Reddedilen mobilyaların yarısı ise yanlış adla
+// gösterilen gerçek mobilyaydı, onlar listede kalır. Kullanıcının notunda geçen eşyayı da gizleme.
+const rejected = s => s.category === "item" && s.check === "doubt" && !s.note;
 
 function review(ctx, draft, existing, cancel) {
   const saved = history.state?.draftId === draft.id ? history.state : null;
@@ -348,8 +372,13 @@ function review(ctx, draft, existing, cancel) {
     if (!subset.length) continue;
     list.append(category === "anchor" ? el("h3", "anchor-name", "Mobilyalar") : el("h3", "item-name", "Senin mi?"));
     if (category === "item") list.append(hint("Yalnızca takip etmek istediğin eşyaları işaretle. Kesitleri referans olarak saklanır."));
-    list.append(...subset.map(r => r.row));
+    list.append(...subset.filter(r => !r.rejected).map(r => r.row));
   }
+  const dropped = rows.filter(r => r.rejected);
+  const eliminated = fold(`Elenenler (${dropped.length})`,
+    hint("Denetim bunların yanlış tanındığını düşünüyor. Seninse işaretleyebilirsin."), ...dropped.map(r => r.row));
+  eliminated.open = draft.suggestions.some(s => rejected(s) && saved?.choices?.[s.key]?.checked);
+  if (dropped.length) list.append(eliminated);
   const scan = input("scan", "", { type: "checkbox", checked: saved?.scan ?? true, autocomplete: "off" });
   const privacy = ctx.privacy(true);
   const scene = el("div");
@@ -368,7 +397,7 @@ function review(ctx, draft, existing, cancel) {
   function update() {
     const counts = { anchor: 0, item: 0 };
     const choices = rows.map(row => {
-      const value = row.read(counts[row.category]);
+      const value = row.read(counts[row.category], !row.rejected || eliminated.open);
       if (value.checked) counts[row.category]++;
       return value;
     });
@@ -395,6 +424,7 @@ function review(ctx, draft, existing, cancel) {
   }
   update();
   form.oninput = update;
+  eliminated.ontoggle = update;
   // Ad veya raf sayısı yazarken Enter ile yanlışlıkla kayıt ve tarama başlatma.
   form.onkeydown = event => {
     if (event.key === "Enter" && event.target.tagName === "INPUT" && !event.isComposing) event.preventDefault();
