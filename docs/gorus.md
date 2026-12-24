@@ -1,0 +1,105 @@
+# Görüntü, video ve ses işleme
+
+Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır. Kod değişince burayı da güncelle.
+
+## Konum geometrisi
+- `backend/app/spatial.py`: konum ilişkisi kuralları (numpy, testli). Geometri eşikleri dosyanın başında.
+  "Üstünde" maskeyle bulunur, üç katman:
+  1. `surface_mask` maskenin yüksekliğine göre %0–35, %30–70, %50–90 ve %60–100 bantlarını sırayla dener.
+     En az 50 pikselden hesaplanan ilk geçerli yatay düzlem seçilir. Ters derinlikte `by = b·H/span > 1e-9`
+     aranır. Eşik yalnızca yuvarlama payıdır. X eğimi sınırlanmaz. Sabit derinlikte yön aranmaz.
+     Üst bantta `by <= 1e-9` ve o bantta en az %50 uyum varsa duvar pikselleri sonraki bantlardan çıkarılır.
+     Normalde tüm maskenin en az %20'si düzleme uymalıdır (oda1'de tabla %21). Duvar çıkarıldıysa
+     hem kalan piksellerin en az %50'si hem tüm maskenin en az %12'si de yeterlidir.
+     Düzlem yoksa `None` döner. Maske yalnızca duvar doğrulandıysa boşaltılır, aksi halde korunur.
+  2. `support_score`: eşyanın taban noktaları yüzeyin dış bükey zarfında mı + taban derinliği düzleme uyuyor mu.
+     Zarf içi oranı düşük ama düzlem uyumu çok iyiyse de kabul (örtülü köşe).
+  3. `support_chain` + `contact_score`: masada duran şeyler (config `support_prompts`: klavye, kitap, şişe...)
+     destek bölgesine eklenir; eşya bu bölgeye kısa boşlukla değiyorsa ve aradaki derinlik yolunda sıçrama
+     yoksa (aynı yüzey) "üstünde". Duvar dibindeki laptop: masa → klavye → laptop.
+  Tek kayıtlı çapa için worker, `app.degerlendir` ve `app.kesfet` aynı `select_anchor_parts` işlevini kullanır.
+  Masa ve sehpada ilk aday maskesizse diğer maskeli adaylar da incelenir. Geçerli yatay düzlemi olan en güvenli aday seçilir.
+  Örtüşen parçaların yeni piksellerinde ana düzleme göre ortanca hata en çok derinlik aralığının %8'i
+  olmalı ve yeterli piksel varsa yatay yüzey bulunmalı. Böylece duvar ve ayrı sehpa masaya katılmaz.
+  Destek zinciri birleşik maskeden yüzeyi yeniden çıkarır.
+  Kitaplıkta (`shelf=True`) düzlem aranmaz. Örtüşen parçanın maskesi ile güncel birleşik maskenin
+  ortanca derinlik farkı görüntünün derinlik aralığının en çok %25'i olabilir. Derinlik yoksa veya
+  maskelerden biri eksik ya da boşsa kutuların örtüşmesi yeterlidir.
+  Yakın çekimde yalnızca kitaplığın üst yarısı tespit edilirse worker `unload_detector` öncesinde `imgsz=640` yedeğini dener.
+  Destek istemleri eşyalarla AYNI geçişte tespit edilmez (YOLOE kutuya tek sınıf verir; "bottle" "water bottle"ı çalar).
+  Maske yoksa eski kutu kuralları. Bilinen sınır: masanın ARKASINDA kalan nesne (görünen alt kenarı masanın
+  arka kenarı) 2B'de masanın arka kenarında duran nesneden ayırt edilemez.
+  **Ölçülerek elenen fikirler (tekrar denenmemeli):** temas şeridinin masa pikseli olması (dağınık masada çöküyor),
+  düzlemi bütün masaya uydurup uzak uca uzatmak (yatık açıda doğrusal değil), temas noktasında yerel düzlem
+  (dağınık yüzey düzlemsel değil), satır genişliğiyle ayakları kesmek (dağınıklık deliklerinde tetikleniyor),
+  piksellerin üst yarısına düzlem uydurmak (büyük halı düzlemi çekiyor), "altında / üstünde" ayrımını
+  ters derinliğin işaretiyle yapmak (işaret tutarsız).
+
+## Tespit ve eşleştirme
+- Tespit istemleri virgülle eşanlamlı alabilir (`textmatch.prompt_list`): "bottle, plastic bottle". Kelime seçimi
+  çok önemli: "water bottle" 3/6, "bottle" 6/6; "notebook" laptop ile karışıyor, "open notebook" daha iyi.
+- `backend/app/worker/`: GPU işleri (`vision.py` modeller, `pipeline.py` akış, `matching.py` eşleştirme).
+  `pipeline._detect_frame` fotoğraf ve seçilen her video karesi için ana geçiş, destek geçişi, mobilyaya ikinci bakış,
+  kesik kitaplık yedeği ve TV ünitesi sırasını izler. `vision.second_look` raflı çapaların ve eşyaların istemleri
+  çıkarıldıktan sonra kalan tüm çapa gruplarını tek geçişte arar. Uygun istem yoksa geçişi atla.
+  `detect_furniture` uzun kenarı en çok `LOW_RES_SIDE` olan görüntüde `imgsz=640` ile çalışır.
+  `carpet` ve `rug` yalnızca çeldiricidir. Kutular ve maskeler `_enlarge` ile çalışma boyutuna döner.
+  `merge_furniture` her çapanın eşanlamlıları içinde `box_iou >= SAME_OBJECT_IOU` ise güveni yüksek kutuyu,
+  eşitlikte ilk geçişi tutar. Farklı çapalara ait adayları `_match_frame` ayırır. Yatak onayı yalnızca
+  `bed` ikinci geçişe girdiyse uygulanır. `app.degerlendir` ve `app.kesfet` masa modunda `desk, table`,
+  `app.kesfet --oda` raf dışındaki çapa grupları için aynı `second_look` işlevini kullanır.
+  Yığın sayısı eşleşmesi için tek aday gerekir. Çok odada `stack_matches_room` ayrıca tüm üyelerin
+  yarısından fazlasının son bilinen konumunun taranan odada olmasını arar. Eşitlik veya yetersiz bilgi
+  durumunda uyarı yazılır ve kitaplar sırt okumaya kalır. Katalog `latest_rooms` ile üye odalarını tek
+  sorguda alır. `last_seen` ile aynı `KNOWN_LOCATION` ve `NEWEST_FIRST` kullanılır.
+  H2+ takviyeleri fotoğraf, video ve `app.degerlendir` için varsayılan olarak kapalıdır.
+  `NOTEBOOK_SPECIALIST_WEIGHTS` defter uzmanını (eşik 0.25), `WEAK_OPENVOCAB_WEIGHTS` mikrofon ve kulaklık
+  kutusu için açık sözlüklü modeli (eşik 0.50) açar. Boş yol ilgili modeli kapatır. Dosya yoksa uyarıyla atlanır.
+  `needed_specialist_prompts` yalnızca ana istemlerde istenen ve karede hiç bulunmayan grupları seçer.
+  `earbuds` ve `earbuds case` ayrıdır. Defter ilk istenen defter adıyla eklenir. Bağlam tespitleri eklenmez.
+  `Vision.supplement_weak_frames` önce defter uzmanını, sonra açık sözlüklü modeli gereken karelerde çalıştırır.
+  Her model ve metin gömmeleri sonraki model yüklenmeden önce boşaltılır. İki dedektör aynı anda bellekte tutulmaz.
+  **Görsel denetim kararı:** canlıda yalnızca kutuları gözle doğrulanan `visroom-notebook-seg.pt` önerilir
+  (`NOTEBOOK_SPECIALIST_CONF=0.30`, kod varsayılanı 0.25). `WEAK_OPENVOCAB_WEIGHTS` boş kalır: model puanı artırsa da
+  yanlış yeri işaretliyordu (masa ayağı veya telefon → mikrofon, kapak → kulaklık kutusu).
+  `box_iou >= 0.5` (`spatial.SAME_OBJECT_IOU`) olan kutular tek nesnedir ve birlikte tüketilir. Aynı nesne iki istemle
+  bulunsa da iki eşyaya veya iki çapaya yazılmaz. Aynı istemi paylaşan çapalardan birinin bile gömmesi eksikse
+  ayırt edilemezler, grup uyarıyla atlanır.
+  `seen_at` işleme anı değil çekim zamanıdır (`pipeline._capture_time`): fotoğrafta EXIF, videoda `creation_time`,
+  yoksa `obs.created_at`. 2000 öncesi ve 5 dakikadan fazla gelecekteki zamanlar geçersiz sayılır.
+  `embed_reference` önce `imgsz=640` veya ayar daha düşükse o değeri dener ve kutuları güven, alan ve merkeze yakınlığa göre puanlar.
+  Gömme ile birlikte özgün koordinattaki kutuyu yazar. Tespit yoksa tüm görüntünün kutusunu yazar.
+  `bbox` boşsa bilgi satırı yaz ve o referansı buluta gönderme. Eski referansları `app.referans_kutulari` ile kuyruğa al.
+  Aynı eşyada SHA-256 özeti aynı dosya ikinci kez kaydedilmez (`reference_files.py`): uç var olan referansı döndürür, kurulum
+  onayı kesiti atlar. Eski kopyaları `app.referans_tekille` siler, gömmesi olan küçük kimlik kalır.
+  DINOv2 gömmesinde uzun ince eşyaların uçları kesilmesin diye `vision.pad_square` kırpmaları gri dolguyla kareye tamamlar.
+- TV ünitesi kendi adıyla neredeyse bulunmaz. `vision.find_tv_stand` görüntüyü 1280 px'e küçültüp `imgsz=640` ile `tv`
+  arar ve hemen altındaki geniş mobilyayı ünite sayar (`spatial.furniture_under_tv`). `tv` bilgisayar ekranını da bulur:
+  üstünde klavye veya fare, önünde sandalye duran mobilya elenir. Tarama bunu yalnızca odada tek bir TV ünitesi
+  kayıtlıysa yapar. Ayarda kullanılmayan 160 karede 5 öneriden 3'ü doğruydu, bu yüzden öneri hazır işaretli gelmez.
+  Eşikler 1280 px'te ölçüldü, 2048 px'ten doğrudan geçişte kareler kaçtı. Televizyon kadrajda değilse ünite bulunamaz
+  ve üstündeki eşya yandaki mobilyaya yazılabilir.
+- Referanssız eşyanın son bilinen yeri başka bir odaysa yeni odaya ancak tespit güveni en az 0,50 ise yazılır
+  (`MOVE_ROOM_CONFIDENCE`). Aynı odada veya ilk görülüşte eşik değişmez.
+
+## Video
+- `POST /observations/video` seçili odanın videosunu yerel diske kaydeder (varsayılan 100 MB).
+  Seçenek A+ için `worker/video.py` FFmpeg ile saniyede 2 kare örnekler. İlk 60 adaydan netlik ve
+  görüntü farkına göre en fazla 10 anahtar kare seçer. Geçici JPEG'ler hata durumunda da silinir.
+  `select_keyframes` netlik eşiği için en az 5 karede 90. yüzdeliği, daha az karede veya yüzdelik sıfırsa en yüksek puanı kullanır.
+  `pipeline._process_video` GPU kilidi altında Ollama'yı bir kez boşaltır. Tüm karelerde `_detect_frame`
+  → `unload_detector()` → isteğe bağlı H2+ → tespitli karelerde derinlik → `unload_depth()`
+  → tüm karelerde geometri ve DINOv2 → `Vision.unload()` → gerekirse seçilen VLM sırasını izler.
+  Kitap sırtları için kapsama alanına, eşitlikte netliğe göre en fazla 3 kare okunur.
+  Oylamadan sonra `video_twins` ortak istemli iki eşya aynı çapa ve ilişkideyse ve hiçbir karede iki ayrı kutuyla
+  birlikte görülmediyse yalnızca birini tutar (kare sayısı, güven, küçük kimlik). Kitaplar ve kutusuz kayıtlar hariçtir.
+  `consolidate_video_sightings` konumu belirsiz tespitleri ve en çok oyu eşit alan çelişkili
+  konumları eler. Her eşya için en fazla bir kayıt üretir (`video_frames`, `video_total_frames`).
+
+## Ses
+- `backend/app/worker/speech.py` Türkçe sesi yerel `faster-whisper medium` ile yazıya döker.
+  Yalnızca worker `EXTRAS="[vision,speech]"` ile kurulur. CUDA'da model `visroom:gpu_lock` altında çalışır,
+  öncesinde Ollama boşaltılır. İş sonunda Whisper bellekten çıkarılır. Otomatik seçimde CUDA
+  `int8_float16` için yaklaşık 2 GB VRAM planlanır. CUDA yoksa veya çalışma hatası verirse CPU `int8` kullanılır.
+  Baştan CPU seçilirse kilit alınmaz ve Ollama boşaltılmaz.
+  Ağırlıklar kalıcı `/root/.cache/whisper` klasöründedir.

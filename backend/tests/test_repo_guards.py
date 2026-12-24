@@ -52,6 +52,24 @@ def test_agents_and_claude_parity():
     assert len(set(re.findall(rb"\r\n|\r|\n", claude))) == 1
 
 
+@pytest.mark.parametrize("name", ["AGENTS.md", "CLAUDE.md"])
+def test_agent_docs_fit_reading_limit(name):
+    """Codex 32 KB'tan sonrasını okumaz: belge 50 KB iken dokunulmamış set kuralları ona hiç ulaşmamıştı."""
+    assert len((REPO / name).read_bytes()) <= 28_000, "ayrıntıyı docs/ altına taşı"
+
+
+def test_agent_docs_map_is_current():
+    """Okuma tablosu bütün konu belgelerini göstermeli, adı geçen dosyalar yerinde olmalı."""
+    text = (REPO / "AGENTS.md").read_text(encoding="utf-8")
+    rows = re.findall(r"^\| (.+) \| `docs/(\w+\.md)` \|$", text, re.MULTILINE)
+    assert {doc for _, doc in rows} == {path.name for path in (REPO / "docs").glob("*.md")}
+
+    files = [name for cell, _ in rows for name in re.findall(r"`([^`]+)`", cell)]
+    assert files
+    bases = (REPO / "backend" / "app", REPO / "backend", REPO)
+    assert [name for name in files if not any(any(base.glob(name)) for base in bases)] == []
+
+
 def test_devir_has_archive_warning():
     """Eski devir notu güncel kural sanılmasın."""
     head = (REPO / "DEVIR.md").read_text(encoding="utf-8").splitlines()[:15]

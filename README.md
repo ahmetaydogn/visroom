@@ -487,7 +487,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2069 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2072 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### Oda kurma önerilerinin denetimi
 
@@ -654,6 +654,7 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 │   └── tests/                # Birim ve API testleri
 ├── web/index.html            # Arayüz kabuğu
 ├── web/assets/               # app.css, ekranlar, ortak ES modülleri ve oda çizimleri
+├── docs/*.md                # Konu konu geliştirici notları (API, görüntü, bulut, kurulum, arayüz)
 ├── docs/images/              # H2 defter uzmanının ÖNCE/SONRA görselleri
 ├── scripts/                  # Deneme ve soru betikleri
 ├── docker-compose.yml        # Yerel servisler
@@ -675,6 +676,9 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev 6.2 (D10)** — Tarama ve soru yanıtlarında kanıt karesi, HEIC dahil JPEG referans önizlemeleri.
 - [x] **Görev 6.3** — İsteğe bağlı ham video temizliği ve süreye göre güvenli medya saklama.
 - [x] **Görev 6.4** — README.md görsel ÖNCE/SONRA vitrini.
+- [x] **Görev 7.1** — Türkçe konum ayrıştırma ve belirsiz konumu reddeden sıkı yazma yolu.
+- [x] **Görev 7.2** — GPU kilidi ve süre sınırları, yerel istek koruması, öncelikli ses kuyruğu, `0003_fk_indexes`.
+- [x] **Görev 7.3** — Yanlış konum kapıları, gerçek çekim zamanı, video ve OCR düzeltmeleri.
 - [x] **Görev A1 ve A2** — Arayüz için liste ve durum uçları, hızlı yanıt, kısmi düzenleme ve bağlı kayıtları koruyan silme işlemleri.
 - [x] **Görev A3** — Derlemesiz web arayüzü, yaşayan oda çizimi, bulucu çerçeve ve tarama takibi.
 - [x] **Görev A4** — Çekimli konum başlıkları, sayısal raf katı ve video kanıtından önizleme.

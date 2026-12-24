@@ -1,0 +1,82 @@
+# Görsel model (VLM) ve bulut
+
+Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır. Kod değişince burayı da güncelle.
+
+## Konum doğrulama ve eşya modeli
+- VLM yedeği (`backend/app/worker/vlm.py`): geometri "üstünde" demediyse ve eşya çapanın kutusuyla 2B'de
+  örtüşüyorsa (`spatial.vlm_candidate`), seçilen görsel modele kırmızı kutulu fotoğrafla evet/hayır
+  sorulur. Önce worker'ın GPU modelleri boşaltılır; Ollama `OLLAMA_MAX_LOADED_MODELS=1` ile tek model tutar.
+  Geometri "üstünde" dediyse VLM'e sorulmaz (oda setinde geometri %100).
+  Bir gözlemdeki bütün VLM çağrıları `VLM_BUDGET_SECONDS=300` süresini paylaşır. Süre dolunca kalan çağrılar atlanır.
+- Ayrı eşya modeli yalnızca `VLM_PROVIDER=openai_compat` ve dolu `ITEM_VLM_MODEL` ile etkindir.
+  `/status` yalnızca `item_vlm_enabled` bayrağını verir. Model doluysa `OPENROUTER_API_KEY` gerekir.
+  `ITEM_VLM_BASE_URL` varsayılanı `https://openrouter.ai/api/v1`. `ask_on`, `find_missing_items` ve `check_suggestion` ilk
+  denemede eşya modelini, hata olursa ikinci denemede ana modeli kullanır. `find_reference` içinde
+  aramayı eşya modeli, bulunan kutunun onayını her zaman ana model yapar. Onayı eşya modeline verme: aynı 14 doğru
+  karede beş turda 11-13, ana model beşinde de 14 bildi. Aramada ağ veya HTTP hatası, zaman aşımı ya da bozuk
+  yanıt gelirse aramayı ana model yapar. İstemler iki düzende aynıdır. Yalnızca eşya modeline giden oda fotoğrafını
+  `item_photo` ile kısa kenarı 1024 olacak şekilde 32'nin katlarına küçült. 768'de termos kaçtı, ana modelin görselleri değişmez. Geçerli ret veya boş sonuç hataları sıfırlar. `JobTimeoutException` aynen yükselir.
+  Eşya isteği en çok 30 sn ve kalan bütçe kadar bekler. Aynı `vlm_budget` içinde art arda iki eşya sorusu
+  başarısız olursa bir kez uyar ve gözlem veya taslak sonuna kadar ana modeli kullan. `VlmPool` her işe
+  `copy_context()` ile aynı bütçeyi taşır. Uyarı ve hata sayacını kilitle koru. İki hata sonrasında geç
+  gelen başarılı bir yanıt eşya modelini yeniden açmaz. `JobTimeoutException` ana iş parçacığında yükselir,
+  bekleyen işleri iptal et. Kitap okuma, liste temizleme ve
+  metin yanıtlarında eşya modelini kullanma. Geri dönüş için `ITEM_VLM_MODEL=` değerini boş bırakıp
+  `docker compose up -d api worker` çalıştır.
+
+## Eksik eşya ve referansla arama
+- Eksik eşya taraması `VLM_MISSING_ITEMS_ENABLED=false` ile kapalıdır ve ek çağrı maliyeti yoktur.
+  `VLM_ENABLED` ayarından bağımsızdır. Açıldığında YOLOE'nin hiç bulamadığı adaylar fotoğraf başına
+  tek JSON isteğinde sorulur. Referanslı eşyalar, kitaplar, yığın üyeleri ve ortak istemli adaylar hariçtir.
+  `_missing_items` son bilinen konumu başka odada olanları (`catalog.elsewhere`) da eler.
+  Hiç görülmemiş veya son yeri bu oda olan eşyalar aynı kurallarla sorulur.
+  `VIDEO_MAX_MISSING_VLM_FRAMES=5` taramayı en net beş uygun kareyle sınırlar. `0` yalnızca videoda taramayı kapatır.
+- Referansla arama varsayılan olarak kapalıdır. `VLM_REFERENCE_SEARCH_ENABLED=true`, `VLM_PROVIDER=openai_compat`
+  ve pozitif süre bütçesi birlikte gerekir. `/status` bu koşulların sonucunu `vlm_reference_search_enabled` ile verir.
+  `Vision.unload()` sonrasında ortak `vlm_budget` içinde, konum doğrulamasından önce çalışır. İki arama ve
+  `VLM_ENABLED` bağımsızdır. Kitap olmayan, gömmesi olan ve hiçbir karede tespit edilmeyen eşyalar adaydır.
+  Çapa yoksa sorma. Videoda eşya başına en net `VIDEO_MAX_MISSING_VLM_FRAMES` kareyi sırayla dene.
+  İlk kabulde dur. `0` videoda iki aramayı da kapatır. `_find_references` en çok altı farklı eşyayı
+  paralel arar. Oturum, ORM nesneleri ve referans kesitlerinin hazırlanması ana iş parçacığında kalır.
+  Örtüşme denetimi, `_locate`, `sightings` ve `uncertain` yazımları ana iş parçacığında artan eşya
+  kimliğiyle yapılır. Örtüşme varsa yalnızca o eşyanın sonraki karesinden devam et.
+  `worker/vlm.py` içindeki iki ölçülmüş istemi koru. Kimlik sırasından eşit aralıklarla en çok dört referans
+  kesiti seç. Önce oda görüntüsünde bul (en az 80/100 ve özgün görüntüde en az 8×8 piksel), sonra her yanda
+  %15 payla alınan kesiti aynı referanslarla doğrula. Başka bir eşya veya çapayla IoU ≥ 0,50 ise reddet.
+  `with_depth`, `_locate`, konum doğrulaması ve video oylaması ortak kalır. Konum belirsizse kaydetme.
+  Konum doğrulansa da `detail.source=vlm_reference` ve güven 0,70 kalır. Kanıt kutusu özgün koordinattadır.
+
+## Kitap sırtları
+- Kitap sırtları için `worker/vlm.py` VLM'e katalog göndermeden açık OCR uygular
+  (Ollama'da `num_predict=512`, `repeat_penalty=1.2`). Boş katalogda yerel okuma ve yığın okuması yapılmaz.
+  `textmatch.match_spine_titles`
+  Türkçe harfleri katlar, tam metni ve kayan kelime pencerelerini ad ve takma adlarla karşılaştırır.
+  Eşiği geçen iki farklı kitabın puan farkı 0,05'ten küçükse eşleşme elenir.
+  Dikey sırtlarda (`gx/gy >= 1.15`) yalnızca raf şeridi OCR öncesinde saat yönünün tersine 90° döndürülür.
+  Aranan kitap varsa ve bu yön hiçbir kayıtlı kitapla eşleşmezse ters yön de denenir.
+  Aynı kitap aynı çapa ve ilişkide iki bantta okunursa tek konum tut, kat yazma. Çapalar çelişirse ele.
+- Yalnızca `VLM_ENABLED=true` ve `VLM_PROVIDER=openai_compat` birlikteyken, aranan kitap olmasa da
+  bulunan rafların bantlarını oku. `pipeline.read_shelf_bands` aynı okumadan ham satırları ve eşleşmeleri alır.
+  Masadaki yığınları listeye katma. Videoda en çok üç kareyi kullan. Gözlem başına ilk 300 satırı
+  aynı `vlm_budget` içinde tek metin isteğiyle `cloud_vlm_model` modeline gönder. Yalnızca bozuk yanıtı
+  bir kez yinele. `book_candidates.py` içindeki istemi koru. Raf katı özgün fotoğrafta `MIN_BAND_HEIGHT` (600 px)
+  altındaysa hiçbir kitap hazır seçilmez (`readable=false`): sırtlar okunmayınca model gerçek kitap adları uyduruyor.
+  Kesik kitaplıkta görünen kat sayısı bilinmediği için `MIN_CLIPPED_WIDTH` (1600 px genişlik) de yeterlidir. Başlığın her kelimesi bildirilen satırlarda
+  geçmeli. Aynı adlı farklı yazarları ayır. Aynı rafta kat çelişirse katı, raflar çelişirse konumu boş bırak.
+
+## Kurulum önerilerini denetleme
+- `SETUP_CHECK_ENABLED=false` varsayılandır. Yalnızca `true` ve `VLM_PROVIDER=openai_compat` birlikteyken
+  `/status` içinde `setup_check_enabled=true` olur. Yükleme ekranında kesitlerin onaydan önce gideceği
+  hizmeti açıkça belirt. Kapalıysa kurulum buluta istek yapmaz. Denetim açıksa `discover_room` yalnızca
+  öneriler hazır olduktan ve dedektör ile GPU kilidi bırakıldıktan sonra kesitleri gönderir. Taslağa özel 60 sn bütçeyi en çok
+  sekiz paralel istek paylaşır. Öneri başına bir kez sor, yalnızca ayrı eşya modeli hata verirse ana modele dön.
+  Özgün karede kutunun uzun kenarının %40'ı kadar her yanda pay bırak. Kesitin uzun kenarını 320–640 px
+  aralığına getir, kırmızı kutu çiz ve JPEG 90 gönder. `kinds.CHECK_LABELS` ve `vlm.check_suggestion`
+  istemini koru. Sıcaklık 0, `max_tokens=200`. Geçerli yanıtta `check_object` en çok 40 karakterdir.
+  Karanlık kesitlerde tuhaf adlar üretebildiği için arayüzde gösterme, yalnızca genel notu yaz.
+  `correct=false` ise `check=doubt` ve `selected=false` olur. Arayüzde grubun sonunda notla göster, seçime izin ver.
+  `check=ok` yalnızca `kinds.CHECK_SELECTS` türlerini (sandalye, 10 zayıf kutunun 10'u doğruydu) işaretler.
+  Denetim reddettiği mobilyaya başka bir ad verdiyse `kinds.renamed_kind` yalnızca `CHECK_RENAMES` içindeki ölçülmüş çiftleri
+  kabul eder. Taslakta veya odada o tür yoksa `discovery.use_checked_names` öneriyi yeni türle işaretli sunar, eski adı
+  `renamed_from` alanında tutar. Eski istemi çapaya ekleme: "chair, stool" gerçek videoda sandalyedeki çantayı kaybettirdi. İstek hatasında veya bütçe dolunca öneriyi koru ve taslağı tamamla. Eski taslaklarda
+  iki alan da `None` olur. İptal edilmiş taslağı geri getirme.
