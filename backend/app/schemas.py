@@ -143,6 +143,10 @@ class AnchorOut(BaseModel):
     shelf_levels: int | None = None
 
 
+class ItemMerge(BaseModel, extra="forbid"):
+    into: int = Field(gt=0, strict=True)
+
+
 class ItemOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int

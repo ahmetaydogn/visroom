@@ -72,6 +72,8 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   pozitif `counts` döner. Oda silmede çapa veya gözlem üzerinden bağlı konumları bir kez say.
   Çapa ve gözlem kendi konumlarını, eşya ayrıca referanslarını ve yığın üyeliklerini siler.
   Yığın sırasını 1'den başlat, boşalan yığını sil. `DELETE /stacks/{id}` için `cascade` gerekmez.
+  `POST /items/{id}/merge` gövdesi `{"into": id}`: referans, konum, yığın üyeliği ve ad hedefe geçer, kaynak silinir.
+  Ortak gözlemde güveni yüksek konum kalır. Süren taramada 409, kitap ile kitap olmayan eşyada 422 döner.
   Kitaplar ve konum geçmişi kalır, `stack_id` boşalır. `IntegrityError` durumunda geri al ve 409 döndür.
   Tek konum ve referans silme dahil dosyaları commit sonrası ortak yardımcıyla kaldır. `resolve_media_path`
   ile doğrula, paylaşılan dosyaları koru. Referans fotoğrafını yalnızca kendi kaydı silindiğinde kaldır.
@@ -239,6 +241,8 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   `embed_reference` önce `imgsz=640` veya ayar daha düşükse o değeri dener ve kutuları güven, alan ve merkeze yakınlığa göre puanlar.
   Gömme ile birlikte özgün koordinattaki kutuyu yazar. Tespit yoksa tüm görüntünün kutusunu yazar.
   `bbox` boşsa bilgi satırı yaz ve o referansı buluta gönderme. Eski referansları `app.referans_kutulari` ile kuyruğa al.
+  Aynı eşyada SHA-256 özeti aynı dosya ikinci kez kaydedilmez (`reference_files.py`): uç var olan referansı döndürür, kurulum
+  onayı kesiti atlar. Eski kopyaları `app.referans_tekille` siler, gömmesi olan küçük kimlik kalır.
   DINOv2 gömmesinde uzun ince eşyaların uçları kesilmesin diye `vision.pad_square` kırpmaları gri dolguyla kareye tamamlar.
 - `backend/app/worker/speech.py` Türkçe sesi yerel `faster-whisper medium` ile yazıya döker.
   Yalnızca worker `EXTRAS="[vision,speech]"` ile kurulur. CUDA'da model `visroom:gpu_lock` altında çalışır,
@@ -258,6 +262,8 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   → `unload_detector()` → isteğe bağlı H2+ → tespitli karelerde derinlik → `unload_depth()`
   → tüm karelerde geometri ve DINOv2 → `Vision.unload()` → gerekirse seçilen VLM sırasını izler.
   Kitap sırtları için kapsama alanına, eşitlikte netliğe göre en fazla 3 kare okunur.
+  Oylamadan sonra `video_twins` ortak istemli iki eşya aynı çapa ve ilişkideyse ve hiçbir karede iki ayrı kutuyla
+  birlikte görülmediyse yalnızca birini tutar (kare sayısı, güven, küçük kimlik). Kitaplar ve kutusuz kayıtlar hariçtir.
   `consolidate_video_sightings` konumu belirsiz tespitleri ve en çok oyu eşit alan çelişkili
   konumları eler. Her eşya için en fazla bir kayıt üretir (`video_frames`, `video_total_frames`).
 - `0002_sighting_evidence` göçü `sightings.evidence_path` sütununu ekler. Eski kayıtlar `NULL` kalır.
@@ -279,6 +285,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
 - `app.js` hash yönlendirmesini, ekran başına AbortController ve sistem durumunu yönetir.
   Ekranlar `home.js`, `item.js`, `scans.js`, `scan.js`, `rooms.js` ve `room.js` dosyalarındadır.
   Ortak istek, form, hata ve silme davranışları `api.js`, `forms.js`, `dom.js` ve `format.js` içindedir.
+  Eşya eklerken ortak istemli kayıtlı eşya varsa fotoğrafları ona ekleme veya yeni eşya seçimi zorunludur, hazır seçim yapma.
   `voice.js` ekran kapanırken mikrofonu bırakır. Gizlilik metni `/status` gelmeden sağlayıcı varsaymaz.
   Tara ekranında birden çok oda varsa her ziyarette yeniden seçim gerekir. Tek oda seçili gelir.
   Sesli notta “Söylediğim oda” varsayılanı `room_id` göndermez. Yalnızca `room_mismatch` için söylenen odayı
@@ -349,7 +356,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   rollback sonrasında satırları okur. Hata durumunda yeni dosyaları kaldır ve taslağı koru.
 
 ## Komutlar
-GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **2002 passed**.
+GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **2039 passed**.
 Arayüz testlerini proje kökünde `node --test backend/tests/web.test.mjs` ile de çalıştırabilirsin.
 Node bulunmazsa pytest yalnızca bu adımı atlar.
 
@@ -374,6 +381,8 @@ docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /da
 # test2 (2. dokunulmamış set, 20 foto) için beklenen.json henüz yok; etiketlenince aynı komutla /data/test2
 # Kutusu boş referansları say. --dry-run olmadan gömme kuyruğuna ekler.
 python -m app.referans_kutulari --dry-run
+# Aynı eşyadaki özdeş referans dosyalarını listele. --dry-run olmadan fazlalıkları siler.
+python -m app.referans_tekille --dry-run
 # İki kişisel eşya ölçümü de referans/ ve pozitif/ klasörlerini kullanır. negatif_zor/ isteğe bağlıdır.
 # Açık bulut izniyle iki adımlı aramayı ölç. --limit toplam fotoğraf sınırıdır. Ölçülemeyenleri ayrı say.
 python -m app.degerlendir_referans <klasör> --prompts "thermos, bottle, water bottle" [--limit N]
@@ -460,3 +469,4 @@ README.md'deki "Yol haritası" bölümüne bak ve aşama bitince işaretle.
 - [x] **Görev A13** — Raftan okunan kitapları tarama sonucunda gözden geçirme ve seçilenleri tek onayla ekleme.
 - [x] **Görev A14** — Eşya sorularını isteğe bağlı ayrı bir bulut modeline yönlendirme ve hata halinde ana modele dönme.
 - [x] **Görev A15** — Kurulum önerilerini isteğe bağlı denetleme, eksik eşya taramasında son odayı koruma ve altı eşyaya kadar paralel referans araması.
+- [x] **Görev A16** — Aynı nesneyi videoda tek eşyaya yazma, eşya birleştirme, eklerken benzer eşyayı sorma ve özdeş referansları tekilleştirme.

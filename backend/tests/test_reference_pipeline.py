@@ -199,6 +199,21 @@ def test_network_failure_preserves_other_items(scene, monkeypatch):
     assert sg.item_id == phone.id and sg.relation == Relation.on
 
 
+def test_video_local_fare_and_cloud_farem_share_one_record_and_evidence(scene, caplog):
+    caplog.set_level(logging.INFO)
+    scene.target.name, scene.target.detector_prompt = "Fare", "Mouse, computer mouse"
+    other = scene.item("Farem", "mouse", 3)
+    local = Detection("computer mouse", PHONE.box, .9)
+    sg, = scene.run(video=[(10, [DESK, local]), (30, [DESK])])
+    assert (sg.item_id, sg.detail["video_frames"], sg.confidence) == (scene.target.id, 1, 1)
+    pipeline.find_reference.assert_called_once()
+    image, prompt, refs = pipeline.find_reference.call_args.args
+    assert (image.getpixel((0, 0))[0], prompt, len(refs)) == (30, "mouse", 3)
+    pipeline.save_evidence_image.assert_called_once()
+    assert pipeline.save_evidence_image.call_args.args[0].getpixel((0, 0))[0] == 10
+    assert caplog.text.count(f"eşya {other.id} ikiz sayıldı") == 1
+
+
 def test_video_best_anchored_frames_until_first_acceptance(scene):
     def find(image, name, refs):
         scene.v.unload.assert_called_once()

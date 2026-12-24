@@ -11,7 +11,7 @@ import {
   anchorKinds, anchorType, groupPlaces, itemKinds, itemType, riserLevels, shelfLevel, windowSlot,
 } from "../../web/assets/places.js";
 import { Feedback, mapErrors, message, poll, removeRecord, request, scanUpload } from "../../web/assets/api.js";
-import { changes } from "../../web/assets/forms.js";
+import { changes, itemEditor } from "../../web/assets/forms.js";
 import { showError, whileDisabled, wait } from "../../web/assets/dom.js";
 import { active, scanRooms, scans, stateLabel } from "../../web/assets/scans.js";
 import { bookSelection } from "../../web/assets/books.js";
@@ -22,7 +22,7 @@ import {
 import { front } from "../../web/assets/drawings.js";
 import { sendVoice } from "../../web/assets/voice.js";
 import { followScans, preserveRoom } from "../../web/assets/home.js";
-import { lastPlace } from "../../web/assets/item.js";
+import { lastPlace, mergeForm } from "../../web/assets/item.js";
 import "../../web/assets/rooms.js";
 import "../../web/assets/room.js";
 
@@ -1255,4 +1255,91 @@ test("Her iki temada metin ile kullanıldığı zemin arasındaki karşıtlık e
       }
     }
   }
+});
+
+const catalogRow = (id, name, detector_prompt) => ({ item: { id, name, detector_prompt, aliases: [] }, reference_count: 1 });
+const byName = (root, name) => tree(root).filter(n => n.name === name);
+
+function addForm(t, overview, reply = async () => ({ id: 9, name: "Farem" })) {
+  stubDom(t);
+  const sent = [], went = [];
+  const ctx = { roomId: 2, status: { max_upload_bytes: 100 }, selectRoom() {}, go: path => went.push(path),
+    api: async (path, body) => { sent.push([path, body]); return reply(path, body); } };
+  const form = itemEditor(ctx, [{ id: 2, name: "Oda", anchors: [] }], overview);
+  form.elements = [];
+  const [prompt] = byName(form, "detector_prompt"), [image] = byName(form, "image"), [name] = byName(form, "name");
+  byName(form, "where")[0].value = "";  // tarayıcıda boş alan tanımsız değildir
+  const [attach, create] = byName(form, "action");
+  const choose = (value, files = []) => { prompt.value = value; image.files = files; prompt.oninput(); };
+  const pick = radio => { attach.checked = radio === attach; create.checked = radio === create; radio.onchange(); };
+  const panel = tree(form).find(n => n.className === "wide item-choice");
+  return { form, sent, went, name, attach, create, panel, choose, pick, target: byName(form, "item_id")[0],
+    submit: () => form.onsubmit({ preventDefault() {} }) };
+}
+
+test("Aynı türden eşya varken seçim yapılmadan kaydedilmez, fotoğraflar eskisine eklenebilir", async t => {
+  const f = addForm(t, [catalogRow(4, "Fare", "mouse"), catalogRow(5, "Dune", "book")]);
+  f.choose("wallet");
+  assert.ok(f.panel.hidden);
+  f.choose("computer mouse, mouse");
+  assert.match(f.panel.textContent, /“Fare” adlı bir eşyan zaten var/);
+  assert.ok(!f.attach.checked && !f.create.checked && f.attach.disabled);  // fotoğraf yokken ona eklenemez
+  f.name.value = "Farem";
+  await f.submit();
+  assert.deepEqual(f.sent, []);
+  const files = [new File(["a"], "on.jpg"), new File(["b"], "arka.jpg")];
+  f.choose("computer mouse, mouse", files);
+  f.pick(f.attach);
+  assert.ok(f.name.disabled);
+  await f.submit();
+  assert.deepEqual(f.sent.map(([path, body]) => [path, body.get("image").name]),
+    [["/items/4/references", "on.jpg"], ["/items/4/references", "arka.jpg"]]);
+  assert.deepEqual(f.went, ["#/esya/4"]);
+});
+
+test("Yeni eşya seçimi tek kayıt açar, yüklenemeyen fotoğrafı ve eklenenleri söyler", async t => {
+  const f = addForm(t, [catalogRow(4, "Fare", "mouse"), catalogRow(6, "Ofis faresi", "mouse")], async (path, body) => {
+    if (body.get("image")?.name === "bozuk.jpg") throw new Feedback("Fotoğraf okunamadı.");
+    return { id: 9, name: "Farem" };
+  });
+  f.choose("mouse", [new File(["a"], "on.jpg"), new File(["b"], "bozuk.jpg")]);
+  f.pick(f.attach);
+  assert.ok(!f.target.hidden && !f.target.disabled);
+  await f.submit();
+  assert.deepEqual(f.sent, []);  // iki aday varken hedef seçilmeli
+  f.pick(f.create);
+  f.name.value = "Farem";
+  await f.submit();
+  assert.deepEqual(f.sent.map(([path]) => path), ["/items", "/items/9/references", "/items/9/references"]);
+  assert.equal(f.sent[0][1].get("name"), "Farem");
+  assert.match(f.form.textContent, /kayıtlı fotoğraflar\non\.jpg\nYüklenemeyenler\nbozuk\.jpg — Fotoğraf okunamadı/);
+  assert.deepEqual(f.went, []);
+});
+
+test("Kitap eklerken aynı tür sorulmaz", t => {
+  const f = addForm(t, [catalogRow(5, "Dune", "book")]);
+  f.choose("book");
+  assert.ok(f.panel.hidden);
+});
+
+test("Birleştirme aynı türü üste alır, sonucu açıklar ve kalan eşyaya gider", async t => {
+  stubDom(t);
+  const source = { id: 15, name: "Fare", detector_prompt: "mouse" };
+  const overview = [{ item: source }, catalogRow(3, "cüzdan", "wallet"), catalogRow(77, "Farem", "computer mouse, mouse"),
+    catalogRow(5, "Dune", "book")];
+  const sent = [], went = [];
+  const form = mergeForm({ api: async (...args) => { sent.push(args); return { id: 77 }; }, go: path => went.push(path) },
+    source, overview);
+  form.elements = [];
+  const [target] = byName(form, "into");
+  assert.deepEqual(target.children.map(o => o.textContent), ["Eşya seç", "Farem · aynı tür", "cüzdan"]);
+  target.value = "";
+  await form.onsubmit({ preventDefault() {} });
+  assert.deepEqual(sent, []);
+  target.value = "77";
+  target.onchange();
+  assert.match(form.textContent, /“Fare” silinir\. Fotoğrafları, konumları ve adı “Farem” eşyasına geçer\. Geri alınamaz\./);
+  await form.onsubmit({ preventDefault() {} });
+  assert.deepEqual([sent, went], [[["/items/15/merge", { into: 77 }]], ["#/esya/77"]]);
+  assert.equal(mergeForm({}, source, [{ item: source }, catalogRow(5, "Dune", "book")]), null);
 });

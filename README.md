@@ -49,6 +49,12 @@ YOLOE ilk geçişte masayı eksik tespit ederse üstündeki eşyaların konumu d
 
 Kutular ve maskeler ilk geçişin boyutuna döner. Aynı çapaya ait kutular en az %50 örtüşüyorsa (IoU ≥ 0,50) güven puanı yüksek olan kalır. Puanlar eşitse ilk geçiş kazanır. Desenli halıların yatak sanılmasını önlemek için `carpet` ve `rug` çeldirici olarak kullanılır. İlk geçişte bulunan yatak küçük görüntüde aynı yerde doğrulanmalıdır. Küçük görüntüde ilk kez bulunan yatak da kabul edilir.
 
+### Aynı eşyanın iki kez kaydolmaması
+
+Aynı fare hem “Fare” hem “Farem” adıyla kayıtlıysa bir video iki kaydı farklı karelerde bulabilir. Kare oylamasından sonra ortak tespit kelimesi olan iki eşya aynı mobilyada aynı konumdaysa ve hiçbir karede iki ayrı kutuyla birlikte görülmediyse tek nesne sayılır. Daha çok karede görülen, eşitse güveni yüksek olan kalır. Gerçekten iki benzer eşyanız varsa ikisini aynı karede gösterin.
+
+**Eşya ekle** formu aynı türden kayıtlı eşyayı gösterir ve fotoğrafları ona ekleyip eklemeyeceğinizi sorar. Yanlışlıkla iki kez kaydedilen eşyayı kendi sayfasındaki **Birleştir** ile tek eşyada toplayın (`POST /items/{id}/merge`). Fotoğraflar, konumlar ve eski ad kalan eşyaya geçer, eski ad takma ad olur. İşlem geri alınamaz.
+
 ### Görsel kanıt ve referanslar
 
 Tarama sonuçlarında yeşil çerçeve eşyayı, turkuaz çerçeve çapayı gösterir. Eksik eşya taraması kutu vermediyse yalnızca çapa ve eşya adı işaretlenir. Videoda her eşya için en çok oy alan konumun en güvenilir karesi kullanılır. Görsele dokunarak büyütebilirsin.
@@ -280,6 +286,13 @@ python -m app.referans_kutulari --dry-run
 python -m app.referans_kutulari
 ```
 
+Bir eşyaya içeriği bire bir aynı fotoğraf ikinci kez eklenmez. Daha önce birikmiş kopyaları önce listeleyin, ardından silin. Süren tarama varken komut çalışmaz.
+
+```bash
+python -m app.referans_tekille --dry-run
+python -m app.referans_tekille
+```
+
 `0005_book_candidates` göçü, taramadan çıkan kitap önerileri için `observations.book_candidates` JSON sütununu ekler. Eski gözlemlerde bu alan boş kalır.
 
 Geçerli sürümü `docker compose exec api alembic current` ile kontrol edebilirsiniz. Bağlantı adresi uygulamanın `DATABASE_URL` ayarından gelir. `backend/alembic.ini` içindeki `sqlalchemy.url` boş kalır.
@@ -474,7 +487,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2002 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2039 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### Oda kurma önerilerinin denetimi
 
@@ -676,4 +689,5 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev A13** — Raftan okunan kitapları tarama sonucunda gözden geçirme ve seçilenleri tek onayla ekleme.
 - [x] **Görev A14** — Eşya sorularını isteğe bağlı ayrı bir bulut modeline yönlendirme ve hata halinde ana modele dönme.
 - [x] **Görev A15** — Kurulum önerilerini isteğe bağlı denetleme, eksik eşya taramasında son odayı koruma ve altı eşyaya kadar paralel referans araması.
+- [x] **Görev A16** — Aynı nesneyi videoda tek eşyaya yazma, eşya birleştirme, eklerken benzer eşyayı sorma ve özdeş referansları tekilleştirme.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

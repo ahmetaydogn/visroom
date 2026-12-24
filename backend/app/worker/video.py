@@ -16,6 +16,7 @@ from PIL import Image
 
 from ..config import Settings
 from ..models import Relation, Sighting
+from ..spatial import SAME_OBJECT_IOU, Box, box_iou
 from .vision import open_image
 
 log = logging.getLogger("visroom.worker.video")
@@ -215,3 +216,36 @@ def consolidate_video_sightings(per_frame: list[list[Sighting]]) -> list[Sightin
         best.detail = {**detail, "video_frames": len(supporters), "video_total_frames": len(per_frame)}
         located.append(best)
     return located
+
+
+def video_twins(
+    located: list[Sighting], per_frame: list[list[Sighting]], prompts: dict[int, set[str]], book_ids: set[int],
+) -> dict[int, int]:
+    """Oylamadan sonra elenecek kimlikleri, tutulacak ikizleriyle eşle. Kayıtları değiştirme."""
+    candidates = [
+        sg for sg in located if sg.item_id not in book_ids and sg.bbox and sg.anchor_id is not None
+        and prompts.get(sg.item_id)
+    ]
+    if len(candidates) < 2:
+        return {}
+
+    # Konumu belirsiz bir kare bile iki farklı nesnenin birlikte görüldüğünü kanıtlayabilir.
+    boxes = [{sg.item_id: Box(*sg.bbox) for sg in frame if sg.bbox} for frame in per_frame]
+    kept: list[Sighting] = []
+    dropped = {}
+    # A ile B, B ile C ortak istemli olsa da A ile C bağımsız olabilir.
+    # Yalnızca daha güçlü ve gerçekten tutulmuş bir kayıt başka birini eleyebilir.
+    for sg in sorted(candidates, key=lambda s: (-s.detail["video_frames"], -s.confidence, s.item_id)):
+        for other in kept:
+            if sg.anchor_id != other.anchor_id or sg.relation != other.relation:
+                continue
+            a, b = sg.item_id, other.item_id
+            if prompts[a].isdisjoint(prompts[b]):
+                continue
+            if any(a in frame and b in frame and box_iou(frame[a], frame[b]) < SAME_OBJECT_IOU for frame in boxes):
+                continue
+            dropped[a] = b
+            break
+        else:
+            kept.append(sg)
+    return dropped

@@ -164,7 +164,7 @@ export function editor(label, fields, save) {
   const form = el("form", "editor", ...fields, group(submit), output);
   form.onsubmit = event => {
     event.preventDefault();
-    whileDisabled(submit, output, () => save(output), form);
+    return whileDisabled(submit, output, () => save(output), form);
   };
   return form;
 }

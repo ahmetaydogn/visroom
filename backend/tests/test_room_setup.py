@@ -526,12 +526,33 @@ def test_old_draft_keeps_name_confirmation_without_guessing_item_ids(api):
     assert api.client.post(path + "/confirm", json=request_body()).status_code == 200
 
 
+def test_identical_crops_in_one_confirmation_and_repeated_setup(api):
+    api.db.add_all([Room(name="Salon"), Item(name="Matara", detector_prompt="bottle")])
+    api.db.commit()
+    # İki ayrı kutudaki tek renkli pikseller aynı JPEG'e dönüşür.
+    api.vision.detect.return_value.append(det("thermos", .7, 550))
+    body = {"room_id": 1, "items": [{"key": f"bottle-{i}", "item_id": 1} for i in (1, 2)], "scan": False}
+    for expected in ([1], [], []):
+        path = ready(api, data={"room_id": 1})
+        response = api.client.post(path + "/confirm", json=body)
+        assert response.json() == {"room_id": 1, "anchor_ids": [], "item_ids": [],
+                                   "reference_ids": expected, "observation_ids": []}
+        assert api.db.query(ItemReference).count() == len(list((api.root / "references").iterdir())) == 1
+    api.queue.enqueue_many.assert_called_once()
+    assert len(api.queue.enqueue_many.call_args.args[0]) == 1
+    path = ready(api, data={"room_id": 1})
+    response = api.client.post(path + "/confirm", json={**body, "scan": True})
+    assert response.json()["reference_ids"] == [] and response.json()["observation_ids"] == [1]
+    assert [job.split(".")[-1] for job, _ in api.queue.enqueue_many.call_args.args[0]] == ["process_observation"]
+
+
 def test_multiple_references_to_one_existing_item_and_new_item_in_same_batch(api):
     api.db.add(Item(name="Matara", detector_prompt="water bottle"))
     api.db.flush()
     api.db.add(ItemReference(item_id=1, image_path="eski.jpg"))
     api.db.commit()
-    api.vision.detect.return_value.append(det("thermos", .7, 550))
+    # Tek renkli test fotoğrafında iki ayrı boyut, gerçekten farklı iki JPEG üretir.
+    api.vision.detect.return_value.append(det("thermos", .7, 550, size=110))
     path = ready(api)
     suggestions = api.client.get(path).json()["suggestions"]
     for row in suggestions[1:3]:

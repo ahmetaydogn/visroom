@@ -616,7 +616,9 @@ nav [aria-current] { color: var(--ink); border-bottom-color: var(--focus); }
 .proposal-row input:disabled { color: var(--muted); background: var(--wash); }
 .proposal-fields .field + .field { margin-top: .55rem; }
 .pick { display: flex; align-items: center; gap: .6rem; min-height: 44px; min-width: 44px; cursor: pointer; }
-.pick input[type=checkbox] { width: 1.35rem; min-height: 1.35rem; flex: none; margin: .25rem; accent-color: var(--item); }
+.pick input:is([type=checkbox], [type=radio]) { width: 1.35rem; min-height: 1.35rem; flex: none; margin: .25rem; accent-color: var(--item); }
+.pick:has(input:disabled) { color: var(--muted); cursor: default; }
+.item-choice { border-inline-start: .25rem solid var(--item); padding-inline-start: 1rem; }
 .anchor .pick input { accent-color: var(--anchor); }
 .setup-scene { overflow: clip; margin-bottom: 1rem; border-radius: .55rem; }
 .pending-items { flex-wrap: wrap; gap: 1rem; }

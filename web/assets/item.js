@@ -5,7 +5,7 @@ import {
 } from "./dom.js";
 import { relations, sources, time } from "./format.js";
 import { itemEditor, photoInput, roomSelect } from "./forms.js";
-import { itemType } from "./places.js";
+import { bookPrompt, itemType, sharedPrompt } from "./places.js";
 import { objectDrawing, bookSpine } from "./drawings.js";
 
 function manual(ctx, rooms, last) {
@@ -121,6 +121,30 @@ export function lastPlace(name, last) {
     imageLink(last.evidence_url, name + " için son konumun kanıt karesi"));
 }
 
+export function mergeForm(ctx, item, overview) {
+  const book = bookPrompt(item.detector_prompt);
+  const similar = other => sharedPrompt(item.detector_prompt, other.detector_prompt);
+  const others = overview.map(row => row.item).filter(other => other.id !== item.id && bookPrompt(other.detector_prompt) === book)
+    .sort((a, b) => similar(b) - similar(a) || a.name.localeCompare(b.name, "tr"));
+  if (!others.length) return null;
+  // Kitapların hepsi aynı türdendir, etiket yalnızca diğer eşyalarda ayırt eder.
+  const target = select("into", [["", "Eşya seç"],
+    ...others.map(other => [other.id, !book && similar(other) ? `${other.name} · aynı tür` : other.name])], "");
+  target.required = true;
+  const effect = status();
+  target.onchange = () => {
+    const kept = others.find(other => other.id === Number(target.value));
+    effect.textContent = kept
+      ? `“${item.name}” silinir. Fotoğrafları, konumları ve adı “${kept.name}” eşyasına geçer. Geri alınamaz.` : "";
+  };
+  return editor("Birleştir", [hint("Aynı eşyayı iki kez kaydettiysen tek eşyada topla."),
+    field("Hangi eşyada toplansın?", target, true), effect], async () => {
+    if (!target.value) throw new Feedback("Bir eşya seç.", "into");
+    const kept = await ctx.api(`/items/${item.id}/merge`, { into: Number(target.value) });
+    ctx.go(`#/esya/${kept.id}`);
+  });
+}
+
 export async function item(ctx) {
   const path = `/items/${ctx.id}`;
   const [data, rooms, overview, refs, first] = await Promise.all([
@@ -145,6 +169,11 @@ export async function item(ctx) {
     const edit = itemEditor(ctx, rooms, overview, row);
     actions.append(panelButton("Düzenle", edit));
     ctx.page.append(edit);
+    const merge = mergeForm(ctx, item, overview);
+    if (merge) {
+      actions.append(panelButton("Birleştir", merge));
+      ctx.page.append(merge);
+    }
   }
   ctx.page.append(last ? lastPlace(item.name, last) : hint("Bu eşyanın bilinen bir konumu yok."));
   ctx.page.append(historyList(ctx, path + "/sightings", item.name, first));

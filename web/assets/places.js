@@ -35,7 +35,19 @@ export const anchorKinds = [
   ["Dolap", "closet, wardrobe", "wardrobe"],
 ];
 
-export const words = prompt => prompt.toLowerCase().split(",").map(s => s.trim()).filter(Boolean);
+export const words = prompt => prompt.toLowerCase().split(",").map(s => s.trim().replace(/\s+/g, " ")).filter(Boolean);
+export const bookPrompt = prompt => /(^|[^\p{L}\p{N}_])books?($|[^\p{L}\p{N}_])/iu.test(prompt);
+
+export function bookIds(overview, stacks) {
+  const ids = new Set(stacks.flatMap(stack => stack.members.map(member => member.item_id)));
+  for (const { item } of overview) if (bookPrompt(item.detector_prompt)) ids.add(item.id);
+  return ids;
+}
+
+export function sharedPrompt(first, second) {
+  const keys = words(first);
+  return words(second).some(key => keys.includes(key));
+}
 
 function lookup(kinds) {
   const map = new Map();

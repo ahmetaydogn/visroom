@@ -1,6 +1,6 @@
-import { checkFile, Feedback, photos, requireRoom } from "./api.js";
-import { editor, el, field, hint, input, link, select, status } from "./dom.js";
-import { anchorKinds, itemKinds, words } from "./places.js";
+import { checkFile, Feedback, message, photos, requireRoom } from "./api.js";
+import { editor, el, field, group, hint, input, link, options, select, status } from "./dom.js";
+import { anchorKinds, bookPrompt, itemKinds, sharedPrompt, words } from "./places.js";
 
 export function roomSelect(ctx, rooms, preferred = ctx.roomId) {
   const control = select("room_id", rooms.map(room => [room.id, room.name]), preferred);
@@ -23,7 +23,8 @@ export function nameInput(name, maxLength = 120) {
   return input("name", "", { required: true, maxLength, value: name ?? "" });
 }
 
-export const locationInput = () => field("Konum cümlesi (isteğe bağlı)", input("where", "Çalışma masasının üstünde"), true);
+const whereInput = () => input("where", "Çalışma masasının üstünde");
+export const locationInput = (control = whereInput()) => field("Konum cümlesi (isteğe bağlı)", control, true);
 export const photoInput = required => input("image", "", { type: "file", accept: photos, required });
 
 export function changes(original, values) {
@@ -79,12 +80,90 @@ export function anchorEditor(ctx, room, anchor) {
   });
 }
 
+function itemChoice(overview, image, newFields) {
+  const notice = status();
+  const target = select("item_id", []);
+  const destination = field("Fotoğrafların ekleneceği eşya", target);
+  const radio = value => input("action", "", { type: "radio", value, autocomplete: "off" });
+  const attach = radio("attach"), create = radio("create");
+  const help = hint("");
+  const panel = el("div", "wide item-choice", notice, group(
+    el("label", "pick", attach, "Fotoğrafları ona ekle"),
+    el("label", "pick", create, "Yeni eşya olarak ekle")), destination, help);
+  let previous, matches = [];
+  function refresh() {
+    const active = matches.length > 0;
+    panel.hidden = !active;
+    create.disabled = !active;
+    create.required = active;
+    attach.disabled = !active || !image.files?.length;
+    if (attach.disabled) attach.checked = false;
+    const adding = attach.checked;
+    for (const node of newFields) node.disabled = adding;
+    target.disabled = destination.hidden = !adding || matches.length < 2;
+    target.required = !target.disabled;
+    const current = matches.find(item => item.id === Number(target.value)) ?? matches[0];
+    notice.textContent = active ? `“${current.name}” adlı bir eşyan zaten var.` : "";
+    help.textContent = attach.disabled ? "Mevcut eşyaya eklemek için fotoğraf seç." :
+      adding ? "Yalnızca fotoğraflar eklenir. Ad, takma adlar ve konum değişmez." : "";
+  }
+  attach.onchange = create.onchange = target.onchange = refresh;
+  function update(prompt) {
+    if (prompt !== previous) {
+      previous = prompt;
+      attach.checked = create.checked = false;
+      matches = bookPrompt(prompt) ? [] : overview.map(r => r.item)
+        .filter(item => !bookPrompt(item.detector_prompt) && sharedPrompt(prompt, item.detector_prompt));
+      options(target, [["", "Eşya seç"], ...matches.map(item => [item.id, `${item.name} (#${item.id})`])], "");
+    }
+    refresh();
+  }
+  function selected() {
+    if (!matches.length || create.checked) return null;
+    if (!attach.checked || attach.disabled) throw new Feedback("Nasıl eklemek istediğini seç.");
+    if (matches.length === 1) return matches[0];
+    const item = matches.find(item => item.id === Number(target.value));
+    if (!item) throw new Feedback("Fotoğrafları ekleyeceğin eşyayı seç.", "item_id");
+    return item;
+  }
+  return { panel, update, selected };
+}
+
+async function uploadReferences(ctx, item, files, form) {
+  const saved = [], failed = [];
+  for (const file of files) {
+    try {
+      checkFile(file, ctx.status?.max_upload_bytes, "image");
+      const body = new FormData();
+      body.append("image", file);
+      await ctx.api(`/items/${item.id}/references`, body);
+      saved.push(file.name);
+    } catch (error) {
+      if (error.name === "AbortError") throw error;
+      failed.push(`${file.name} — ${message(error)}`);
+    }
+  }
+  const path = `#/esya/${item.id}`;
+  if (!failed.length) return ctx.go(path);
+  // Yeni eşya oluşturulduysa aynı formun tekrar gönderilmesi ikinci bir kayda yol açmasın.
+  const report = status([`“${item.name}” için kayıtlı fotoğraflar`, saved.join(", ") || "Hiçbiri eklenemedi.",
+    "Yüklenemeyenler", ...failed].join("\n"));
+  report.tabIndex = -1;
+  form.replaceChildren(report, link("Eşyayı aç", path, "action"));
+  report.focus();
+}
+
 export function itemEditor(ctx, rooms, overview, row) {
   const item = row?.item;
   const name = nameInput(item?.name, 200);
   const image = photoInput(false);
+  image.multiple = true;
   const aliases = input("aliases", "Virgülle ayır", { value: item?.aliases.join(", ") ?? "" });
+  const room = roomSelect(ctx, rooms);
+  const where = whereInput();
+  const choice = !item && itemChoice(overview, image, [name, aliases, room, where]);
   const detectorInput = detector(itemKinds, item?.detector_prompt, value => {
+    if (choice) return choice.update(value);
     const keys = words(value);
     const other = overview.find(r => r.item.id !== item?.id && !r.reference_count &&
       words(r.item.detector_prompt).some(key => keys.includes(key)));
@@ -94,9 +173,9 @@ export function itemEditor(ctx, rooms, overview, row) {
   });
   image.onchange = detectorInput.update;
   const fields = [field("Eşya adı", name), field("Takma adlar", aliases), ...detectorInput.fields];
-  const room = roomSelect(ctx, rooms);
-  if (!item) fields.push(field("Oda", room), field("Referans fotoğrafı (isteğe bağlı)", image), locationInput());
-  return editor(item ? "Değişiklikleri kaydet" : "Eşyayı kaydet", fields, async output => {
+  if (choice) fields.push(field("Referans fotoğrafları (isteğe bağlı)", image, true), choice.panel,
+    field("Oda", room), locationInput(where));
+  const editorForm = editor(item ? "Değişiklikleri kaydet" : "Eşyayı kaydet", fields, async () => {
     const values = { name: name.value.trim(), detector_prompt: detectorInput.prompt.value.trim() };
     if (item) {
       values.aliases = aliases.value.split(",").map(s => s.trim()).filter(Boolean);
@@ -104,20 +183,32 @@ export function itemEditor(ctx, rooms, overview, row) {
       ctx.reload();
       return;
     }
-    const id = requireRoom(room.value);
-    const form = new FormData();
-    form.append("name", values.name);
-    form.append("detector_prompt", values.detector_prompt);
-    form.append("aliases", aliases.value);
-    form.append("room_id", id);
-    const where = output.closest("form").elements.where.value.trim();
-    if (where) form.append("where", where);
-    if (image.files.length) {
-      checkFile(image.files[0], ctx.status?.max_upload_bytes, "image");
-      form.append("image", image.files[0]);
+    choice.update(values.detector_prompt);
+    let target = choice.selected();
+    const files = [...image.files];
+    if (files.length && !ctx.status?.max_upload_bytes) throw new Feedback("Yükleme sınırı bilinmiyor. Sistem durumunu yenile.");
+    editorForm.inert = true;
+    try {
+      if (!target) {
+        const id = requireRoom(room.value);
+        const form = new FormData();
+        form.append("name", values.name);
+        form.append("detector_prompt", values.detector_prompt);
+        form.append("aliases", aliases.value);
+        form.append("room_id", id);
+        if (where.value.trim()) form.append("where", where.value.trim());
+        // Tek fotoğrafı eşya ve konumla birlikte kaydet. Çoklu seçimde her fotoğraf bağımsızdır.
+        if (files.length === 1) {
+          checkFile(files[0], ctx.status.max_upload_bytes, "image");
+          form.append("image", files.pop());
+        }
+        target = await ctx.api("/items", form);
+        ctx.selectRoom(id);
+      }
+      await uploadReferences(ctx, target, files, editorForm);
+    } finally {
+      editorForm.inert = false;
     }
-    const created = await ctx.api("/items", form);
-    ctx.selectRoom(id);
-    ctx.go(`#/esya/${created.id}`);
   });
+  return editorForm;
 }

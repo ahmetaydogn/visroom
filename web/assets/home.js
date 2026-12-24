@@ -7,6 +7,7 @@ import {
 import { answerSummary } from "./format.js";
 import { microphone } from "./drawings.js";
 import { itemEditor, setupLink } from "./forms.js";
+import { bookIds } from "./places.js";
 import { roomScene, clearFinder, locate, observeScene } from "./scene.js";
 import { canRecord, sendVoice } from "./voice.js";
 
@@ -233,7 +234,9 @@ export async function home(ctx) {
       return false;
     }
   }
-  const add = rooms.length ? el("div", "", el("h2", "", "Eşya ekle"), itemEditor(ctx, rooms, overview)) : null;
+  const books = bookIds(overview, stacks);
+  const add = rooms.length ? el("div", "", el("h2", "", "Eşya ekle"),
+    itemEditor(ctx, rooms, overview.filter(r => !books.has(r.item.id)))) : null;
   ctx.page.append(ctx.title);
   if (!rooms.length) ctx.page.append(guide);
   ctx.page.append(...questionBox(ctx, rooms, scene, refreshScene, add));

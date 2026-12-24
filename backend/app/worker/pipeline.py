@@ -29,11 +29,12 @@ from ..spatial import (
     merge_book_regions, neighbors, on_verified_surface, select_anchor_parts, shelf_band_boxes, shelf_level,
     support_chain, surface_undecided, vlm_candidate, x_overlap, y_overlap,
 )
-from ..textmatch import match_spine_titles, prompt_list, tokens
+from ..textmatch import book_prompt, match_spine_titles, prompt_list
 from ..whereabouts import latest_rooms
 from .matching import assign_greedy, compatible_item_costs, cosine_distance, stack_matches_room
 from .video import (
     confirmed_items, consolidate_video_sightings, extract_keyframes, keyframe_options, read_creation_time, sharpness_score,
+    video_twins,
 )
 from .vision import (
     TV_STAND_PROMPTS, Detection, JobTimeoutException, Vision, crop, find_tv_stand, open_image, resize_for_inference,
@@ -292,8 +293,7 @@ def _prepare_catalog(session, obs: Observation, s: Settings, seen_at: datetime) 
     stack_rooms = None
     if stack_item_ids and session.scalar(select(Room.id).offset(1).limit(1)) is not None:
         stack_rooms = latest_rooms(session, stack_item_ids)
-    # "open notebook" bir kitap istemi değildir.
-    books = [it for it in items if it.id in stack_item_ids or {"book", "books"}.intersection(tokens(it.detector_prompt))]
+    books = [it for it in items if it.id in stack_item_ids or book_prompt(it.detector_prompt)]
 
     # Her çapa/eşya virgülle birden çok istem taşıyabilir ("bottle, plastic bottle").
     anchor_owners = Counter(p for a in anchors for p in prompt_list(a.detector_prompt))
@@ -898,7 +898,12 @@ def _process_video(
             _video_vlm(frames, obs, catalog)
     # VLM'in sonradan eklediği kutusuz tespitler de kendi karelerini korur.
     source_frames = {id(sg): frame for frame in frames for sg in frame.sightings}
-    located = consolidate_video_sightings([frame.sightings for frame in frames])
+    per_frame = [frame.sightings for frame in frames]
+    located = consolidate_video_sightings(per_frame)
+    twins = video_twins(located, per_frame, catalog.item_prompts, {it.id for it in catalog.books})
+    for item_id, kept in twins.items():
+        log.info("Video gözlemi %s: eşya %s ikiz sayıldı, eşya %s tutuldu", obs.id, item_id, kept)
+    located = [sg for sg in located if sg.item_id not in twins]
     for sg in located:
         _save_evidence(sg, source_frames[id(sg)], catalog, s.media_dir, created)
     session.add_all(located)

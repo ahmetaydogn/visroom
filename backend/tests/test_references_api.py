@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import OperationalError
 
 with warnings.catch_warnings():
@@ -37,8 +38,8 @@ def _item(db, name="termos"):
     return item.id
 
 
-def _files(name="termos.jpg"):
-    return {"image": (name, b"\xff\xd8\xff fake jpeg", "image/jpeg")}
+def _files(name="termos.jpg", content=b"\xff\xd8\xff fake jpeg"):
+    return {"image": (name, content, "image/jpeg")}
 
 
 def _photos(tmp_path):
@@ -54,7 +55,7 @@ def test_reference_full_flow(api):
     committed = []
     enqueue.side_effect = lambda _ref_id: committed.append(not db.in_transaction())
     first = client.post(url, files=_files())
-    second = client.post(url, files=_files("yandan.png"))
+    second = client.post(url, files=_files("yandan.png", b"ikinci aci"))
     assert first.status_code == second.status_code == 200
     first, second = first.json(), second.json()
     assert set(first) == {"id", "item_id", "image_url", "has_embedding"}
@@ -63,6 +64,7 @@ def test_reference_full_flow(api):
     first_path = Path(db.get(ItemReference, first["id"]).image_path)
     second_path = Path(db.get(ItemReference, second["id"]).image_path)
     assert first_path.is_file() and second_path.is_file()
+    assert first["id"] != second["id"] and first_path.read_bytes() != second_path.read_bytes()
     assert enqueue.call_args_list == [mock.call(first["id"]), mock.call(second["id"])]
     assert committed == [True, True]  # kuyruğa atıldığı anda kayıt kalıcı
 
@@ -88,6 +90,40 @@ def test_references_listed_per_item(api):
     client.post(f"/items/{a}/references", files=_files())
     assert len(client.get(f"/items/{a}/references").json()) == 1
     assert client.get(f"/items/{b}/references").json() == []
+
+
+def test_duplicate_content_returns_existing_reference_under_item_lock(api, monkeypatch):
+    client, db, enqueue, root = api
+    first, second = _item(db), _item(db, "Matara")
+    url = f"/items/{first}/references"
+    saved = client.post(url, files=_files()).json()
+    db.get(ItemReference, saved["id"]).embedding = [.2] * EMBED_DIM
+    db.commit()
+    scalar = mock.Mock(wraps=db.scalar)
+    monkeypatch.setattr(db, "scalar", scalar)
+    response = client.post(url, files=_files("ayni.heic"))
+    # SQLite kilit sözcüğünü yok sayar, ifadenin PostgreSQL karşılığına bak.
+    assert str(scalar.call_args_list[0].args[0].compile(dialect=postgresql.dialect())).endswith("FOR UPDATE")
+    assert response.status_code == 200 and response.json() == {**saved, "has_embedding": True}
+    assert len(_photos(root)) == db.query(ItemReference).count() == 1
+    enqueue.assert_called_once_with(saved["id"])
+    other = client.post(f"/items/{second}/references", files=_files()).json()
+    assert other["item_id"] == second and other["id"] != saved["id"]
+    assert enqueue.call_count == len(_photos(root)) == 2
+
+
+def test_unavailable_files_are_not_duplicates(api, monkeypatch):
+    client, db, enqueue, root = api
+    item_id = _item(db)
+    monkeypatch.setattr(main, "get_settings", lambda: SimpleNamespace(media_dir=str(root / "media")))
+    outside = root / "disarida.jpg"
+    outside.write_bytes(_files()["image"][1])
+    for path in [outside, root / "media" / "yok.jpg"]:
+        db.add(ItemReference(item_id=item_id, image_path=str(path)))
+    db.commit()
+    response = client.post(f"/items/{item_id}/references", files=_files())
+    assert response.status_code == 200 and db.query(ItemReference).count() == 3
+    enqueue.assert_called_once_with(response.json()["id"])
 
 
 def test_unknown_item_404(api):

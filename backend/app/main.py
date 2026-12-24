@@ -33,9 +33,10 @@ from .media import MediaReadError, photo_size, render_jpeg_thumbnail, resolve_me
 from .models import (
     Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Room, Sighting, Stack, StackMember,
 )
+from .reference_files import file_digest, reference_groups
 from .schemas import (
     AliasList, AnchorIn, AnchorOut, AnchorPatch, AskIn, AskOut, BookCandidateOut, BooksIn, BooksOut,
-    DetectorPrompt, ItemName, ItemOut, ItemPatch,
+    DetectorPrompt, ItemMerge, ItemName, ItemOut, ItemPatch,
     ItemReferenceOut, ItemOverviewOut, ItemSightingOut, ManualSightingIn, ObservationListOut, ObservationOut,
     ObservationSightingOut, PlaceOut, RoomIn, RoomOut, RoomPatch, StackIn, StackListOut, StackOut, SystemStatusOut,
     Name, SetupConfirmation, VoiceAskOut, VoiceNoteOut, WhereaboutsOut, reference_image_url,
@@ -533,6 +534,12 @@ def edit_item(item_id: int, body: ItemPatch, db: Session = Depends(get_session))
     return item
 
 
+@app.post("/items/{item_id}/merge", response_model=ItemOut)
+def merge_item(item_id: int, body: ItemMerge, db: Session = Depends(get_session)):
+    """Kaynağın kayıtlarını hedefte birleştir ve kalan eşyayı döndür."""
+    return removal.merge_item(db, item_id, body.into, get_settings().media_dir)
+
+
 @app.delete("/items/{item_id}")
 def delete_item(item_id: int, cascade: bool = False, db: Session = Depends(get_session)):
     return removal.delete_item(db, item_id, cascade, get_settings().media_dir)
@@ -597,12 +604,17 @@ def _photo_preview(image_path: str | None, label: str, max_side: int) -> Respons
 @app.post("/items/{item_id}/references", response_model=ItemReferenceOut)
 def add_reference(item_id: int, image: UploadFile = File(...), db: Session = Depends(get_session)):
     """Kayıtlı eşyaya başka açıdan referans fotoğraf ekle. Gömme işi ancak commit başarılı olunca kuyruğa atılır."""
-    if not db.get(Item, item_id):
+    # Aynı fotoğrafı aynı anda yükleyen iki istek birbirinin satırını görsün.
+    if db.scalar(select(Item.id).where(Item.id == item_id).with_for_update()) is None:
         raise HTTPException(404, "eşya yok")
     image_path = _save_upload(image, "references")
-    ref = ItemReference(item_id=item_id, image_path=image_path)
-    db.add(ref)
     try:
+        groups = reference_groups(db, item_id, get_settings().media_dir)
+        if groups and (matches := groups.get(file_digest(Path(image_path)))):
+            Path(image_path).unlink()
+            return _reference_out(db.get(ItemReference, matches[0]))
+        ref = ItemReference(item_id=item_id, image_path=image_path)
+        db.add(ref)
         db.commit()
     except BaseException:
         db.rollback()

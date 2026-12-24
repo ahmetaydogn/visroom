@@ -1,5 +1,6 @@
 """Kullanıcının seçtiği önerileri tek işlemde odaya dönüştür."""
 
+import hashlib
 import logging
 import secrets
 import shutil
@@ -17,6 +18,7 @@ from . import jobs
 from .drafts import Draft, DraftFiles, Suggestion
 from .media import open_media_image
 from .models import Anchor, Item, ItemReference, Observation, ObservationSource, Room
+from .reference_files import reference_groups
 from .schemas import SetupConfirmation, SetupItem
 from .textmatch import name_key, prompt_list
 
@@ -135,14 +137,24 @@ def _prepare(db: Session, files: DraftFiles, draft: Draft, body: SetupConfirmati
     db.add_all(items)
     db.flush()
 
+    # Kilit altındaki eski dosyaları ve bu onayda eklenen kesitleri birlikte denetle.
+    digests = {item_id: set(reference_groups(db, item_id, files.root)) for item_id in existing}
     # Kesit gereken her fotoğrafı veya video karesini yalnızca bir kez çöz.
     for index, photo in enumerate(draft.photos):
         crops = [(item, suggestions[key]) for key, item in targets.items() if suggestions[key].photo_index == index]
         if crops:
             with open_media_image(files.file(photo.filename)) as image:
                 for item, suggestion in crops:
+                    stream = BytesIO()
+                    with padded_crop(image, suggestion) as crop:
+                        crop.save(stream, "JPEG", quality=95)
+                    digest = hashlib.sha256(stream.getbuffer()).digest()
+                    seen = digests.setdefault(item.id, set())
+                    if digest in seen:
+                        continue
+                    seen.add(digest)
                     with _new_file(files.root, "references", ".jpg", created) as out:
-                        padded_crop(image, suggestion).save(out, "JPEG", quality=95)
+                        out.write(stream.getbuffer())
                     references.append(ItemReference(item_id=item.id, image_path=out.name))
     # Tarama için çekim bilgilerini koruyan özgün dosyaları kopyala. Video tek gözlemde oylanır.
     if body.scan:

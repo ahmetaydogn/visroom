@@ -20,6 +20,11 @@ def tokens(text: str) -> list[str]:
     return normalize(text).split()
 
 
+def book_prompt(prompt: str) -> bool:
+    """Kitap sözcüğünü tek başına ara. Örneğin 'open notebook' bir defterdir."""
+    return not {"book", "books"}.isdisjoint(tokens(prompt))
+
+
 def name_key(text: str) -> str:
     """Aynı adın farklı yazımları için ortak anahtar: ' İnce  Memed ' ve 'ince memed' eşittir."""
     return " ".join(tokens(text))
