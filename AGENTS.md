@@ -291,7 +291,8 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   Sesli notta “Söylediğim oda” varsayılanı `room_id` göndermez. Yalnızca `room_mismatch` için söylenen odayı
   seçip yeniden gönderme düğmesi çıkar. `multiple_rooms` mesajı konum cümlesi alanında, bu alan yoksa form sonunda görünür.
 - Yaşayan oda için `places.js` DOM kullanmadan son konumları gruplar. Raf katını `PlaceOut.shelf_level` verir.
-  Raf katında 8'den fazla ayrı kitap varsa `packBooks` onları ince, bağlantısız sırtlara ayırır, bağlantılar
+  Kitaplığın bütün katlarında toplam 8'den fazla ayrı kitap varsa (`crowdedShelf`) her kat tek sıra ince, bağlantısız
+  sırtla çizilir, sırtlar raf genişliğine göre daralır ve 60'tan sonra yeni sıraya geçer. Bağlantılar
   "Kitapların adları" listesindedir. `drawings.js` SVG çizimlerini, `scene.js` bağlantıları ve bulucu çerçeveyi üretir. Yeşil eşya,
   camgöbeği çapa anlamındadır. Hareket azaltma seçiminde çerçeve doğrudan hedefte görünür.
 - `#/odalar/kur` ve `#/odalar/kur/{taslak}` ekranları `setup.js` içindedir. `POST /room-drafts`

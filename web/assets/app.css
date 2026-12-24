@@ -417,13 +417,20 @@ nav [aria-current] { color: var(--ink); border-bottom-color: var(--focus); }
 }
 .shelf-items.spines > .token { flex: 0 0 max(44px, 2.75rem); padding-inline: 0; }
 .shelf-items.spines .caption { max-width: 100%; }
-/* Kalabalık raf: ince sırtlar, adlar başlığın altındaki listede. */
-.shelf-items.packed { flex: 1 1 100%; padding-inline: 0; gap: .45rem 1px; cursor: pointer; }
+/* Kalabalık kitaplık: her kat tek sıra ince sırt, adlar başlığın altındaki listede. */
+.unit:not(.empty) .shelf.crowded:not(:has(.surface-items .token)) { max-width: 20rem; }
+.crowded .level { min-height: 2.3rem; padding-top: .25rem; }
+.crowded .level.blank { height: auto; }
+.crowded .level-label { min-width: 2.7rem; }
+.crowded .level-label.unknown { flex-basis: 100%; }
+.shelf-items.packed { flex: 1 1 9rem; flex-wrap: nowrap; padding-inline: 0; gap: 1px; cursor: pointer; }
 /* Yazısız sırtın genişliğini içerik belirlemez. */
-.packed > .token { display: block; flex: 0 0 .8rem; padding: 0; }
-.packed .spine { width: 100%; height: 2.9rem; padding: 0; }
-.packed > .token:nth-of-type(3n) .spine { height: 2.6rem; }
-.packed > .token:nth-of-type(5n + 2) .spine { height: 2.75rem; }
+.packed > .token { display: block; flex: 0 1 .8rem; min-width: 0; padding: 0; }
+.packed .spine { width: 100%; height: 1.85rem; padding: 0; }
+.packed > .token:nth-of-type(3n) .spine { height: 1.6rem; }
+.packed > .token:nth-of-type(5n + 2) .spine { height: 1.72rem; }
+/* Aranan kitap daralmasın, çerçeve görünsün. */
+.packed > .token:has(.finder) { flex-shrink: 0; }
 .packed > .token:hover { background: none; }
 /* Yeşil sırtlar arasında yeşil çerçeve seçilmez, aranmayanları soluklaştır. */
 .packed:has(.finder) > .token:not(:has(.finder)) { opacity: .28; }

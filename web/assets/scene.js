@@ -1,6 +1,6 @@
 import { el, fold, link } from "./dom.js";
 import { ageLabel, relations, time } from "./format.js";
-import { groupPlaces, itemType, onlyBookSpines, packBooks, riserLevels, windowSlot } from "./places.js";
+import { crowdedShelf, groupPlaces, itemType, onlyBookSpines, packBooks, riserLevels, windowSlot } from "./places.js";
 import { back, bookSpine, front, legs, objectDrawing, risers, roomWindow } from "./drawings.js";
 
 function token({ item, last_seen: place }, stacked) {
@@ -54,8 +54,13 @@ function packedBooks(rows) {
   return shelf;
 }
 
+// Bir sıra raf boyunca daralır. Daha fazlası seçilemeyecek kadar incelir, yeni sıraya geçsin.
+const ROW = 60;
+const bookRows = books => Array.from({ length: Math.ceil(books.length / ROW) }, (_, i) => books.slice(i * ROW, (i + 1) * ROW));
+
 function bookNames(shelves) {
-  const rows = shelves.flatMap(({ level, groups }) => packBooks(groups).packed.map(({ item }) => ({ item, level })));
+  const crowded = crowdedShelf(shelves);
+  const rows = shelves.flatMap(({ level, groups }) => packBooks(groups, crowded).packed.map(({ item }) => ({ item, level })));
   if (!rows.length) return null;
   rows.sort((a, b) => a.item.name.localeCompare(b.item.name, "tr"));
   const names = fold(`Kitapların adları (${rows.length})`, el("ul", "", ...rows.map(({ item, level }) =>
@@ -65,7 +70,8 @@ function bookNames(shelves) {
 }
 
 export function furniture({ type, shelves = [], top = [], under = [] }) {
-  const body = el("div", "furniture " + type);
+  const crowded = crowdedShelf(shelves);
+  const body = el("div", "furniture " + type + (crowded ? " crowded" : ""));
   const surface = items(top, "surface-items");
   const rest = back(type);
   if (rest) {
@@ -77,11 +83,11 @@ export function furniture({ type, shelves = [], top = [], under = [] }) {
   body.append(surface, board);
   if (type === "shelf" && !shelves.length) body.append(el("div", "level blank"));
   for (const { level, groups } of shelves) {
-    const { packed, rest } = packBooks(groups);
+    const { packed, rest } = packBooks(groups, crowded);
     const zone = onlyBookSpines(rest) ? "shelf-items spines" : "shelf-items";
     body.append(el("div", groups.length ? "level" : "level blank",
-      el("small", "level-label", level ? `${level}. raf` : "Katı bilinmiyor"),
-      rest.length ? items(rest, zone) : null, packed.length ? packedBooks(packed) : null));
+      el("small", "level-label" + (level ? "" : " unknown"), level ? `${level}. raf` : "Katı bilinmiyor"),
+      rest.length ? items(rest, zone) : null, ...bookRows(packed).map(packedBooks)));
   }
   const space = items(under, "under");
   space.prepend(legs(type));

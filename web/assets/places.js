@@ -68,12 +68,14 @@ export function onlyBookSpines(groups) {
   return groups.every(looseBook);
 }
 
-// Kalabalık rafta kitapları ince sırtlara çevir. Yığınlar ve diğer eşyalar kendi boyutunda kalır.
+// Katların toplamına bak: kitaplar katlara dağılınca adlı sırtlar kitaplığı odanın beş katı boya çıkarıyordu.
 const PACK_AFTER = 8;
-export function packBooks(groups) {
-  const books = groups.filter(looseBook);
-  return books.length > PACK_AFTER
-    ? { packed: books.map(({ rows }) => rows[0]), rest: groups.filter(group => !looseBook(group)) }
+export const crowdedShelf = shelves => shelves.flatMap(({ groups }) => groups.filter(looseBook)).length > PACK_AFTER;
+
+// Kalabalık kitaplıkta kitapları ince sırtlara çevir. Yığınlar ve diğer eşyalar kendi boyutunda kalır.
+export function packBooks(groups, crowded) {
+  return crowded
+    ? { packed: groups.filter(looseBook).map(({ rows }) => rows[0]), rest: groups.filter(group => !looseBook(group)) }
     : { packed: [], rest: groups };
 }
 

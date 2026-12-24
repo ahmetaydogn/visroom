@@ -569,6 +569,17 @@ test("Raftaki 60 kitap tek tek bağlantı olur ve satırlara sarılabilir", t =>
   assert.ok(tree(scene.root).some(n => n.tag === "a" && n.dataset?.item === 99));
   const css = readFileSync(new URL("../../web/assets/app.css", import.meta.url), "utf8");
   assert.match(css, /\.packed \.spine \{ width: 100%;/);
+  // Kitaplar katlara dağılsa da toplam sayıya bakılır. Tek kitaplı kat bile ince sırtla çizilir.
+  const spread = rows.slice(0, 9).map((row, i) => ({ ...row, last_seen: { ...row.last_seen, shelf_level: i % 5 + 1 } }));
+  scene.update(spread);
+  const packed = () => tree(scene.root).filter(n => n.className === "objects shelf-items packed").map(n => n.children.length);
+  assert.deepEqual(packed().sort(), [1, 2, 2, 2, 2]);
+  assert.ok(!area("spines") && tree(scene.root).some(n => n.className === "furniture shelf crowded"));
+  scene.update(spread.slice(0, 8));
+  assert.ok(!packed().length && !tree(scene.root).some(n => n.className?.includes("crowded")));
+  // Çok uzun sıra ikiye bölünür.
+  scene.update(Array.from({ length: 61 }, (_, i) => ({ ...rows[0], item: { ...rows[0].item, id: i + 1 } })));
+  assert.deepEqual(packed(), [60, 1]);
   assert.match(css, /\.shelf-items\.spines\s*\{[^}]*max-width: 100%;[^}]*flex-wrap: wrap;/);
 });
 
