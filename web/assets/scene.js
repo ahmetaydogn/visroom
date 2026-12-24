@@ -107,7 +107,7 @@ export function drawSetup(anchors, items) {
   const { scenes } = groupPlaces([{ anchors }], [], []);
   const stage = el("div", "stage", ...scenes[0].blocks.map(unit));
   const pending = el("div", "ground pending-items", ...items.map(item =>
-    el("span", "token", el("span", "caption", item.name), objectDrawing(itemType(item.detector_prompt), item.name))));
+    el("span", "token", el("span", "caption", item.name), objectDrawing(item.type ?? itemType(item.detector_prompt), item.name))));
   return el("div", "setup-scene", stage, items.length ? el("p", "hint", "Yeri henüz bilinmeyen eşyalar") : null, pending);
 }
 

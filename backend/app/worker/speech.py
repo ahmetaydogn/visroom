@@ -11,9 +11,10 @@ from pathlib import Path
 import numpy as np
 
 from ..config import get_settings
+from ..drafts import MAX_SENTENCE_LENGTH, MAX_SENTENCES, Sentence
 from ..gpulock import gpu_lock, unload_ollama_if_loaded
 from .video import stderr_summary
-from .vision import _free_cuda
+from .vision import JobTimeoutException, _free_cuda
 
 log = logging.getLogger("visroom.worker.speech")
 
@@ -58,17 +59,21 @@ def _cuda_available() -> bool:
     return bool(torch.cuda.is_available())
 
 
-def _decode_audio(audio_path: str) -> np.ndarray:
+def _decode_audio(audio_path: str, max_seconds: float | None = None) -> np.ndarray:
     """Whisper'a doğrudan verilecek 16 kHz tek kanallı PCM örneklerini çöz."""
+    limit = ["-t", str(max_seconds)] if max_seconds is not None else []
     try:
         proc = subprocess.run(
-            ["ffmpeg", "-nostdin", "-threads", "0", "-i", audio_path, "-f", "f32le", "-ac", "1", "-ar", "16000", "-"],
+            ["ffmpeg", "-nostdin", "-threads", "0", "-i", audio_path, *limit,
+             "-f", "f32le", "-ac", "1", "-ar", "16000", "-"],
             capture_output=True, check=False, timeout=DECODE_TIMEOUT,
         )
     except subprocess.TimeoutExpired as exc:
         log.warning("FFmpeg sesi %d sn içinde çözemedi: %s", DECODE_TIMEOUT, stderr_summary(exc))
         raise RuntimeError("ses dosyası zaman aşımı nedeniyle çözülemedi") from None
     if proc.returncode != 0:
+        if limit and "does not contain any stream" in stderr_summary(proc):
+            return np.empty(0, dtype=np.float32)  # Ses izi olmayan video.
         log.warning("FFmpeg sesi çözemedi (kod %s): %s", proc.returncode, stderr_summary(proc))
         raise UnreadableAudioError("ses dosyası çözülemedi")
     return np.frombuffer(proc.stdout, dtype=np.float32)
@@ -83,13 +88,63 @@ def transcribe_audio(audio_path: str, initial_prompt: str | None = None) -> str:
         return ""  # API "konuşma bulunamadı" der. Hata sayılsaydı kullanıcı işleyiciyi bozuk sanırdı.
     if audio.size == 0:
         return ""
+    segments = _transcribe(audio, initial_prompt=initial_prompt or None)
+    return " ".join(seg.text.strip() for seg in segments if seg.text.strip())
+
+
+def sentences_from_words(segments, max_seconds: float) -> list[Sentence]:
+    """Whisper bölüm sınırından bağımsız olarak noktalama ve duraklara göre ayır."""
+    result, words = [], []
+
+    def finish():
+        if not words:
+            return
+        text = " ".join(w.word.strip() for w in words)
+        folded = text.casefold().replace("\u0307", "")
+        if not any(s in folded for s in ("altyazı", "abone ol", "izlediğiniz için teşekkür")):
+            result.append(Sentence(start=words[0].start, end=min(words[-1].end, max_seconds),
+                                   text=text[:MAX_SENTENCE_LENGTH]))
+        words.clear()
+
+    for segment in segments:
+        if segment.no_speech_prob > 0.6 and segment.avg_logprob < -1:
+            continue
+        for word in segment.words or ():
+            if word.start >= max_seconds:
+                finish()
+                return result
+            if not word.word.strip():
+                continue
+            if words and word.start > words[-1].end + 0.8:
+                finish()
+            if len(result) == MAX_SENTENCES:
+                return result
+            words.append(word)
+            if word.word.rstrip().endswith((".", "?", "!")):
+                finish()
+                if len(result) == MAX_SENTENCES:
+                    return result
+    finish()
+    return result
+
+
+def transcribe_sentences(path: str | Path, max_seconds: float) -> list[Sentence]:
+    if not Path(path).is_file():
+        raise FileNotFoundError(path)
+    audio = _decode_audio(str(path), max_seconds)
+    if not audio.size:
+        return []
+    return sentences_from_words(_transcribe(audio, word_timestamps=True), max_seconds)
+
+
+def _transcribe(audio: np.ndarray, **kwargs) -> list:
 
     s = get_settings()
     device, compute_type = resolve_whisper_runtime(s.whisper_device, s.whisper_compute_type, _cuda_available())
     download_root = Path(s.whisper_download_root)
     download_root.mkdir(parents=True, exist_ok=True)
 
-    def _run(dev: str, ctype: str) -> str:
+    def _run(dev: str, ctype: str) -> list:
         from faster_whisper import WhisperModel
 
         model = None
@@ -101,10 +156,10 @@ def transcribe_audio(audio_path: str, initial_prompt: str | None = None) -> str:
                 model = WhisperModel(s.whisper_model, local_files_only=False, **options)
             segments, _ = model.transcribe(
                 audio, language=s.whisper_language, beam_size=s.whisper_beam_size, vad_filter=True,
-                condition_on_previous_text=False, initial_prompt=initial_prompt or None,
+                condition_on_previous_text=False, **kwargs,
             )
             # Bölümler üretildikçe işlenir. Kilidi bırakmadan önce tamamını tüket.
-            return " ".join(seg.text.strip() for seg in segments if seg.text.strip())
+            return list(segments)
         finally:
             del model
             gc.collect()
@@ -119,6 +174,8 @@ def transcribe_audio(audio_path: str, initial_prompt: str | None = None) -> str:
         _preload_cuda_libs()
         try:
             return _run(device, compute_type)
+        except JobTimeoutException:
+            raise
         except (RuntimeError, ValueError) as exc:  # ValueError: kart compute_type değerini desteklemiyor olabilir
             if s.whisper_device != "auto":
                 raise

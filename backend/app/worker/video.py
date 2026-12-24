@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 from collections import defaultdict
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -122,6 +123,20 @@ def _iter_keyframes(
     video_path: str | Path, fps: float, max_candidates: int, max_frames: int, min_diff: float, min_sharpness_ratio: float,
 ) -> Iterator[Image.Image]:
     """Adayları küçük kopyalarla puanla. Yalnızca seçilenleri istendikçe tam boy aç."""
+    with sample_frames(video_path, fps, max_candidates) as paths:
+        selected = select_keyframes(
+            [_thumbnail(path) for path in paths],
+            max_frames=max_frames, min_diff=min_diff, min_sharpness_ratio=min_sharpness_ratio,
+        )
+        for i in selected:
+            frame = open_image(paths[i])
+            frame.info["video_time"] = i / fps  # Seçilenler arasındaki sıra, aday sırasından farklıdır.
+            yield frame
+
+
+@contextmanager
+def sample_frames(video_path: str | Path, fps: float, max_candidates: int) -> Iterator[list[Path]]:
+    """Geçici JPEG'leri yalnızca kareleri kullanan işlem boyunca tut."""
     if not Path(video_path).is_file():
         raise FileNotFoundError(video_path)
     with tempfile.TemporaryDirectory() as directory:
@@ -140,12 +155,7 @@ def _iter_keyframes(
             log.warning("FFmpeg kare üretemedi (kod %s): %s", result.returncode, stderr_summary(result))
         if result.returncode != 0:
             raise RuntimeError("video kareleri çıkarılamadı")
-        selected = select_keyframes(
-            [_thumbnail(path) for path in paths],
-            max_frames=max_frames, min_diff=min_diff, min_sharpness_ratio=min_sharpness_ratio,
-        )
-        for i in selected:
-            yield open_image(paths[i])
+        yield paths
 
 
 def _thumbnail(path: Path) -> Image.Image:

@@ -119,6 +119,14 @@ Elle bildirimde, sesli notta, eşya ve yığın eklerken yalnızca eşyanın şi
 5. **Odan böyle görünecek** çizimini ve düğmedeki sayıları kontrol et. **Kurduktan sonra bu videoyu tara** seçiliyse onaydan sonra aynı video tek taramada işlenir. Fotoğraflarda **Kurduktan sonra bu fotoğrafları tara** her fotoğraf için ayrı tarama başlatır. Bu aşamada etkin görsel sağlayıcının gizlilik ayarları geçerlidir. Taramayı kapatırsan medya dosyalarından yalnızca seçtiğin eşyaların referans kesitleri saklanır.
 6. Ana ekran kurduğun odanın başlığına gider. Süren taramaları başlığın yanında izleyebilirsin. Her tarama bittiğinde çizim yenilenir ve o anda baktığın oda yerinde kalır.
 
+#### Fotoğraf veya videoya not ekleme
+
+`SETUP_NOTE_ENABLED=false` varsayılandır. Not ve görüntü paylaşımını onaylıyorsan `VLM_PROVIDER=openai_compat` ile birlikte `SETUP_NOTE_ENABLED=true` seç. `GET /status` yanıtında `setup_note_enabled=true` olduğunda kurulum ve **Tara** ekranlarında **Not (isteğe bağlı)** alanı görünür. Video seçersen **Videodaki konuşmamı kullan** kutusu da çıkar: çekerken “Bu benim masam, bu yatak arkadaşımın” diye anlat, her nesne söylediğin andaki karelerde aranır. Ses bu bilgisayarda yazıya dökülür. Konuşmanın yazısı ve o anki kareler buluta gider.
+
+“Bu benim masam, köşedeki arkadaşımın yatağı, masadaki siyah saat benim” gibi bir not yazabilirsin. Önerileri onaylamadan önce notun, küçültülmüş tam kareler ve nesneleri yakından gösteren kesitler ana bulut hizmetine gider. Denetim açıksa bulunan kesitler de türleriyle birlikte eşya hizmetine gider. Ayrı eşya hizmeti yoksa ana hizmet kullanılır.
+
+Notundaki nesneler, dedektörün kaçırdıkları da dahil, kendi gruplarının başında görünür. Başkasının eşyası ve eklenmesini istemediklerin işaretlenmez. Başkasının mobilyası konum tariflerinde kullanılabilir. Eklenemeyen adları listenin üstünde görürsün. **Tara** ekranında notu boş bırakırsan tarama doğrudan başlar. Not yazarsan önce önerileri gözden geçirirsin. Mevcut odada hiçbir öneri seçmeden **Yalnızca tara** diyebilirsin. Onayına kadar veritabanına kayıt yapılmaz.
+
 #### İsteğe bağlı öneri denetimi
 
 `SETUP_CHECK_ENABLED=false` varsayılandır. Yalnızca kesitlerin paylaşılmasını onaylıyorsan `VLM_PROVIDER=openai_compat` ile birlikte `SETUP_CHECK_ENABLED=true` seç. `GET /status` yanıtındaki `setup_check_enabled` iki ayarın birlikte etkin olup olmadığını gösterir. Yükleme ekranında hangi hizmete gönderim yapılacağını görebilirsin. Kurulumdan sonraki taramayı kapatman bu denetimi etkilemez.
@@ -155,11 +163,11 @@ Kadrajdan taşan mobilyalar hazır işaretlenebilir. Kenardan kesik, fotoğrafı
 
 | İstek | Sonuç |
 | --- | --- |
-| `POST /room-drafts` | Multipart `images` alanında 1–3 fotoğraf (her biri en çok 20 MB) veya `video` alanında tek video (varsayılan 100 MB). İki alanı birlikte göndermek, ikisini de boş bırakmak veya birden çok video göndermek 400 döndürür. Yeni oda için `room_name` isteğe bağlıdır. Mevcut oda için `room_id` gerekir. |
-| `GET /room-drafts/{id}` | Durum, oluşturulma zamanı, `video` bayrağı, `photos` ve öneriler. Videoda `photos` kareler hazır olana kadar boştur. 30 dakikayı geçen etkin taslakta `stalled=true` döner. |
+| `POST /room-drafts` | Multipart `images` alanında 1–3 fotoğraf (her biri en çok 20 MB) veya `video` alanında tek video (varsayılan 100 MB). İki alanı birlikte göndermek, ikisini de boş bırakmak veya birden çok video göndermek 400 döndürür. Yeni oda için `room_name` isteğe bağlıdır. Mevcut oda için `room_id` gerekir. İsteğe bağlı `note` boşluklar sadeleştirildikten sonra en çok 500 karakterdir. Boş not yok sayılır. Fazla uzun veya özellik kapalıyken gönderilen dolu not 422 döndürür. `use_speech=true` videodaki konuşmayı not olarak kullanır, fotoğrafta veya özellik kapalıyken 422 döndürür. |
+| `GET /room-drafts/{id}` | Durum, oluşturulma zamanı, `video` bayrağı, `photos`, `note`, eklenemeyen adlar (`note_missing`), işlem hatası bayrağı (`note_failed`) ve öneriler. Öneride `note` değeri `mine`, `other`, `skip` veya `null` olur. Videoda `photos` kareler hazır olana kadar boştur. 30 dakikayı geçen etkin taslakta `stalled=true` döner. |
 | `GET /room-drafts/{id}/photos/{n}` | Sıfırdan başlayan fotoğraf veya kare numarasıyla en çok 1280 piksel JPEG önizleme. |
 | `GET /room-drafts/{id}/suggestions/{key}/image` | Önerinin JPEG kesiti. |
-| `POST /room-drafts/{id}/confirm` | Yeni oda için `room_name`, mevcut oda için taslaktaki `room_id` ve seçilen kayıtlar. Yanıt `room_id`, `anchor_ids`, `item_ids`, `reference_ids` ve `observation_ids` içerir. |
+| `POST /room-drafts/{id}/confirm` | Yeni oda için `room_name` ve en az bir mobilya, mevcut oda için taslaktaki `room_id` ve seçilen kayıtlar. Mevcut odada `scan=true` ile seçim yapmadan da tarama başlatılabilir. Yanıt `room_id`, `anchor_ids`, `item_ids`, `reference_ids` ve `observation_ids` içerir. |
 | `DELETE /room-drafts/{id}` | Taslağı, yüklenen dosyaları ve çıkarılan kareleri siler. |
 
 API videoyu çözmeden kaydeder. Video biçimleri ve yükleme sınırı `POST /observations/video` ile aynıdır. İşleyici GPU kilidinden önce taramanın kare seçicisini çalıştırır. Kurulumda en çok `min(VIDEO_MAX_FRAMES, 10)` kare kullanılır. Önizlemeler ve eşya kesitleri bu karelerden alınır.
@@ -320,6 +328,7 @@ Uygulamadan önce `backend/alembic/versions/` altındaki dosyanın her iki yön�
 | `VLM_PROVIDER=openai_compat` | Konum doğrulaması için işaretli fotoğraf veya video karesi, kitap okumak için ilgili kırpım ve raf listesini temizlemek için okunan sırt metinleri gönderilir. Eksik eşya taraması da açıksa küçültülmüş tam görüntü ile eşya ve çapa istemleri gönderilir. |
 | Ayrıca `VLM_REFERENCE_SEARCH_ENABLED=true` | Eşyanın türü, referans fotoğraflarından en çok dört kesit, küçültülmüş tam oda fotoğrafı veya video karesi ve doğrulama için aday eşyanın kesiti gönderilir. Yerel dedektör referansta kutu bulamadıysa kesit referans fotoğrafının tamamını kapsar. |
 | Ayrıca `SETUP_CHECK_ENABLED=true` | Oda kurarken önerileri onaylamadan önce her önerinin türü ve fotoğraf veya video karesinden alınan kırmızı kutulu kesiti gönderilir. |
+| Ayrıca `SETUP_NOTE_ENABLED=true` | Yalnızca not yazıldığında veya videodaki konuşma seçildiğinde, onaydan önce not metni, konuşmanın yazısı, küçültülmüş tam kareler ve yakın kesitler ana bulut hizmetine gönderilir. Denetim açıksa bulunan kesitler eşya hizmetine gider. |
 
 **Ses kaydı ve video dosyası yerelde kalır.** VLM için görüntü kabul eden bir model seçin. Dış sunucularda HTTPS zorunludur. `CLOUD_API_KEY` ve `OPENROUTER_API_KEY` değerlerini yalnızca `.env` içinde tutun. OpenRouter örneğini [`.env.example`](.env.example) dosyasında bulabilirsiniz. Değişiklikleri `docker compose up -d api worker` ile uygulayın.
 
@@ -492,7 +501,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2120 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2172 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### Oda kurma önerilerinin denetimi
 
@@ -702,4 +711,6 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev A17** — Yatak başlığını sandalye saymama ve üstünde çanta duran sandalyeyi kurulumda önerme.
 - [x] **Görev A18** — Kurulumda denetimin söylediği doğru mobilya adını kullanma.
 - [x] **Görev A19** — Taramayı yeniden deneme, medya boyutunu önbelleğe alma, modelleri önce diskten açma, köken koruması ve GitHub Actions testleri.
+- [x] **Görev A20** — Fotoğraf veya video notundan ad, sahiplik ve seçim önerme, kaçan nesneleri bulma ve onaydan sonra tarama.
+- [x] **Görev A21** — Videodaki konuşmayı yerelde yazıya dökme ve her nesneyi söylendiği andaki karelerde bulma.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

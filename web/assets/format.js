@@ -88,11 +88,11 @@ export const relations = { on: "Üstünde", under: "Altında", next_to: "Yanınd
 export function imageAllowed(url) {
   return typeof url === "string" && (
     /^\/(?:items\/\d+\/references\/\d+\/image|sightings\/\d+\/evidence|observations\/\d+\/image)$/.test(url) ||
-    /^\/room-drafts\/[a-f0-9]{32}\/(?:photos\/[0-9]|suggestions\/[a-z]+-[1-3]\/image)$/.test(url));
+    /^\/room-drafts\/[a-f0-9]{32}\/(?:photos\/(?:[0-9]|1[0-9]|2[01])|suggestions\/(?:[a-z]+-[1-3]|note-(?:[1-9]|1[0-2]))\/image)$/.test(url));
 }
 
 export function visualProvider(status) {
-  return status?.setup_check_enabled ? status.vlm_provider : scanProvider(status);
+  return status?.setup_check_enabled || status?.setup_note_enabled ? status.vlm_provider : scanProvider(status);
 }
 
 function scanProvider(status) {

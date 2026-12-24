@@ -2,7 +2,6 @@
 
 import logging
 import math
-import uuid
 from collections import Counter, defaultdict
 from collections.abc import Generator
 from contextlib import ExitStack, closing, contextmanager
@@ -15,7 +14,7 @@ from sqlalchemy import func, select
 
 from ..config import get_settings
 from ..db import SessionLocal
-from ..drafts import MAX_VIDEO_FRAMES, Draft, DraftFiles, Photo, SimilarItem, Suggestion
+from ..drafts import MAX_VIDEO_FRAMES, Draft, DraftFiles, Suggestion, similar_items
 from ..gpulock import gpu_lock, unload_ollama_if_loaded
 from ..kesfet import dedupe_room_anchors
 from ..kinds import ANCHOR_KINDS, CHECK_LABELS, CHECK_SELECTS, DEFAULT_MIN_CONFIDENCE, ITEM_KINDS, Kind, renamed_kind
@@ -23,6 +22,8 @@ from ..media import mask_local_paths, open_media_image
 from ..models import Anchor, Item, ItemReference
 from ..spatial import SAME_OBJECT_IOU, Box, is_edge_clipped
 from ..textmatch import prompt_list
+from .notes import process_note
+from .speech import transcribe_sentences
 from .video import extract_keyframes, keyframe_options
 from .vision import (
     TV_STAND_PROMPTS, Detection, JobTimeoutException, Vision, detect_furniture, find_tv_stand, resize_for_inference,
@@ -109,18 +110,14 @@ def select_suggestions(
         if kind not in groups:
             continue
         frames = groups[kind]
-        words = set(prompt_list(kind.detector_prompt))
         item = kind in ITEM_KINDS
         if item:
-            similar = [
-                SimilarItem(id=item_id, name=name, reference_count=count)
-                for item_id, name, prompt, count in existing_items if words.intersection(prompt_list(prompt))
-            ]
+            similar = similar_items(kind.detector_prompt, existing_items)
             index = max(frames, key=lambda i: (min(len(frames[i]), MAX_ITEMS), frames[i][0].conf))
             chosen = frames[index][:MAX_ITEMS]
             seen_count, seen_photo_index = 1, None
         else:
-            if words & occupied:
+            if occupied.intersection(prompt_list(kind.detector_prompt)):
                 continue
             similar = []
             index = max(frames, key=lambda i: frames[i][0].conf)
@@ -175,28 +172,26 @@ def detect_photo(vision: Vision, path: Path) -> PhotoDetections:
         return PhotoDetections(image.width, image.height, detections)
 
 
-def _save_video_frames(files: DraftFiles, draft: Draft) -> Draft:
+def _save_video_frames(files: DraftFiles, draft: Draft) -> tuple[Draft, dict[float, int]]:
     """Karelerin hepsi hazır olana kadar taslakta hiçbirini yayımlama."""
     options = keyframe_options(get_settings(), limit=MAX_VIDEO_FRAMES)
     frames = extract_keyframes(files.file(draft.video), stream=True, **options)
     photos = []
+    key_times = {}
     with ExitStack() as rollback, ExitStack() as resources:
         if isinstance(frames, Generator):
             resources.callback(frames.close)  # Erken çıkışta FFmpeg'in geçici klasörünü de kaldır.
         for frame in islice(frames, max(0, options["max_frames"])):
             with closing(frame):
-                files.file("draft.json")  # Çıkarma sırasında iptal edildiyse klasörü yeniden oluşturma.
-                path = files.directory / f"{uuid.uuid4().hex}.jpg"
-                with path.open("xb") as out:
-                    rollback.callback(path.unlink, missing_ok=True)
-                    frame.save(out, "JPEG", quality=92)
-                photos.append(Photo(filename=path.name, width=frame.width, height=frame.height))
+                if "video_time" in frame.info:
+                    key_times[frame.info["video_time"]] = len(photos)
+                photos.append(files.save_frame(frame, rollback))
         if not photos:
             raise RuntimeError("Videodan okunabilir kare çıkarılamadı.")
         updated = draft.model_copy(update={"photos": photos})
         files.save(updated, update=True)
         rollback.pop_all()
-        return updated
+        return updated, key_times
 
 
 def _check_crop(image: Image.Image, box: Box) -> Image.Image:
@@ -285,8 +280,22 @@ def discover_room(draft_id: str) -> None:
     except FileNotFoundError:
         return  # Sırada beklerken iptal edildi.
     try:
+        key_times = {}
         if draft.video:
-            draft = _save_video_frames(files, draft)
+            draft, key_times = _save_video_frames(files, draft)
+            if draft.use_speech:
+                settings = get_settings()
+                try:
+                    if settings.setup_note_active:
+                        duration = settings.video_max_candidates / settings.video_sample_fps
+                        draft.speech = transcribe_sentences(files.file(draft.video), duration)
+                    else:
+                        draft.speech_failed = True
+                except JobTimeoutException:
+                    raise
+                except Exception as exc:
+                    draft.speech_failed = True
+                    log.warning("Videodaki konuşma çözülemedi (%s)", type(exc).__name__)
         with local_detector() as vision:
             photos = [detect_photo(vision, files.file(p.filename)) for p in draft.photos]
         with SessionLocal() as session:
@@ -300,6 +309,8 @@ def discover_room(draft_id: str) -> None:
         if get_settings().setup_check_active and draft.suggestions:
             _check_suggestions(files, draft)
             use_checked_names(draft.suggestions, anchors)
+        if draft.note or draft.speech:
+            process_note(files, draft, anchors, items, _check_crop, key_times)
         draft.status = "done"
     except JobTimeoutException:
         draft.status = "failed"

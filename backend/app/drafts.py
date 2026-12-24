@@ -5,7 +5,7 @@ import os
 import re
 import shutil
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
@@ -13,12 +13,28 @@ from typing import Literal
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError, model_validator
 
 from .media import mask_local_paths, resolve_media_path
+from .textmatch import prompt_list
 
 log = logging.getLogger(__name__)
 LIFETIME = timedelta(hours=24)
 STALL_AFTER = timedelta(minutes=30)
 DRAFT_ID = re.compile(r"[0-9a-f]{32}")
-MAX_VIDEO_FRAMES = 10  # Arayüz önizleme yolunda tek basamaklı kare numarası kabul eder.
+MAX_VIDEO_FRAMES = 10
+MAX_NOTE_OBJECTS = 12
+MAX_SENTENCES = 60
+MAX_SENTENCE_LENGTH = 300
+
+
+class Sentence(BaseModel):
+    start: float = Field(ge=0, allow_inf_nan=False)
+    end: float = Field(ge=0, allow_inf_nan=False)
+    text: str = Field(min_length=1, max_length=MAX_SENTENCE_LENGTH)
+
+    @model_validator(mode="after")
+    def check_time(self):
+        if self.end < self.start:
+            raise ValueError("Cümle bitişi başlangıçtan önce olamaz.")
+        return self
 
 
 class Photo(BaseModel):
@@ -33,6 +49,14 @@ class SimilarItem(BaseModel):
     reference_count: int
 
 
+def similar_items(detector_prompt: str, existing_items: tuple[tuple[int, str, str, int], ...]) -> list[SimilarItem]:
+    words = set(prompt_list(detector_prompt))
+    return [
+        SimilarItem(id=item_id, name=name, reference_count=count)
+        for item_id, name, prompt, count in existing_items if words.intersection(prompt_list(prompt))
+    ]
+
+
 class Suggestion(BaseModel):
     key: str
     category: Literal["anchor", "item"]
@@ -44,6 +68,7 @@ class Suggestion(BaseModel):
     bbox: tuple[float, float, float, float]
     confidence: float
     selected: bool
+    note: Literal["mine", "other", "skip"] | None = None
     check: Literal["ok", "doubt"] | None = None
     check_object: str | None = Field(default=None, max_length=40)
     renamed_from: str | None = None  # denetim türü düzelttiyse dedektörün verdiği ad
@@ -67,14 +92,24 @@ class Draft(BaseModel):
     created_at: AwareDatetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     room_id: int | None = None
     room_name: str | None = None
+    note: str | None = Field(default=None, max_length=500)
+    note_missing: list[str] = Field(default_factory=list)
+    note_failed: bool = False
+    use_speech: bool = False
+    speech: list[Sentence] = Field(default_factory=list, max_length=MAX_SENTENCES)
+    speech_failed: bool = False
     status: Literal["queued", "processing", "done", "failed"] = "queued"
     video: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}\.(mp4|mov|webm|mkv|avi|m4v)$")
-    photos: list[Photo] = Field(default_factory=list, max_length=MAX_VIDEO_FRAMES)
+    photos: list[Photo] = Field(default_factory=list, max_length=MAX_VIDEO_FRAMES + MAX_NOTE_OBJECTS)
     suggestions: list[Suggestion] = Field(default_factory=list)
     error: str | None = None
 
     @model_validator(mode="after")
     def check_photos(self):
+        if self.use_speech and not self.video:
+            raise ValueError("Konuşma için video gerekli.")
+        if not self.use_speech and len(self.photos) > MAX_VIDEO_FRAMES:
+            raise ValueError("Çok fazla anahtar kare.")
         if self.video is None and not 1 <= len(self.photos) <= 3:
             raise ValueError("Fotoğraf taslağında 1–3 fotoğraf olmalı.")
         if self.video and self.status == "done" and not self.photos:
@@ -125,11 +160,22 @@ class DraftFiles:
         finally:
             temp.unlink(missing_ok=True)
 
+    def save_frame(self, frame, rollback: ExitStack) -> Photo:
+        self.file("draft.json")  # İptal edilen taslak için dosya oluşturma.
+        path = self.directory / f"{uuid.uuid4().hex}.jpg"
+        with path.open("xb") as out:
+            rollback.callback(path.unlink, missing_ok=True)
+            frame.save(out, "JPEG", quality=92)
+        return Photo(filename=path.name, width=frame.width, height=frame.height)
+
     def public(self, draft: Draft) -> dict:
         prefix = f"/room-drafts/{self.id}"
         active = draft.status in ("queued", "processing")
         return {
             "id": self.id, "room_id": draft.room_id, "room_name": draft.room_name,
+            "note": draft.note, "note_missing": draft.note_missing, "note_failed": draft.note_failed,
+            "use_speech": draft.use_speech, "speech": [s.model_dump() for s in draft.speech],
+            "speech_failed": draft.speech_failed,
             "status": draft.status, "created_at": draft.created_at, "video": draft.video is not None,
             "stalled": active and datetime.now(timezone.utc) - draft.created_at > STALL_AFTER,
             "error": mask_local_paths(draft.error, self.root) if draft.error else None,

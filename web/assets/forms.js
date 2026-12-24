@@ -23,6 +23,46 @@ export function nameInput(name, maxLength = 120) {
   return input("name", "", { required: true, maxLength, value: name ?? "" });
 }
 
+export function setupNote(ctx, scan = false) {
+  const control = Object.assign(el("textarea"), {
+    name: "note", rows: 3, maxLength: 500, value: "",
+    placeholder: "Bu benim masam, köşedeki arkadaşımın yatağı, masadaki siyah saat benim",
+  });
+  const row = field("Not (isteğe bağlı)", control, true);
+  const speech = input("use_speech", "", { type: "checkbox", checked: false, autocomplete: "off" });
+  const option = el("label", "pick", speech, "Videodaki konuşmamı kullan");
+  const tip = hint("");
+  let video = false;
+  function updateSpeech() {
+    option.hidden = tip.hidden = speech.disabled = control.disabled || !video;
+    if (speech.disabled) speech.checked = false;
+    tip.textContent = speech.disabled ? "" : "Eşyayı gösterirken adını söyle, cümleler arasında kısa bir ara ver. " +
+      "Ses bu bilgisayarda yazıya dökülür. Konuşmanın yazısı ve o anki kareler buluta gider. " +
+      "Arkadaki konuşmalar da yazıya dökülebilir.";
+  }
+  row.append(ctx.notice(s => {
+    row.hidden = control.disabled = !s?.setup_note_enabled;
+    updateSpeech();
+    if (row.hidden) return "";
+    const check = !s.setup_check_enabled ? "" : s.item_vlm_enabled
+      ? " Denetim için öneri kesitleri ve türleri ayrı eşya hizmetine, hata olursa ana hizmete gider."
+      : " Denetim için öneri kesitleri ve türleri de ana hizmete gider.";
+    return "Not yazarsan onaydan önce notun, küçültülmüş tam kareler ve yakın kesitler ana bulut hizmetine gider." +
+      check + " Video dosyan bu bilgisayarda kalır.";
+  }));
+  if (scan) row.append(hint("Not yazarsan önce önerileri onaylarsın, sonra oda taranır."));
+  row.append(option, tip);
+  return {
+    row, read: () => control.disabled ? "" : control.value.trim(),
+    selectVideo(selected) {
+      video = selected;
+      speech.checked = false;
+      updateSpeech();
+    },
+    useSpeech: () => !speech.disabled && speech.checked,
+  };
+}
+
 const whereInput = () => input("where", "Çalışma masasının üstünde");
 export const locationInput = (control = whereInput()) => field("Konum cümlesi (isteğe bağlı)", control, true);
 export const photoInput = required => input("image", "", { type: "file", accept: photos, required });

@@ -545,6 +545,7 @@ def test_status_counts_and_defaults(home, client, db_session, redis_up):
         "video_max_seconds": 30,
         "llm_provider": "ollama", "vlm_provider": "ollama", "vlm_enabled": True, "vlm_missing_items_enabled": False,
         "vlm_reference_search_enabled": False, "item_vlm_enabled": False, "setup_check_enabled": False,
+        "setup_note_enabled": False,
         "notebook_specialist_enabled": False, "video_delete_raw_after_process": False, "media_bytes": 0,
     }
     redis_up.close.assert_called_once_with()
@@ -567,14 +568,15 @@ def test_reference_search_status(client, redis_down, monkeypatch, provider, enab
 @pytest.mark.parametrize("provider, enabled, active", [
     ("ollama", True, False), ("openai_compat", False, False), ("openai_compat", True, True),
 ])
-def test_setup_check_status(client, redis_down, monkeypatch, provider, enabled, active):
-    monkeypatch.setenv("SETUP_CHECK_ENABLED", str(enabled))
+@pytest.mark.parametrize("flag", ["setup_check_enabled", "setup_note_enabled"])
+def test_setup_status(client, redis_down, monkeypatch, provider, enabled, active, flag):
+    monkeypatch.setenv(flag.upper(), str(enabled))
     monkeypatch.setenv("VLM_PROVIDER", provider)
     monkeypatch.setenv("VLM_ENABLED", "false")
     monkeypatch.setenv("VLM_BUDGET_SECONDS", "0")
     monkeypatch.setenv("CLOUD_API_KEY", "örnek")
     get_settings.cache_clear()
-    assert client.get("/status").json()["setup_check_enabled"] is active
+    assert client.get("/status").json()[flag] is active
 
 
 def test_status_on_empty_database(client, redis_down):

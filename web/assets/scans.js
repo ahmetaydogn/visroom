@@ -1,9 +1,10 @@
-import { message, photos, poll, roomCatalog, scanUpload, videos } from "./api.js";
+import { mediaKind, message, photos, poll, roomCatalog, scanUpload, videos } from "./api.js";
 import {
   button, editor, el, field, group, hint, input, link, previewImage, section, status, wait, whileDisabled,
 } from "./dom.js";
 import { scanLabel, sources, time, uploadLimits } from "./format.js";
 import { mediaDrawing } from "./drawings.js";
+import { setupNote } from "./forms.js";
 
 export const active = obs => !obs.stalled && ["queued", "processing"].includes(obs.status);
 export function stateLabel(obs) {
@@ -35,6 +36,7 @@ export function scanRooms(rooms) {
 
 function uploader(ctx, rooms) {
   const room = scanRooms(rooms);
+  const note = setupNote(ctx, true);
   const file = input("media", "", { type: "file", accept: photos + "," + videos });
   const drop = field("Fotoğraf veya videoyu buraya bırak ya da dosya seç", file, true);
   drop.classList.add("drop");
@@ -52,20 +54,29 @@ function uploader(ctx, rooms) {
     const files = event.dataTransfer.files;
     if (files.length !== 1) {
       file.value = "";
+      note.selectVideo(false);
       output.textContent = "Her seferinde tek bir dosya bırak.";
       return;
     }
     file.files = files;
-    output.textContent = "";
+    file.onchange();
   };
-  file.onchange = () => { output.textContent = ""; };
-  return editor(room.label, [room.fieldset, drop, ctx.privacy(true)], async progress => {
-    const [path, body] = scanUpload(file.files[0], ctx.status, room.selected());
+  file.onchange = () => {
+    output.textContent = "";
+    try {
+      note.selectVideo(!!file.files.length && mediaKind(file.files[0], "media") === "video");
+    } catch (error) {
+      note.selectVideo(false);
+      output.textContent = message(error);
+    }
+  };
+  return editor(room.label, [room.fieldset, drop, note.row, ctx.privacy(true)], async progress => {
+    const [path, body] = scanUpload(file.files[0], ctx.status, room.selected(), note.read(), note.useSpeech());
     progress.textContent = "Dosyan yükleniyor…";
     try {
       const obs = await ctx.api(path, body);
       ctx.selectRoom(obs.room_id);
-      ctx.go(`#/tara/${obs.id}`);
+      ctx.go(path === "/room-drafts" ? `#/odalar/kur/${obs.id}` : `#/tara/${obs.id}`);
     } finally {
       progress.textContent = "";
     }

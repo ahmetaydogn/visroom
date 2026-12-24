@@ -353,12 +353,45 @@ def test_draft_photo_limits_and_video_filenames():
         assert drafts.Draft(video=name).photos == []
         assert len(drafts.Draft(video=name, photos=[photo] * 10, status="done").photos) == 10
     name = "b" * 32 + ".mp4"
+    sentence = dict(start=0, end=1, text="a" * 300)
+    assert len(drafts.Draft(video=name, use_speech=True, speech=[sentence] * 60, photos=[photo] * 22).photos) == 22
     for fields in [
+        {"video": name, "use_speech": True, "photos": [photo] * 23},
+        {"video": name, "use_speech": True, "speech": [sentence] * 61},
+        {"video": name, "use_speech": True, "speech": [dict(sentence, text="a" * 301)]},
         {"photos": []}, {"photos": [photo] * 4}, {"video": name, "photos": [photo] * 11},
         {"video": name, "status": "done"}, {"video": "../" + name}, {"video": "b" * 32 + ".jpg"},
     ]:
         with pytest.raises(ValueError):
             drafts.Draft(**fields)
+
+
+def test_speech_requires_video_and_active_notes_and_allows_preview_21(api):
+    settings = get_settings()
+    clip = {"video": ("oda.mp4", VIDEO_BYTES, "video/mp4")}
+    data = {"use_speech": "true"}
+    assert api.client.post("/room-drafts", data=data, files=clip).status_code == 422
+    settings.setup_note_enabled = True
+    assert upload(api, data=data).status_code == 422
+    settings.vlm_provider = "ollama"
+    assert api.client.post("/room-drafts", data=data, files=clip).status_code == 422
+    api.queue.enqueue.assert_not_called()
+    settings.vlm_provider = "openai_compat"
+    body = api.client.post("/room-drafts", data=data, files=clip).json()
+    assert body["use_speech"] and not body["speech"] and not body["speech_failed"]
+    files = drafts.DraftFiles(api.root, body["id"])
+    draft = files.load()
+    name = "f" * 32 + ".jpg"
+    (files.directory / name).write_bytes(jpeg())
+    draft.photos = [drafts.Photo(filename=name, width=1600, height=1200)] * 22
+    draft.speech = [drafts.Sentence(start=1.5, end=3, text="Masam.")]
+    files.save(draft, update=True)
+    path = "/room-drafts/" + files.id
+    body = api.client.get(path).json()
+    assert body["speech"] == [{"start": 1.5, "end": 3, "text": "Masam."}]
+    assert api.client.get(path + "/photos/21").status_code == 200
+    assert api.client.get(path + "/photos/22").status_code == 404
+    no_rows(api)
 
 
 def test_video_draft_invalid_uploads_and_queue_error(api):
@@ -483,6 +516,68 @@ def test_lifecycle_local_only_original_scale_and_exif(api):
     assert not list((api.root / "setup").iterdir())
 
 
+def test_setup_note_requires_active_cloud_and_is_normalized_before_limit(api):
+    settings = get_settings()
+    assert not settings.setup_note_enabled
+    assert upload(api, data={"note": "Masam"}).status_code == 422
+    settings.setup_note_enabled = True
+    settings.vlm_provider = "ollama"
+    assert upload(api, data={"note": "Masam"}).status_code == 422
+    settings.vlm_provider = "openai_compat"
+    assert upload(api, data={"note": "a" * 501}).status_code == 422
+    api.queue.enqueue.assert_not_called()
+    assert not (api.root / "setup").exists()
+    draft = upload(api, data={"note": "  \tBenim  \n " + "ş" * 494}).json()
+    assert draft["note"] == "Benim " + "ş" * 494
+    assert draft["note_missing"] == [] and not draft["note_failed"]
+    assert api.client.get("/room-drafts/" + draft["id"]).json()["note"] == draft["note"]
+    settings.setup_note_enabled = False
+    assert upload(api, data={"note": "  \t\n "}).json()["note"] is None
+    no_rows(api)
+
+
+def test_missed_item_from_note_becomes_reference_only_on_confirmation(api, monkeypatch):
+    get_settings().setup_note_enabled = True
+    chat = Mock(side_effect=[
+        json.dumps([{"name": "Saatim", "phrase": "siyah saat", "look": "black watch", "type": "watch",
+                     "owner": "user", "furniture": False, "track": True, "search": ["watch"]}]),
+        '{"visible":true,"photo":1,"bbox_2d":[500,500,600,600],"boxes":[]}',
+        '{"bbox_2d":[250,250,750,750]}',
+    ])
+    monkeypatch.setattr(cloud_ai, "chat_completion", chat)
+    path = ready(api, data={"note": "siyah saat benim"})
+    draft = api.client.get(path).json()
+    watch, = [row for row in draft["suggestions"] if row["note"] == "mine"]
+    assert watch["selected"] and watch["bbox"] == [792, 582, 968, 738]
+    assert api.client.get(watch["image_url"]).status_code == 200
+    no_rows(api)
+    body = request_body() | {"items": [{"key": watch["key"], "name": "Siyah saatim"}], "scan": False}
+    response = api.client.post(path + "/confirm", json=body)
+    assert response.json()["reference_ids"] == [1]
+    item = api.db.get(Item, 1)
+    assert (item.name, item.detector_prompt) == ("Siyah saatim", "wristwatch")
+    with Image.open(api.db.get(ItemReference, 1).image_path) as crop:
+        assert crop.size == (218, 194)
+    assert api.db.scalar(select(Observation)) is None
+
+
+def test_existing_room_can_scan_without_suggestions_after_note_failure(api, monkeypatch):
+    settings = get_settings()
+    settings.setup_note_enabled = True
+    api.db.add(Room(name="Salon"))
+    api.db.commit()
+    api.vision.detect.return_value = []
+    monkeypatch.setattr(cloud_ai, "chat_completion", Mock(return_value="[]"))
+    path = ready(api, data={"room_id": 1, "note": "Saat benim"})
+    draft = api.client.get(path).json()
+    assert draft["note_failed"] and draft["suggestions"] == []
+    assert api.db.scalar(select(Observation)) is None
+    response = api.client.post(path + "/confirm", json={"room_id": 1, "scan": True})
+    assert response.json() == {"room_id": 1, "anchor_ids": [], "item_ids": [],
+                               "reference_ids": [], "observation_ids": [1]}
+    assert api.db.get(Observation, 1).room_id == 1
+
+
 def test_existing_room_scan_off(api):
     api.db.add_all([Room(name="Salon"), Item(name="Termos", detector_prompt="thermos")])
     api.db.flush()
@@ -510,15 +605,19 @@ def test_old_draft_keeps_name_confirmation_without_guessing_item_ids(api):
     path = ready(api)
     files = drafts.DraftFiles(api.root, path.split("/")[-1])
     data = files.load().model_dump(mode="json")
-    del data["video"]
+    del data["video"], data["note"], data["note_missing"], data["note_failed"]
+    del data["use_speech"], data["speech"], data["speech_failed"]
     for s in data["suggestions"]:
-        del s["matched_prompt"], s["seen_photo_index"]
+        del s["matched_prompt"], s["seen_photo_index"], s["note"]
         s["similar_items"] = [item["name"] for item in s["similar_items"]]
     data["suggestions"][0]["seen_count"] = 2
     files.file("draft.json").write_text(json.dumps(data), encoding="utf-8")
     old = api.client.get(path).json()
     assert old["video"] is False
+    assert old["note"] is None and not old["note_missing"] and not old["note_failed"]
+    assert not old["use_speech"] and not old["speech"] and not old["speech_failed"]
     suggestions = old["suggestions"]
+    assert all(s["note"] is None for s in suggestions)
     assert suggestions[0]["seen_count"] == 1
     assert not suggestions[1]["similar_items"] and not suggestions[1]["selected"]
     bad = request_body() | {"items": [{"key": "bottle-1", "item_id": 1}]}

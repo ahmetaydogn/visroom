@@ -19,7 +19,7 @@ import { resultText, scan } from "../../web/assets/scan.js";
 import {
   boxGeometry, placeBadges, selectionBody, selectionLabel, setup, setupRoute, validateSetupFiles,
 } from "../../web/assets/setup.js";
-import { front } from "../../web/assets/drawings.js";
+import { front, objectDrawing } from "../../web/assets/drawings.js";
 import { sendVoice } from "../../web/assets/voice.js";
 import { followScans, preserveRoom } from "../../web/assets/home.js";
 import { lastPlace, mergeForm } from "../../web/assets/item.js";
@@ -372,12 +372,13 @@ test("Oda taslağı adresi ve yerel fotoğraf yolları sıkı denetlenir", () =>
   for (const bad of ["/" + id + "a", "/../x", "/" + "z".repeat(32), "?room_id=-1", "?room_id=1e6"]) {
     assert.equal(setupRoute("#/odalar/kur" + bad), null);
   }
-  for (const suffix of ["/photos/0", "/photos/2", "/photos/3", "/photos/9", "/suggestions/tvstand-1/image"]) {
+  for (const suffix of ["/photos/0", "/photos/2", "/photos/3", "/photos/9", "/photos/10", "/photos/19",
+    "/photos/20", "/photos/21", "/suggestions/tvstand-1/image"]) {
     assert.equal(imageAllowed(base + suffix), true);
     assert.equal(imageAllowed("/" + base + suffix), false);
     assert.equal(imageAllowed(base + suffix + "?x"), false);
   }
-  for (const suffix of ["/photos/10", "/photos/00", "/photos/-1", "/photos/../0", "/suggestions/../image",
+  for (const suffix of ["/photos/22", "/photos/100", "/photos/00", "/photos/-1", "/photos/../0", "/suggestions/../image",
     "/suggestions/book-4/image"]) {
     assert.equal(imageAllowed(base + suffix), false);
   }
@@ -493,6 +494,219 @@ test("Kurulum ve Tara aynı süreyi gösterir, bırakılan video önizlemesiz ve
   assert.equal(body.get("room_name"), "Salon");
   assert.equal(await body.get("video").text(), "12345");
   assert.equal(calls[1], "#/odalar/kur/abc");
+});
+
+test("Kurulum ve Tara notu yalnızca özellik açıkken gönderir, boş not taramayı değiştirmez", async t => {
+  const Element = stubDom(t);
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const calls = [];
+  const status = { max_upload_bytes: 5, video_max_upload_bytes: 5, video_max_seconds: 30,
+    vlm_enabled: false, vlm_missing_items_enabled: false, vlm_provider: "openai_compat", item_vlm_enabled: true };
+  const photo = new File(["123"], "oda.jpg");
+  const video = new File(["123"], "oda.mp4");
+  for (const view of [setup, scans]) {
+    const updates = [];
+    status.setup_note_enabled = false;
+    const page = new Element("main");
+    await view({ id: { roomId: 7 }, signal: controller.signal, page, title: new Element("h1"), status,
+      notice(format) {
+        const node = new Element("p");
+        const update = () => { node.textContent = format(status); };
+        updates.push(update);
+        update();
+        return node;
+      },
+      privacy: () => "", go: path => calls.push(path), selectRoom() {},
+      api: async (path, body) => {
+        if (!body) return path === "/rooms" ? [{ id: 7, name: "Salon" }] : [];
+        calls.push([path, body]);
+        return { id: "abc", room_id: 7 };
+      },
+    });
+    const find = fn => tree(page).find(fn);
+    const field = find(n => n.name === "note");
+    assert.ok(field.disabled && field.parentNode.hidden);
+    assert.doesNotMatch(page.textContent, /küçültülmüş tam kareler/);
+    status.setup_note_enabled = status.setup_check_enabled = true;
+    updates.forEach(update => update());
+    assert.equal(visualProvider(status), "openai_compat");
+    assert.equal(field.tag, "textarea");
+    assert.equal(field.maxLength, 500);
+    assert.equal(field.placeholder, "Bu benim masam, köşedeki arkadaşımın yatağı, masadaki siyah saat benim");
+    assert.ok(!field.disabled && !field.parentNode.hidden);
+    assert.match(field.parentNode.textContent, /Not \(isteğe bağlı\).*küçültülmüş tam kareler.*ana bulut hizmetine.*eşya hizmetine/);
+    const form = find(n => n.tag === "form");
+    form.elements = [];
+    const picker = find(n => n.type === "file");
+    picker.files = [view === scans ? photo : video];
+    picker.onchange();
+    if (view === scans) {
+      assert.match(page.textContent, /Not yazarsan önce önerileri onaylarsın, sonra oda taranır\./);
+      field.value = "  \n ";
+      await form.onsubmit({ preventDefault() {} });
+      const [[path, body], route] = calls.splice(0);
+      assert.equal(path, "/observations");
+      assert.deepEqual([...body.keys()], ["room_id", "image"]);
+      assert.equal(route, "#/tara/abc");
+      const [videoPath, clip] = scanUpload(video, status, 7, "not");
+      assert.equal(videoPath, "/room-drafts");
+      assert.equal(clip.get("video").name, "oda.mp4");
+    }
+    field.value = "  Saat benim  ";
+    await form.onsubmit({ preventDefault() {} });
+    const [[path, body], route] = calls.splice(0);
+    assert.equal(path, "/room-drafts");
+    assert.equal(body.get("room_id"), "7");
+    assert.equal(body.get("note"), "Saat benim");
+    assert.equal(body.get(view === scans ? "images" : "video").name, picker.files[0].name);
+    assert.equal(route, "#/odalar/kur/abc");
+  }
+});
+
+test("Kurulum ve Tara konuşma iznini her video seçimi ve ziyarette yeniden alır", async t => {
+  const Element = stubDom(t);
+  const video = new File(["123"], "oda.MOV");
+  const photo = new File(["123"], "oda.jpg");
+  const status = { max_upload_bytes: 5, video_max_upload_bytes: 5, video_max_seconds: 30, setup_note_enabled: true };
+  assert.equal(scanUpload(photo, status, 7, "", true)[0], "/observations");
+  assert.equal(scanUpload(video, status, 7)[0], "/observations/video");
+  for (const view of [setup, scans]) {
+    const page = new Element("main"), calls = [], updates = [];
+    await view({ id: { roomId: 7 }, page, title: new Element("h1"), signal: new AbortController().signal, status,
+      notice(format) {
+        const node = new Element("p");
+        const update = () => { node.textContent = format(status); };
+        updates.push(update);
+        update();
+        return node;
+      },
+      privacy: () => "", go: path => calls.push(path), selectRoom() {},
+      api: async (path, body) => {
+        if (!body) return path === "/rooms" ? [{ id: 7, name: "Salon" }] : [];
+        calls.push([path, body]);
+        return { id: "abc", room_id: 7 };
+      },
+    });
+    const find = fn => tree(page).find(fn);
+    const box = find(n => n.name === "use_speech");
+    const picker = find(n => n.type === "file");
+    const drop = file => picker.parentNode.ondrop({ preventDefault() {}, dataTransfer: { files: [file] } });
+    assert.ok(box.disabled && box.parentNode.hidden && !box.checked);
+    drop(video);
+    assert.ok(!box.disabled && !box.parentNode.hidden && !box.checked && box.autocomplete === "off");
+    assert.match(page.textContent, /Videodaki konuşmamı kullan.*Eşyayı gösterirken.*Arkadaki konuşmalar da yazıya dökülebilir\./);
+    box.checked = true;
+    if (view === setup) find(n => n.tag === "button" && n.textContent === "Çıkar").onclick();
+    else drop(photo);
+    assert.ok(box.disabled && !box.checked);
+    picker.files = [video];
+    picker.onchange();
+    assert.ok(!box.checked && !box.disabled);
+    box.checked = true;
+    updates.forEach(update => update());
+    const form = find(n => n.tag === "form");
+    form.elements = [];
+    await form.onsubmit({ preventDefault() {} });
+    const [[path, body], route] = calls;
+    assert.equal(path, "/room-drafts");
+    assert.equal(route, "#/odalar/kur/abc");
+    assert.equal(body.get("use_speech"), "true");
+    assert.ok(!body.has("note"));
+    assert.equal(body.get("video").name, video.name);
+    status.setup_note_enabled = false;
+    updates.forEach(update => update());
+    assert.ok(box.disabled && box.parentNode.hidden && !box.checked);
+    status.setup_note_enabled = true;
+  }
+});
+
+test("Konuşma listesi saniyeleri ve metni güvenle gösterir, sessiz video ile hatayı ayırır", async t => {
+  const Element = stubDom(t);
+  const old = globalThis.history;
+  globalThis.history = { replaceState() {} };
+  t.after(() => { if (old) globalThis.history = old; else delete globalThis.history; });
+  const id = "f".repeat(32);
+  for (const [speech, failed, expected] of [
+    [[{ start: 2.5, end: 3.9, text: "<Masam>" }], false, "3. sn · <Masam>"],
+    [[], false, "Videoda anlaşılır bir konuşma bulamadım."],
+    [[], true, "Konuşmanı yazıya dökemedim."],
+  ]) {
+    const page = new Element("main");
+    const draft = { id, room_id: 7, room_name: "Salon", video: true, use_speech: true, speech,
+      speech_failed: failed, photos: [], suggestions: [], status: "done" };
+    await setup({ id: { draftId: id }, page, title: new Element("h1"), signal: new AbortController().signal,
+      api: async path => path.endsWith("/anchors") ? [] : draft, privacy: () => new Element("p") });
+    const details = tree(page).find(n => n.tag === "details");
+    assert.equal(details.textContent, "Duyduklarım" + expected);
+    assert.equal(details.open, !speech.length);
+    assert.match(page.textContent, /Yalnızca tara/);
+  }
+});
+
+test("Notlu taslakta öneri bulunmasa da mevcut oda tek başına taranabilir", async t => {
+  const Element = stubDom(t);
+  const old = globalThis.history;
+  globalThis.history = { replaceState() {} };
+  t.after(() => { if (old) globalThis.history = old; else delete globalThis.history; });
+  const id = "c".repeat(32), page = new Element("main"), calls = [];
+  const draft = { id, room_id: 7, room_name: "Salon", note: "<saat>", note_failed: true,
+    photos: [], suggestions: [], status: "done" };
+  await setup({ id: { draftId: id }, page, title: new Element("h1"), signal: new AbortController().signal,
+    api: async (path, body) => {
+      if (!body) return path.endsWith("/anchors") ? [] : draft;
+      calls.push([path, body]);
+      return { room_id: 7 };
+    }, privacy: () => new Element("p"), selectRoom() {}, go() {} });
+  assert.match(page.textContent, /<saat>.*Notunu işleyemedim\. Önerileri elle düzenleyebilirsin\./);
+  const form = tree(page).find(n => n.tag === "form");
+  form.elements = [];
+  const scan = tree(form).find(n => n.name === "scan");
+  const submitter = tree(form).find(n => n.className === "primary");
+  assert.ok(scan.checked);
+  assert.equal(submitter.textContent, "Yalnızca tara");
+  await form.onsubmit({ preventDefault() {}, submitter });
+  assert.deepEqual(calls, [["/room-drafts/" + id + "/confirm", { room_id: 7, anchors: [], items: [], scan: true }]]);
+});
+
+test("Notlu öneriler grup başında görünür, genel eşya çizimi ve eksikler gösterilir", async t => {
+  const Element = stubDom(t);
+  const controller = new AbortController();
+  const old = { history: globalThis.history, ResizeObserver: globalThis.ResizeObserver };
+  globalThis.history = { replaceState() {} };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  t.after(() => {
+    controller.abort();
+    for (const [key, value] of Object.entries(old)) {
+      if (value === undefined) delete globalThis[key];
+      else globalThis[key] = value;
+    }
+  });
+  const id = "e".repeat(32), page = new Element("main");
+  const base = "/room-drafts/" + id;
+  const draft = { id, room_name: "Salon", note: "Benim masam", note_missing: ["Kalem", "Kitap"], status: "done",
+    photos: [{ width: 500, height: 500, preview_url: base + "/photos/0" }],
+    suggestions: [
+      ["anchor", "chair", "Sandalye"], ["item", "cup", "Bardak"], ["anchor", "desk", "Masam", "mine"],
+      ["item", "other", "Lamba", "other"], ["item", "watch", "Saat", "skip"],
+    ].map(([category, type, name, note], i) => ({
+      category, type, name, note, detector_prompt: type, selected: note === "mine", similar_items: [],
+      key: "note-" + (i + 1), bbox: [5, 5, 10, 20], photo_index: 0,
+      image_url: base + "/suggestions/note-" + (i + 1) + "/image",
+    })),
+  };
+  await setup({ id: { draftId: id }, page, title: new Element("h1"), signal: controller.signal,
+    api: async () => draft, privacy: () => new Element("p") });
+  const rows = tree(page).filter(n => n.className?.startsWith("proposal-row "));
+  assert.deepEqual(rows.map(row => tree(row).find(n => n.type === "checkbox").name),
+    ["select-note-3", "select-note-1", "select-note-4", "select-note-5", "select-note-2"]);
+  assert.match(page.textContent, /Benim masam.*Notunda geçen ama ekleyemediklerim: Kalem, Kitap\..*ikinci mobilyayı.*Mobilyalar/);
+  assert.match(rows[0].textContent, /Notundan eklendi\./);
+  assert.match(rows[2].textContent, /Notunda başkasının olduğunu yazdın\./);
+  assert.match(rows[3].textContent, /Notunda eklenmesini istemedin\./);
+  assert.equal(objectDrawing("other", "ışık").textContent, "I");
+  assert.ok(imageAllowed(base + "/suggestions/note-12/image"));
+  assert.ok(!imageAllowed(base + "/suggestions/note-13/image"));
 });
 
 test("Onayda yalnız seçilen anahtarlar, adlar ve kitaplık rafı gönderilir", () => {

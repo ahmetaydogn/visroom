@@ -1,8 +1,8 @@
 import { checkFile, Feedback, mediaKind, message, photos, poll, videos } from "./api.js";
 import {
-  button, editor, el, field, group, hint, input, link, previewImage, select, status, wait, whileDisabled,
+  button, editor, el, field, fold, group, hint, input, link, previewImage, select, status, wait, whileDisabled,
 } from "./dom.js";
-import { nameInput } from "./forms.js";
+import { nameInput, setupNote } from "./forms.js";
 import { bytes, uploadLimits } from "./format.js";
 import { mediaDrawing, svg } from "./drawings.js";
 import { drawSetup } from "./scene.js";
@@ -43,7 +43,8 @@ export function validateSetupFiles(files, status) {
 
 function setupPrivacy(status) {
   if (!status) return "Öneri denetimi ayarı bekleniyor.";
-  if (!status.setup_check_enabled) return "Mobilya ve eşyalar bu bilgisayarda bulunur. " + confirmation;
+  if (!status.setup_check_enabled) return (status.setup_note_enabled ? "Yazılı veya sözlü not kullanmazsan mobilya" : "Mobilya") +
+    " ve eşyalar bu bilgisayarda bulunur. " + confirmation;
   const service = status.item_vlm_enabled
     ? "ayrı bir bulut hizmetine gönderilir. Hata olursa aynı kesit ana bulut hizmetine gider."
     : "bulut hizmetine gönderilir.";
@@ -53,6 +54,7 @@ function setupPrivacy(status) {
 
 function uploader(ctx, room) {
   const name = nameInput(room?.name);
+  const note = setupNote(ctx);
   name.readOnly = !!room;
   const picker = input("images", "", { type: "file", accept: photos + "," + videos, multiple: true });
   const drop = field("1–3 fotoğraf veya bir video seç ya da buraya bırak", picker, true);
@@ -79,6 +81,7 @@ function uploader(ctx, room) {
       const remove = button("Çıkar", () => {
         if (url) URL.revokeObjectURL(url);
         selected.delete(file);
+        note.selectVideo(false);
         tile.remove();
         info.textContent = selected.size ? `${selected.size} fotoğraf seçildi.` : "Seçim kaldırıldı.";
         picker.focus();
@@ -97,6 +100,7 @@ function uploader(ctx, room) {
       tile.append(remove);
       previews.append(tile);
     }
+    note.selectVideo(video);
     info.textContent = video ? "Bir video seçildi." : `${selected.size} fotoğraf seçildi.`;
   }
   picker.onchange = () => {
@@ -113,11 +117,14 @@ function uploader(ctx, room) {
     drop.classList.remove("hover");
     add([...event.dataTransfer.files]);
   };
-  return editor("Önerileri bul", [field("Oda adı", name, true), drop, ctx.notice(setupPrivacy)], async output => {
+  return editor("Önerileri bul", [field("Oda adı", name, true), drop, note.row, ctx.notice(setupPrivacy)], async output => {
     if (!name.value.trim()) throw new Feedback("Odaya bir ad ver.", "name");
     const key = validateSetupFiles([...selected.keys()], ctx.status);
     const body = new FormData();
     body.append(room ? "room_id" : "room_name", room?.id ?? name.value.trim());
+    const text = note.read();
+    if (text) body.append("note", text);
+    if (key === "video" && note.useSpeech()) body.append("use_speech", "true");
     for (const file of selected.keys()) body.append(key, file);
     output.textContent = key === "video" ? "Video yükleniyor…" : "Fotoğraflar yükleniyor…";
     const draft = await ctx.api("/room-drafts", body);
@@ -290,6 +297,10 @@ function choice(s, number, mark, saved, video) {
     fields.append(field(title, target), count);
   }
   fields.append(nameField);
+  if (s.note === "mine") fields.append(hint("Notundan eklendi."));
+  if (s.note === "other") fields.append(hint(s.category === "item"
+    ? "Notunda başkasının olduğunu yazdın." : "Notunda başkasının olduğunu yazdın. Konum tariflerinde kullanılabilir."));
+  if (s.note === "skip") fields.append(hint("Notunda eklenmesini istemedin."));
   if (s.check === "doubt") fields.append(hint(`Denetim: Bu, ${s.name} olmayabilir. Fotoğrafa bak.`));
   if (s.renamed_from) fields.append(hint(`Denetim: ${s.renamed_from} değil, ${s.name} gibi görünüyor. Fotoğrafa bak.`));
   const levels = input("shelf_levels", "İsteğe bağlı", { type: "number", min: 1, value: saved?.levels ?? "" });
@@ -327,9 +338,9 @@ function review(ctx, draft, existing, cancel) {
   const room = nameInput(saved?.room ?? draft.room_name);
   room.readOnly = !!draft.room_id;
   // Satırlar, kutu numaraları ve ilk görünen kare aynı sırayı kullansın.
-  const order = s => (s.category === "item" ? 2 : 0) + Number(s.check === "doubt");
+  const order = s => (s.category === "item" ? 4 : 0) + (s.note ? 0 : 2) + Number(s.check === "doubt");
   draft = { ...draft, suggestions: [...draft.suggestions].sort((a, b) => order(a) - order(b)) };
-  const { board, mark } = photoBoard(draft, ctx.signal);
+  const { board, mark } = draft.suggestions.length ? photoBoard(draft, ctx.signal) : {};
   const rows = draft.suggestions.map((s, i) => choice(s, i + 1, mark, saved?.choices?.[s.key], draft.video));
   const list = el("div", "proposal-list");
   for (const category of ["anchor", "item"]) {
@@ -345,10 +356,13 @@ function review(ctx, draft, existing, cancel) {
   const output = status();
   const submit = el("button", "primary");
   const form = el("form", "setup-review",
-    field("Oda adı", room), hint("Numaraya dokunarak öneriye git. Adları değiştirebilir, istemediklerinin işaretini kaldırabilirsin."),
-    el("div", "setup-grid", board, list),
+    field("Oda adı", room), rows.length
+      ? hint("Numaraya dokunarak öneriye git. Adları değiştirebilir, istemediklerinin işaretini kaldırabilirsin.")
+      : hint("Yeni mobilya veya eşya bulunamadı. Odayı yine de tarayabilirsin."),
+    rows.length ? el("div", "setup-grid", board, list) : null,
     el("section", "", el("h2", "", "Odan böyle görünecek"), scene),
-    el("label", "pick", scan, draft.video ? "Kurduktan sonra bu videoyu tara" : "Kurduktan sonra bu fotoğrafları tara"), privacy,
+    el("label", "pick", scan, (draft.room_id ? "Onaydan" : "Kurduktan") +
+      (draft.video ? " sonra bu videoyu tara" : " sonra bu fotoğrafları tara")), privacy,
     group(submit, cancel), output);
 
   function update() {
@@ -368,14 +382,15 @@ function review(ctx, draft, existing, cancel) {
     for (const { checked, suggestion: s, name, levels, itemId } of choices) {
       if (!checked) continue;
       const target = s.similar_items.find(item => item.id === itemId);
-      const obj = { id: itemId ?? s.key, detector_prompt: s.detector_prompt, name: target?.name || name.trim() || s.name };
+      const obj = { id: itemId ?? s.key, type: s.type, detector_prompt: s.detector_prompt, name: target?.name || name.trim() || s.name };
       if (s.category === "item") items.set(obj.id, obj);
       else anchors.push({ ...obj, shelf_levels: Number(levels) || null });
     }
     scene.replaceChildren(drawSetup(anchors, [...items.values()]));
     privacy.hidden = !scan.checked;
     const body = selectionBody(draft.room_id, room.value, scan.checked, choices);
-    submit.textContent = selectionLabel(body);
+    const empty = draft.room_id && !body.anchors.length && !body.items.length;
+    submit.textContent = empty && body.scan ? "Yalnızca tara" : selectionLabel(body);
     return body;
   }
   update();
@@ -390,6 +405,9 @@ function review(ctx, draft, existing, cancel) {
     return whileDisabled(submit, output, async () => {
       const body = update();
       if (!draft.room_id && !body.anchors.length) throw new Feedback("Yeni oda için en az bir mobilya seç.");
+      if ((draft.note || draft.use_speech) && !body.scan && !body.anchors.length && !body.items.length) {
+        throw new Feedback("Bir öneri seç veya taramayı aç.");
+      }
       output.textContent = "Seçtiklerin kaydediliyor…";
       let result;
       form.inert = true;
@@ -435,13 +453,29 @@ export async function setup(ctx) {
     remember(null);
     ctx.go(target(draft.room_id));
   }), "quiet");
-  ctx.page.append(ctx.title, step, hint(confirmation), content, output);
+  const summary = el("div");
+  ctx.page.append(ctx.title, step, hint(confirmation), summary, content, output);
   function fallback(text) {
     content.replaceChildren(hint(text), group(link("Başka bir çekim dene", restart(draft.room_id), "action"),
       link("Elle ekle", target(draft.room_id)), cancel));
   }
   async function display(next) {
     draft = next;
+    if (draft.note || draft.use_speech) {
+      summary.replaceChildren();
+      if (draft.note) summary.append(el("p", "", el("strong", "", "Notun"), " · " + draft.note));
+      if (draft.use_speech && draft.status === "done") {
+        const content = draft.speech_failed ? hint("Konuşmanı yazıya dökemedim.") :
+          !draft.speech?.length ? hint("Videoda anlaşılır bir konuşma bulamadım.") :
+            el("ul", "", ...draft.speech.map(s => el("li", "", `${Math.round(s.start)}. sn · ${s.text}`)));
+        const heard = fold("Duyduklarım", content);
+        heard.open = !!draft.speech_failed || !draft.speech?.length;
+        summary.append(heard);
+      }
+      if (draft.note_failed) summary.append(hint("Notunu işleyemedim. Önerileri elle düzenleyebilirsin."));
+      if (draft.note_missing?.length) summary.append(hint(`Notunda geçen ama ekleyemediklerim: ${draft.note_missing.join(", ")}. ` +
+        "Görüntüde bulamamış olabilirim. Bir odaya aynı türden ikinci mobilyayı da şimdilik ekleyemiyorum."));
+    }
     if (active(draft)) {
       step.textContent = draft.video && !draft.photos.length ? "2 / 3 · Videodan en net kareler seçiliyor…" :
         draft.status === "queued" ? "2 / 3 · Sırada" : "2 / 3 · Öneriler hazırlanıyor…";
@@ -454,7 +488,7 @@ export async function setup(ctx) {
       return;
     }
     step.textContent = "3 / 3 · Önerileri gözden geçir";
-    if (!draft.suggestions.length) {
+    if (!draft.suggestions.length && !(draft.room_id && (draft.note || draft.use_speech))) {
       fallback("Yeni mobilya veya eşya bulunamadı. Odayı başka bir açıdan çekmeyi dene veya elle ekle.");
       return;
     }

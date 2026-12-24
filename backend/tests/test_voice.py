@@ -208,6 +208,52 @@ def test_transcribe_missing_file(tmp_path):
         speech.transcribe_audio(str(tmp_path / "yok.wav"))
 
 
+def segment(*words, silence=0, probability=0):
+    return SimpleNamespace(no_speech_prob=silence, avg_logprob=probability, words=[
+        SimpleNamespace(start=a, end=b, word=text) for a, b, text in words
+    ])
+
+
+def test_sentences_split_pause_and_punctuation_filter_noise_and_limit_time():
+    segments = [
+        segment((0, .2, " Bu"), (.2, .5, " benim")),
+        segment((1.3, 1.6, " masam."), (1.6, 2, "Saatim?"), (2, 2.2, "Burada!")),
+        segment((2.2, 2.5, "Altyazı M.K."), (2.5, 3, "Abone ol!"), (3, 3.2, "İzlediğiniz için teşekkür ederim.")),
+        segment((3.2, 4, "Gürültü."), silence=.61, probability=-1.01),
+        segment((4, 4.2, "Yatak"), silence=.6, probability=-2),
+        segment((5.01, 5.5, "Kalemim"), (5.5, 6, "kırmızı"), silence=.9, probability=-1),
+    ]
+    rows = speech.sentences_from_words(segments, 5.5)
+    assert [(s.start, s.end, s.text) for s in rows] == [
+        (0, 1.6, "Bu benim masam."), (1.6, 2, "Saatim?"), (2, 2.2, "Burada!"),
+        (4, 4.2, "Yatak"), (5.01, 5.5, "Kalemim"),
+    ]
+    rows = speech.sentences_from_words([segment((0, 1, "a" * 310 + "."))] * 61, 10)
+    assert len(rows) == 60 and all(len(s.text) == 300 for s in rows)
+
+
+def test_video_words_share_whisper_lock_cpu_fallback_and_release(worker):
+    path, _, model, events = worker
+    model.transcribe.side_effect = [RuntimeError("CUDA"), (iter([segment((.1, 2, "Masa."))]), None)]
+    sentence, = speech.transcribe_sentences(path, 1.5)
+    speech._decode_audio.assert_called_once_with(path, 1.5)
+    assert sentence.model_dump() == {"start": .1, "end": 1.5, "text": "Masa."}
+    assert all(c.kwargs["word_timestamps"] and c.kwargs["vad_filter"] for c in model.transcribe.call_args_list)
+    assert events[3:] == [("cuda", "int8_float16"), "gc", "free", ("cpu", "int8"), "gc", "free", "unlock"]
+
+
+def test_video_without_audio_skips_model_and_limits_decode(monkeypatch, tmp_path):
+    path = tmp_path / "sessiz.mp4"
+    path.touch()
+    run = Mock(return_value=SimpleNamespace(returncode=1, stderr=b"Output file #0 does not contain any stream"))
+    monkeypatch.setattr(speech.subprocess, "run", run)
+    monkeypatch.setattr(speech, "_transcribe", Mock())
+    assert speech.transcribe_sentences(path, 12.5) == []
+    cmd = run.call_args.args[0]
+    assert cmd[cmd.index("-t") + 1] == "12.5"
+    speech._transcribe.assert_not_called()
+
+
 @pytest.fixture
 def queued_job(monkeypatch):
     redis, queue = Mock(), Mock()

@@ -59,10 +59,11 @@ function drawing(width, height, front, edge, detail, stretch = false) {
 }
 
 export function objectDrawing(type, name) {
+  if (type === "other") type = "tag";
   const node = drawing(...(shapes[type] ?? shapes.tag));
   if (type === "tag") {
     const text = svg("text", { x: 20, y: 28, "text-anchor": "middle" });
-    text.textContent = Array.from(name)[0]?.toLocaleUpperCase("tr-TR") ?? "";
+    text.textContent = Array.from(name ?? "")[0]?.toLocaleUpperCase("tr-TR") ?? "";
     node.append(text);
   }
   return node;

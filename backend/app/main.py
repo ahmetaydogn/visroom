@@ -322,7 +322,7 @@ def system_status(request: Request):
         **counts, **_queue_status(), llm_provider=s.llm_provider, vlm_provider=s.vlm_provider,
         vlm_enabled=s.vlm_enabled, vlm_missing_items_enabled=s.vlm_missing_items_enabled,
         vlm_reference_search_enabled=s.reference_search_active, item_vlm_enabled=s.item_vlm_enabled,
-        setup_check_enabled=s.setup_check_active,
+        setup_check_enabled=s.setup_check_active, setup_note_enabled=s.setup_note_active,
         notebook_specialist_enabled=bool(s.notebook_specialist_weights.strip()),
         max_upload_bytes=MAX_UPLOAD_BYTES, video_max_upload_bytes=s.video_max_upload_bytes,
         video_max_seconds=s.video_max_candidates / s.video_sample_fps if s.video_sample_fps > 0 else 0,
@@ -342,9 +342,16 @@ def _commit_change(db: Session, conflict: str = "kayıt başka bir işlemle çak
 @app.post("/room-drafts")
 def create_room_draft(
     images: list[UploadFile] | None = File(None), video: list[UploadFile] | None = File(None),
-    room_id: int | None = Form(None),
+    room_id: int | None = Form(None), note: str | None = Form(None), use_speech: bool = Form(False),
     room_name: Annotated[Name | None, Form()] = None, db: Session = Depends(get_session),
 ):
+    note = " ".join((note or "").split()) or None
+    if use_speech and (not video or not get_settings().setup_note_active):
+        raise HTTPException(422, {"field": "use_speech", "message": "Konuşma için video ve açık kurulum notları gerekli."})
+    if note and not get_settings().setup_note_active:
+        raise HTTPException(422, {"field": "note", "message": "Kurulum notları kapalı."})
+    if note and len(note) > 500:
+        raise HTTPException(422, {"field": "note", "message": "Not en fazla 500 karakter olabilir."})
     # Tekil UploadFile aynı alan birkaç kez gönderildiğinde yalnızca son dosyayı görür.
     if bool(images) == bool(video) or len(images or ()) > 3 or len(video or ()) > 1:
         raise HTTPException(400, "1–3 fotoğraf veya tek bir video seç.")
@@ -369,7 +376,8 @@ def create_room_draft(
             width, height = photo_size(files.file(path.name))
             photos.append(Photo(filename=path.name, width=width, height=height))
         filename = Path(_save_video(video[0], str(files.directory))).name if video else None
-        draft = Draft(room_id=room_id, room_name=room_name, photos=photos, video=filename)
+        draft = Draft(room_id=room_id, room_name=room_name, photos=photos, video=filename, note=note,
+                      use_speech=use_speech)
         files.save(draft)
         try:
             jobs.enqueue_discovery(files.id)

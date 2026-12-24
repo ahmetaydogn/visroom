@@ -12,7 +12,7 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   GPU kilidinden önce `worker/video.py` içindeki ortak `keyframe_options` ve `extract_keyframes(stream=True)`
   ile en çok `min(video_max_frames, 10)` kare seçer. Her kareyi tek tek JPEG kalitesi 92 ile yaz ve bırak.
   Yarım kalan kareleri sil. İptal edilmiş taslağı yeniden oluşturma. Seçilen karelerin tamamını işle.
-  `photos/{n}` için arayüz yalnızca 0–9 kabul eder. Önerisi olan kareleri özgün numarayla göster.
+  `photos/{n}` numarası öneri kaldırılsa da değişmez. Önerisi olan kareleri özgün numarayla göster.
 
 ## Öneriler
 - `worker/discovery.py` GPU kilidi altında yalnızca yerel YOLOE çalıştırır. Kilit altında derinlik,
@@ -40,11 +40,47 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   Aynı hedefe farklı kesitler eklenebilir. `item_ids` yalnızca yeni eşyaları, `reference_ids` tüm yeni
   kesitleri verir. Düğme referansları yalnızca kayıtlı eşyalara eklenen kesitler için sayar.
 
+## Videodaki konuşma
+- `POST /room-drafts` isteğinde `use_speech=true` yalnızca videoda ve `setup_note_active` iken geçerlidir, yoksa 422.
+  Cümleler zamanlarıyla `Draft.speech` içinde, hata `speech_failed` bayrağında tutulur. İkisi de geçici taslaktadır.
+- `discover_room` kareleri kaydettikten sonra, YOLOE yüklenmeden önce `speech.transcribe_sentences` çalıştırır.
+  Yalnızca taranan süreyi dinle. Whisper hatası taslağı düşürmez.
+- Nesneyi yalnızca söylendiği andaki karelerde ara: `[start-0.4, end+0.6]`, saniyede 4 kare, en çok 4 net kare.
+  Görünmüyorsa bir kez `[start-1.6, end+1.8]` ve 6 kare. Gerçek videoda 11 nesnenin 11'i bulundu, konuşma 1 saniye
+  kaysa da sonuç değişmedi. Seçilmiş 10 anahtar karede 7'si doğruydu: iki yatağı ve iki masayı karıştırıyordu.
+- Karenin sol üstündeki numarayı kaldırma. Numarasız denemede model doğru kutuyu yanlış kare numarasıyla verdi.
+- Yazılı not ve konuşma toplam 12 nesneyi paylaşır, önce yazılı not. Bulunan kare anahtar kare değilse
+  `photos` sonuna eklenir (en çok 10 + 12). `photos/{n}` için arayüz 0–21 kabul eder.
+- Nottan gelen eşya hiçbir öneriyle eşleşmediyse aynı türdeki diğer önerilerin hazır seçimi kalkar.
+- Konuşmada nesne yoksa bu hata değildir: videoda yalnızca arkadaki sohbet olabilir.
+
+## Fotoğraf veya video notu
+- `POST /room-drafts` isteğinde isteğe bağlı `note` alanının boşluklarını sadeleştir. Boş not `None` olur.
+  500 karakteri aşan not veya `setup_note_active` kapalıyken gönderilen dolu not 422 döndürür.
+  Not, `note_missing` ad listesi ve `note_failed` bayrağı yalnızca geçici taslakta tutulur. Eski taslaklarda
+  bunlar sırasıyla `None`, `[]` ve `False` olur. Paylaşım ayrıntıları `docs/bulut.md` içindedir.
+- `discover_room` GPU kilidini bıraktıktan, öneri denetimi ve ad düzeltmesi bittikten sonra `worker/notes.py`
+  çalışır. Yerel öneri olmasa da notu işle. En fazla 12 geçerli nesne al. Kitap, bilinmeyen mobilya ve
+  80 karaktere sığmayan eşya istemlerini eksiklere yaz. Geçerli nesne yoksa veya aramaların
+  hepsi hata verirse `note_failed=true` ile özgün önerileri koru. Tek nesnedeki hatayı eksiklere yaz, diğerlerini
+  uygula. Denetim yanıt vermezse `check=None` kalır. FIND ve TIGHT içinde görseller sorudan önce gelir. Taslak `done` olur. `JobTimeoutException` aynen yükselir.
+- FIND için her kareyi uzun kenarı 1024 px olacak şekilde boyutlandır. Kutuları taslak sırasına göre
+  1'den numarala. `visible=false` için bir kez daha sor. TIGHT için özgün kareden kutunun uzun kenarının
+  %60'ı kadar payla kes ve uzun kenarı 896 px yap. Kutuyu çizme. Her iki aşamada JPEG kalitesi 88.
+  Görülmeyen nesneyi, bozuk veya boş son kutuyu ve özgün karede 8×8 pikselden küçük kutuyu eksiklere yaz.
+- Eşleşmeleri özgün öneriler üzerinden yap. Aynı kategoride aynı karede IoU ≥ 0,50 veya bildirilen kutu
+  numarası yeterlidir. Denetimin onayladığı farklı türe dokunma. Bir kutuyu yalnızca bir nesneye ver.
+  Eşyada yeni istemle benzerleri baştan bul. Mobilyada tür başına tek öneri kalır, kullanıcınınki önceliklidir.
+  Aynı türün eski kutusunu yalnızca yeni kesit onaylandıysa değiştir. Kayıtlı veya ikinci mobilyayı eksiklere yaz.
+  `skip`, başkasının eşyası ve denetimin reddettiği öneri işaretsizdir. Başkasının mobilyası konum tarifine
+  yarar. `mine` için benzer kayıt yoksa ve denetim reddetmediyse hazır seç. Adları `name_key` ile tekilleştir.
+
 ## Onay
 - Kurulumda rozet konumlarını fotoğrafın ekrandaki boyutuyla hesapla. Onaydan sonra ana ekranda
   ilgili başlığa bir kez odaklan. Taramaları oda başlığında izle, yenilemede görünür odayı yerinde tut.
 - `POST /room-drafts/{id}/confirm` öncesinde veritabanına yazma. `room_setup.py` istemi ve kutuyu
-  taslaktan alır. Eşya kesitlerini fotoğraf veya kareden her yanda %12 payla al. Tarama açıksa özgün
+  taslaktan alır. Mevcut odada `scan=true` iken hiçbir öneri seçmeden de tara. Yeni oda için mobilya gerekir.
+  Eşya kesitlerini fotoğraf veya kareden her yanda %12 payla al. Tarama açıksa özgün
   dosyaları `observations/` altına kopyala. Video için tek `ObservationSource.video` gözlemi oluştur.
   Çekim zamanı ve kare oylaması normal video akışından gelir. Onay ve silme aynı taslağı aynı anda
   kullanamaz. Referans ve tarama işleri bu sırayla

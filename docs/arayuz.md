@@ -14,6 +14,12 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   Eşya eklerken ortak istemli kayıtlı eşya varsa fotoğrafları ona ekleme veya yeni eşya seçimi zorunludur, hazır seçim yapma.
   `voice.js` ekran kapanırken mikrofonu bırakır. Gizlilik metni `/status` gelmeden sağlayıcı varsaymaz.
   Tara ekranında birden çok oda varsa her ziyarette yeniden seçim gerekir. Tek oda seçili gelir.
+  Kurulum ve Tara ekranlarında `forms.js` içindeki 500 karakterlik not alanı ve gizlilik açıklaması yalnızca
+  `/status` yanıtında `setup_note_enabled=true` olduğunda görünür. Tara boş notta doğrudan gözlem yükler.
+  Dolu notta dosyayı `images` veya `video` alanıyla, `room_id` ve `note` ile `POST /room-drafts` ucuna gönderir.
+  `#/odalar/kur/{taslak}` ekranında tarama seçili gelir. Hiç öneri yoksa da mevcut odayı taramaya izin ver.
+  Kullanıcının notunu, eklenemeyen adları veya işlem hatasını liste üstünde göster. Notlu önerileri grubun
+  başına al. Yeni kesit adreslerinde yalnızca `note-1` ile `note-12` arasındaki anahtarları da kabul et.
   Tarama geçmişi ve sonuç ekranı `retryable=true` olduğunda “Yeniden dene” düğmesini gösterir.
   `scans.js` içindeki ortak düğme `POST /observations/{id}/retry` sürerken kapalı kalır. Başarıda
   aynı taramanın takibi açılır. `file_missing` hatasında `api.js` dosyanın yeniden yüklenmesini ister.
@@ -25,3 +31,5 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   sırtla çizilir, sırtlar raf genişliğine göre daralır ve 60'tan sonra yeni sıraya geçer. Bağlantılar
   "Kitapların adları" listesindedir. `drawings.js` SVG çizimlerini, `scene.js` bağlantıları ve bulucu çerçeveyi üretir. Yeşil eşya,
   camgöbeği çapa anlamındadır. Hareket azaltma seçiminde çerçeve doğrudan hedefte görünür.
+- Video seçilince not alanının altında “Videodaki konuşmamı kullan” kutusu görünür, dosya değişince kapanır. Tara ekranında
+  kutu işaretliyse not boş olsa da taslak yolu kullanılır. Öneri ekranında cümleler “Duyduklarım” altında saniyesiyle listelenir.

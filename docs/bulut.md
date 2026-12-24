@@ -67,7 +67,7 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
 ## Kurulum önerilerini denetleme
 - `SETUP_CHECK_ENABLED=false` varsayılandır. Yalnızca `true` ve `VLM_PROVIDER=openai_compat` birlikteyken
   `/status` içinde `setup_check_enabled=true` olur. Yükleme ekranında kesitlerin onaydan önce gideceği
-  hizmeti açıkça belirt. Kapalıysa kurulum buluta istek yapmaz. Denetim açıksa `discover_room` yalnızca
+  hizmeti açıkça belirt. Denetim ve not kapalıysa kurulum buluta istek yapmaz. Denetim açıksa `discover_room` yalnızca
   öneriler hazır olduktan ve dedektör ile GPU kilidi bırakıldıktan sonra kesitleri gönderir. Taslağa özel 60 sn bütçeyi en çok
   sekiz paralel istek paylaşır. Öneri başına bir kez sor, yalnızca ayrı eşya modeli hata verirse ana modele dön.
   Özgün karede kutunun uzun kenarının %40'ı kadar her yanda pay bırak. Kesitin uzun kenarını 320–640 px
@@ -80,3 +80,20 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   kabul eder. Taslakta veya odada o tür yoksa `discovery.use_checked_names` öneriyi yeni türle işaretli sunar, eski adı
   `renamed_from` alanında tutar. Eski istemi çapaya ekleme: "chair, stool" gerçek videoda sandalyedeki çantayı kaybettirdi. İstek hatasında veya bütçe dolunca öneriyi koru ve taslağı tamamla. Eski taslaklarda
   iki alan da `None` olur. İptal edilmiş taslağı geri getirme.
+
+## Fotoğraf veya video notu
+- `SETUP_NOTE_ENABLED=false` varsayılandır. Yalnızca açık onayla `true` seçildiğinde ve
+  `VLM_PROVIDER=openai_compat` iken `/status` içinde `setup_note_enabled=true` olur. Denetimden bağımsızdır.
+  Kurulum veya Tara ekranında not yazılırsa **öneri onayından önce** ana bulut hizmetine not metni,
+  küçültülmüş tam fotoğraflar veya seçilen video kareleri ve kutuyu daraltmak için kesitler gider.
+  Video dosyası yerelde kalır. Not boşsa bu isteklerin hiçbiri yapılmaz.
+- `worker/notes.py` içindeki ölçülmüş PARSE, FIND ve TIGHT istemlerini koru. Üçü de ana
+  `cloud_vlm_model` modeline, sıcaklık 0 ve sırasıyla 900, 300, 150 yanıt token sınırıyla gider.
+  `SETUP_CHECK_ENABLED` de açıksa bulunan nesnelerin türü ve kırmızı kutulu kesiti `check_suggestion`
+  ile eşya hizmetine gider. Ayrı hizmet yoksa veya yanıt alınamazsa ana hizmet kullanılır.
+  Notun tüm aşamaları ve kesit denetimleri kendilerine ayrılan 60 saniyeyi paylaşır. Aynı anda
+  en fazla altı istek çalışır. İptal edilen taslakta yeni istek başlatma.
+- “Videodaki konuşmamı kullan” kutusu her ziyarette kapalı gelir. Açılırsa ses yerelde yazıya dökülür, ses kaydı ve
+  video dosyası buluta gitmez. Ana hizmete cümlelerin tamamı, söylendikleri andaki küçültülmüş kareler ve yakın kesitler
+  gider. Arkadaki konuşmalar da yazıya dökülebilir, bu uyarıyı arayüzden kaldırma.
+  SPEECH_PARSE en çok 1500, SPEECH_FIND 300 yanıt token kullanır ve aynı 60 saniyeyi paylaşır. İstemler ölçülmüştür.

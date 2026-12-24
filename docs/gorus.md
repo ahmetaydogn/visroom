@@ -109,3 +109,6 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   `int8_float16` için yaklaşık 2 GB VRAM planlanır. CUDA yoksa veya çalışma hatası verirse CPU `int8` kullanılır.
   Baştan CPU seçilirse kilit alınmaz ve Ollama boşaltılmaz.
   Ağırlıklar kalıcı `/root/.cache/whisper` klasöründedir.
+- `transcribe_sentences` aynı modeli kelime zamanlarıyla kullanır, noktalama ve 0,8 saniyelik duraklarda cümleyi böler.
+  Whisper sessiz videoda “Altyazı M.K.” uyduruyor: bilinen kalıpları ve konuşma olasılığı düşük bölümleri at.
+  Ses izi olmayan video boş liste verir.
