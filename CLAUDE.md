@@ -6,13 +6,17 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
 - **Varsayılan %100 yerel (Ollama).** Yalnızca kullanıcının açık onayıyla `.env` içinde
   `LLM_PROVIDER=openai_compat` ve/veya `VLM_PROVIDER=openai_compat` seçilebilir.
   Örneğin OpenRouter üzerinden `deepseek/deepseek-v4.1-flash-1214` kullanılabilir.
-  Dış sunucularda HTTPS zorunludur. `CLOUD_API_KEY` yalnızca `.env` içinde tutulur.
+  Eşya sorularını ayrı bir hizmete göndermek de açık onay gerektirir. Varsayılan `ITEM_VLM_MODEL=` boş kalır.
+  Dış sunucularda HTTPS zorunludur. Ana hizmetin `CLOUD_API_KEY` ve eşya hizmetinin `OPENROUTER_API_KEY`
+  anahtarlarını yalnızca `.env` içinde tut. Her anahtarı yalnızca kendi adresine gönder. Günlüğe, hataya,
+  yanıta veya `repr` içine anahtar yazma.
   Bulut LLM'e soru metni ve konum olguları, bulut VLM'e işaretli fotoğraf, video karesi veya
   kitap sırtı kırpımı gönderilir. Bulut VLM raf listesini temizlemek için okunan sırt metinlerini de alır.
   Eksik eşya taraması açıksa bulut VLM'e küçültülmüş tam görüntü
   ile eşya ve çapa istemleri de gönderilir. Referansla arama açıksa eşya türü, referans fotoğraflarından
   kesitler, küçültülmüş tam görüntü ve aday kesiti gönderilir. Yerel tespitte eşya bulunamazsa kaydedilen
-  kesit referans fotoğrafının tamamını kapsar. Ses kaydı ve video dosyası yerelde kalır.
+  kesit referans fotoğrafının tamamını kapsar. Ayrı hizmet açıksa bu eşya görselleri ve istemleri ona,
+  yedek sorular ve kitap verileri ana hizmete gider. Ses kaydı ve video dosyası yerelde kalır.
 - **GPU: RTX 4060, 8 GB VRAM.** Modeller aynı anda bellekte tutulmaz: tek GPU worker işleri sırayla yapar,
   aşama aşama boşaltır (taban tespit → `unload_detector()` → gerekiyorsa sırayla H2+ dedektörleri
   → derinlik → `unload_depth()` → gömme → `Vision.unload()`),
@@ -121,6 +125,17 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   sorulur. Önce worker'ın GPU modelleri boşaltılır; Ollama `OLLAMA_MAX_LOADED_MODELS=1` ile tek model tutar.
   Geometri "üstünde" dediyse VLM'e sorulmaz (oda setinde geometri %100).
   Bir gözlemdeki bütün VLM çağrıları `VLM_BUDGET_SECONDS=300` süresini paylaşır. Süre dolunca kalan çağrılar atlanır.
+- Ayrı eşya modeli yalnızca `VLM_PROVIDER=openai_compat` ve dolu `ITEM_VLM_MODEL` ile etkindir.
+  `/status` yalnızca `item_vlm_enabled` bayrağını verir. Model doluysa `OPENROUTER_API_KEY` gerekir.
+  `ITEM_VLM_BASE_URL` varsayılanı `https://openrouter.ai/api/v1`. `ask_on` ve `find_missing_items` ilk
+  denemede eşya modelini, hata olursa ikinci denemede ana modeli kullanır. `find_reference` içinde
+  aramayı eşya modeli, bulunan kutunun onayını her zaman ana model yapar. Onayı eşya modeline verme: aynı 14 doğru
+  karede beş turda 11-13, ana model beşinde de 14 bildi. Aramada ağ veya HTTP hatası, zaman aşımı ya da bozuk
+  yanıt gelirse aramayı ana model yapar. İstemler iki düzende aynıdır. Geçerli ret veya boş sonuç hataları sıfırlar. `JobTimeoutException` aynen yükselir.
+  Eşya isteği en çok 30 sn ve kalan bütçe kadar bekler. Aynı `vlm_budget` içinde art arda iki eşya sorusu
+  başarısız olursa bir kez uyar ve gözlem sonuna kadar ana modeli kullan. Kitap okuma, liste temizleme ve
+  metin yanıtlarında eşya modelini kullanma. Geri dönüş için `ITEM_VLM_MODEL=` değerini boş bırakıp
+  `docker compose up -d api worker` çalıştır.
 - Eksik eşya taraması `VLM_MISSING_ITEMS_ENABLED=false` ile kapalıdır ve ek çağrı maliyeti yoktur.
   `VLM_ENABLED` ayarından bağımsızdır. Açıldığında YOLOE'nin hiç bulamadığı adaylar fotoğraf başına
   tek JSON isteğinde sorulur. Referanslı eşyalar, kitaplar, yığın üyeleri ve ortak istemli adaylar hariçtir.
@@ -311,7 +326,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   rollback sonrasında satırları okur. Hata durumunda yeni dosyaları kaldır ve taslağı koru.
 
 ## Komutlar
-GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **1908 passed**.
+GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **1961 passed**.
 Arayüz testlerini proje kökünde `node --test backend/tests/web.test.mjs` ile de çalıştırabilirsin.
 Node bulunmazsa pytest yalnızca bu adımı atlar.
 
@@ -420,3 +435,4 @@ README.md'deki "Yol haritası" bölümüne bak ve aşama bitince işaretle.
 - [x] **Görev A11** — Fotoğraf ve video taramasında mobilyaya ikinci bakış, ölçümde `--tek-bakis` ile karşılaştırma.
 - [x] **Görev A12** — Yerelde bulunamayan kişisel eşyayı bulut VLM ile referans kesitlerinden arama ve ikinci kesitle doğrulama.
 - [x] **Görev A13** — Raftan okunan kitapları tarama sonucunda gözden geçirme ve seçilenleri tek onayla ekleme.
+- [x] **Görev A14** — Eşya sorularını isteğe bağlı ayrı bir bulut modeline yönlendirme ve hata halinde ana modele dönme.

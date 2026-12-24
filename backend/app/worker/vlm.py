@@ -31,6 +31,9 @@ MAX_SIDE = 1024  # küçük modeller için yeterli; daha büyüğü yavaşlatır
 WIDE_STRIP_RATIO = 2.5  # daha geniş raf şeridi MAX_SIDE'a küçülünce sırt yazıları okunmaz olur
 STRIP_OVERLAP = 0.18    # komşu parçaların ortak payı: kesim yerindeki sırt en az bir parçada bütün kalsın
 VLM_TIMEOUT = 180.0     # sn: tek isteğin üst sınırı (soğuk model yüklemesi ~164 sn ölçüldü)
+ITEM_VLM_TIMEOUT = 30.0
+ITEM_FAILURE_LIMIT = 2
+REQUEST_ERRORS = (httpx.HTTPError, OSError, KeyError, TypeError, ValueError, RecursionError)
 log = logging.getLogger(__name__)
 T = TypeVar("T")
 
@@ -40,6 +43,7 @@ class _Budget:
     seconds: float
     deadline: float
     warned: bool = False
+    item_failures: int = 0
 
 
 _budget: ContextVar[_Budget | None] = ContextVar("vlm_budget", default=None)
@@ -66,10 +70,50 @@ def vlm_budget_exhausted() -> bool:
     return True
 
 
-def _request_timeout() -> float:
+def _request_timeout(*, item: bool = False) -> float:
     """Tek istek kalan bütçeyi aşmasın."""
+    limit = ITEM_VLM_TIMEOUT if item else VLM_TIMEOUT
     budget = _budget.get()
-    return VLM_TIMEOUT if budget is None else min(VLM_TIMEOUT, max(0.0, budget.deadline - time.monotonic()))
+    return limit if budget is None else min(limit, max(0.0, budget.deadline - time.monotonic()))
+
+
+def _item_settings(s: Settings) -> Settings | None:
+    """Bağlantının üç alanını birlikte değiştir. Önbellekteki ana ayarlar olduğu gibi kalsın."""
+    budget = _budget.get()
+    if not s.item_vlm_enabled or (budget is not None and budget.item_failures >= ITEM_FAILURE_LIMIT):
+        return None
+    return s.model_copy(update={
+        "cloud_api_base_url": s.item_vlm_base_url,
+        "cloud_api_key": s.openrouter_api_key,
+        "cloud_vlm_model": s.item_vlm_model.strip(),
+    })
+
+
+def _record_item_result(success: bool) -> None:
+    """Ana modelin yanıtı eşya modelinin hata sayacını değiştirmez."""
+    budget = _budget.get()
+    if budget is None:
+        return
+    budget.item_failures = 0 if success else budget.item_failures + 1
+    if budget.item_failures == ITEM_FAILURE_LIMIT:
+        log.warning("Eşya modeli art arda iki kez başarısız oldu, bu gözlemde ana modelle devam ediliyor")
+
+
+def _ask_item(ask: Callable[[Settings | None], T | None], retries: int) -> T | None:
+    """İlk denemeyi varsa eşya modeline ayır. Yalnızca None başarısızlıktır."""
+    item_settings = _item_settings(get_settings())
+    if item_settings is not None:
+        retries = min(retries, 1)
+    for _ in range(retries + 1):
+        if vlm_budget_exhausted():
+            break
+        result = ask(item_settings)
+        if item_settings is not None:
+            _record_item_result(result is not None)
+            item_settings = None
+        if result is not None:
+            return result
+    return None
 
 
 def mark(image: Image.Image, box: Box) -> Image.Image:
@@ -113,11 +157,7 @@ def parse_answer(text: str) -> bool | None:
 def ask_on(image: Image.Image, box: Box, item: str, anchor: str, retries: int = 1) -> bool | None:
     """VLM'e sor. Ulaşılamazsa ya da cevap anlaşılmazsa None.
     Bir kez yeniden dener: model diskten soğuk yüklenirken ilk cevap boş dönebiliyor (ölçüm: 164 sn, None)."""
-    for _ in range(retries + 1):
-        answer = _ask_once(image, box, item, anchor)
-        if answer is not None:
-            return answer
-    return None
+    return _ask_item(lambda settings: _ask_once(image, box, item, anchor, settings), retries)
 
 
 def _encode(image: Image.Image) -> str:
@@ -128,12 +168,11 @@ def _encode(image: Image.Image) -> str:
 
 def _chat(
     encoded: str, prompt: str, num_predict: int, *, repeat_penalty: float | None = None,
-    usage: cloud_ai.TokenUsage | None = None,
+    usage: cloud_ai.TokenUsage | None = None, item_settings: Settings | None = None,
 ) -> str | None:
-    if vlm_budget_exhausted():
+    if vlm_budget_exhausted() or (timeout := _request_timeout(item=item_settings is not None)) <= 0:
         return None
-    s = get_settings()
-    timeout = _request_timeout()
+    s = item_settings or get_settings()
     try:
         if s.vlm_provider == "openai_compat":
             messages = [{
@@ -171,7 +210,11 @@ def _chat(
         r.raise_for_status()
         content = r.json()["message"]["content"]
         return content if isinstance(content, str) else None
-    except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+    except JobTimeoutException:
+        raise
+    except REQUEST_ERRORS as exc:
+        if item_settings is not None:
+            return None  # Ortak sayaç eşik aşılınca tek uyarı yazar.
         error = type(exc).__name__
         if isinstance(exc, httpx.HTTPStatusError):
             error = f"{error}, HTTP {exc.response.status_code}"
@@ -179,8 +222,10 @@ def _chat(
         return None
 
 
-def _ask_once(image: Image.Image, box: Box, item: str, anchor: str) -> bool | None:
-    text = _chat(_encode(mark(image, box)), question(item, anchor), 5)
+def _ask_once(
+    image: Image.Image, box: Box, item: str, anchor: str, item_settings: Settings | None = None,
+) -> bool | None:
+    text = _chat(_encode(mark(image, box)), question(item, anchor), 5, item_settings=item_settings)
     return parse_answer(text) if text else None
 
 
@@ -234,11 +279,14 @@ def find_missing_items(
     try:
         encoded = _encode(resize_for_inference(image, MAX_SIDE)[0])
         prompt = missing_items_question(items, anchors)
-        for _ in range(retries + 1):
-            text = _chat(encoded, prompt, 256)
-            result = parse_missing_items(text, items, anchors) if text else None
-            if result is not None:
-                return result
+
+        def ask(item_settings: Settings | None) -> dict[str, str] | None:
+            text = _chat(encoded, prompt, 256, item_settings=item_settings)
+            return parse_missing_items(text, items, anchors) if text else None
+
+        result = _ask_item(ask, retries)
+        if result is not None:
+            return result
     except JobTimeoutException:
         raise
     except Exception as exc:
@@ -316,17 +364,22 @@ class ReferenceSearchError(RuntimeError):
     """Arama tamamlanamadı. Ölçümde geçerli bir ret olarak sayılmamalı."""
 
 
+class _ItemModelError(RuntimeError):
+    """Referans aramasına ana modelle baştan devam et."""
+
+
 def _reference_request(
     s: Settings, parts: list[str | Image.Image], parse: Callable[[str], T], usage: cloud_ai.TokenUsage | None,
+    *, item: bool, attempts: int,
 ) -> T:
-    """Yalnızca bozuk yanıtı aynı görsellerle bir kez daha dene. Ağ hatasını çağıran ele alır."""
+    """Doğrudan ana modelle çalışırken yalnızca bozuk yanıtı aynı görsellerle yinele."""
     content = [
         {"type": "text", "text": part} if isinstance(part, str) else
         {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{_encode(part)}"}}
         for part in parts
     ]
-    for _ in range(2):
-        if vlm_budget_exhausted() or (timeout := _request_timeout()) <= 0:
+    for _ in range(attempts):
+        if vlm_budget_exhausted() or (timeout := _request_timeout(item=item)) <= 0:
             raise ReferenceSearchError("VLM süre bütçesi doldu")
         try:
             text = cloud_ai.chat_completion(
@@ -336,8 +389,13 @@ def _reference_request(
             if vlm_budget_exhausted():
                 raise ReferenceSearchError("VLM süre bütçesi doldu")
             return parse(text)
-        except (ValueError, RecursionError):
-            continue
+        except JobTimeoutException:
+            raise
+        except REQUEST_ERRORS as exc:
+            if item:
+                raise _ItemModelError from None
+            if not isinstance(exc, (ValueError, RecursionError)):
+                raise
     raise ReferenceSearchError("VLM'den geçerli yanıt alınamadı")
 
 
@@ -348,11 +406,13 @@ def find_reference(
     s = get_settings()
     if not s.reference_search_active or not references or not name:
         return None
-    if vlm_budget_exhausted():
-        raise ReferenceSearchError("VLM süre bütçesi doldu")
     refs = reference_sample(references)
-    try:
-        box = _reference_request(s, [
+    item_settings = _item_settings(s)
+
+    def locate(settings: Settings, *, item: bool) -> Box | None:
+        if vlm_budget_exhausted():
+            raise ReferenceSearchError("VLM süre bütçesi doldu")
+        return _reference_request(settings, [
             f"REFERENCE: the user's own {name}.",
             *(resize_for_inference(ref, 512)[0] for ref in refs),
             "ROOM photo:",
@@ -362,9 +422,23 @@ def find_reference(
             "If you are not sure it is the same one, answer false. "
             'Return ONLY JSON: {"found": true or false, "confidence": 0-100, "box": [x1, y1, x2, y2]} '
             "where box is the object in the ROOM photo in 0-1000 normalized coordinates, or null if not found.",
-        ], lambda text: parse_reference_box(text, image.size), usage)
+        ], lambda text: parse_reference_box(text, image.size), usage, item=item, attempts=1 if item_settings else 2)
+
+    try:
+        if item_settings is None:
+            box = locate(s, item=False)
+        else:
+            try:
+                box = locate(item_settings, item=True)
+            except _ItemModelError:
+                _record_item_result(False)
+                box = locate(s, item=False)
+            else:
+                _record_item_result(True)  # geçerli ret de başarıdır
         if box is None:
             return None
+        # Onayı her zaman ana model verir. Eşya modeli aramada hiç kaçırmadı ama kendi bulduğunu onaylarken aynı 14
+        # doğru karede beş turda 11-13 bildi, ana model beşinde de 14 bildi. Onay yalnızca aday bulununca gerekir.
         same = _reference_request(s, [
             f"REFERENCE photo(s) of the user's own {name}:",
             *(resize_for_inference(ref, 768)[0] for ref in refs),
@@ -374,7 +448,7 @@ def find_reference(
             "of object. First compare color, shape and proportions, lid or buttons, logo or pattern. "
             "Ignore differences explained by angle, distance, blur or lighting. "
             'Return ONLY JSON: {"differences": "short list of real differences or none", "same": true or false}',
-        ], parse_reference_match, usage)
+        ], parse_reference_match, usage, item=False, attempts=2)
         return box if same is True else None
     except (JobTimeoutException, ReferenceSearchError):
         raise

@@ -80,19 +80,23 @@ def chat_completion(
     try:
         response = httpx.post(url, headers=headers, json=payload, timeout=timeout)
         response.raise_for_status()
+        data = response.json()
+    except UnicodeError:
+        # Kodlama hatasının repr çıktısı başlığın veya yanıtın tamamını içerebilir.
+        raise ValueError("Bulut API isteğinde veya yanıtında geçersiz kodlama") from None
     except httpx.HTTPError as exc:
         # Örneğin geçersiz bir HTTP başlığı hata metninde aynen yer alabilir.
         if key and key in str(exc):
             raise httpx.HTTPError("Bulut API isteği başarısız oldu") from None
         raise
 
-    data = response.json()
     if usage is not None:
         usage.add(data.get("usage", {}) if isinstance(data, dict) else {})
     try:
         text = extract_text_content(data["choices"][0]["message"]["content"])
     except (KeyError, IndexError, TypeError):
         text = None
-    if text is None or not text.strip():
+    # Sağlayıcının geri yansıttığı anahtarı yanıta, kitap listesine veya başka bir isteğe taşıma.
+    if text is None or not text.strip() or (key and key in text):
         raise ValueError("Bulut API boş veya beklenmeyen içerik döndürdü")
     return text

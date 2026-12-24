@@ -292,6 +292,7 @@ class SystemStatusOut(BaseModel):
     workers: int | None
     llm_provider: str
     vlm_provider: str
+    item_vlm_enabled: bool
     vlm_enabled: bool
     vlm_missing_items_enabled: bool
     vlm_reference_search_enabled: bool

@@ -290,7 +290,25 @@ Uygulamadan önce `backend/alembic/versions/` altındaki dosyanın her iki yön�
 | `VLM_PROVIDER=openai_compat` | Konum doğrulaması için işaretli fotoğraf veya video karesi, kitap okumak için ilgili kırpım ve raf listesini temizlemek için okunan sırt metinleri gönderilir. Eksik eşya taraması da açıksa küçültülmüş tam görüntü ile eşya ve çapa istemleri gönderilir. |
 | Ayrıca `VLM_REFERENCE_SEARCH_ENABLED=true` | Eşyanın türü, referans fotoğraflarından en çok dört kesit, küçültülmüş tam oda fotoğrafı veya video karesi ve doğrulama için aday eşyanın kesiti gönderilir. Yerel dedektör referansta kutu bulamadıysa kesit referans fotoğrafının tamamını kapsar. |
 
-**Ses kaydı ve video dosyası yerelde kalır.** VLM için görüntü kabul eden bir model seçin. Dış sunucularda HTTPS zorunludur. `CLOUD_API_KEY` değerini yalnızca `.env` içinde tutun. OpenRouter örneğini [`.env.example`](.env.example) dosyasında bulabilirsiniz. Değişiklikleri `docker compose up -d api worker` ile uygulayın.
+**Ses kaydı ve video dosyası yerelde kalır.** VLM için görüntü kabul eden bir model seçin. Dış sunucularda HTTPS zorunludur. `CLOUD_API_KEY` ve `OPENROUTER_API_KEY` değerlerini yalnızca `.env` içinde tutun. OpenRouter örneğini [`.env.example`](.env.example) dosyasında bulabilirsiniz. Değişiklikleri `docker compose up -d api worker` ile uygulayın.
+
+#### Eşya soruları için ayrı bir model (A14)
+
+Varsayılan `ITEM_VLM_MODEL=` ayarında tüm görsel sorular seçtiğiniz VLM'e gider. Bulut VLM kullanıyorsanız maliyeti düşürmek için “üstünde mi?” sorularını, eksik eşya taramasını ve referansla aramayı ayrı bir hizmete yönlendirebilirsiniz. Bu hizmet yukarıdaki tabloda ilgili işlem için belirtilen görüntüleri ve istemleri alır. Kitap sırtlarını ve raf listesini ana görsel model işler. Metin yanıtları için `LLM_PROVIDER` seçiminiz korunur.
+
+**Ayrı modeli açmak için** önce bu hizmetle görüntü paylaşımını onayladığınızdan emin olun. `.env` içinde `VLM_PROVIDER=openai_compat` seçin. Ana hizmetin `CLOUD_API_BASE_URL`, `CLOUD_API_KEY` ve `CLOUD_VLM_MODEL` ayarlarını koruyun. Aşağıdaki örnekte `OPENROUTER_API_KEY` satırına ayrı hizmetin anahtarını yazın.
+
+```dotenv
+ITEM_VLM_MODEL=qwen/qwen3.7-flash
+ITEM_VLM_BASE_URL=https://openrouter.ai/api/v1
+OPENROUTER_API_KEY=
+```
+
+`docker compose up -d api worker` ile uygulayın. `GET /status` yanıtında `item_vlm_enabled` değeri `true` olur. Bu seçim kapalı tarama özelliklerini açmaz. Ollama seçiliyken görseller yerelde kalır.
+
+Eşya modeline yapılan her isteğin süre sınırı 30 saniyedir. Gözlemin kalan süresi daha kısaysa o süre kullanılır. Ağ veya HTTP hatası, zaman aşımı ya da bozuk yanıtta aynı soru ve ilgili görseller bir kez ana hizmete gider. Referansla aramada eşyayı ayrı model arar, bulduğu kesiti her zaman ana model onaylar. Onay yalnızca bir aday bulununca gerekir. Geçerli “hayır” ve boş sonuçlar yeniden sorulmaz. Art arda iki hatadan sonra gözlemin kalan sorularını ana model yanıtlar. Yeni gözlemde eşya modeli tekrar denenir.
+
+**Geri dönüş için** `.env` içinde model adını silerek satırı `ITEM_VLM_MODEL=` şeklinde bırakın ve `docker compose up -d api worker` çalıştırın. Ayrı hizmetin adresi ve anahtarı dosyada kalabilir.
 
 ### H2+ hibrit zayıf sınıf takviyesi
 
@@ -326,7 +344,7 @@ Worker yerel eşleştirmenin bulamadığı, gömmesi hazır kişisel eşyaları 
 2. Model, kutunun her yanında %15 pay bırakılarak alınan kesiti aynı referanslarla karşılaştırır. İkinci onay gelmezse veya kutu başka bir eşya ya da çapayla çakışırsa (IoU ≥ 0,50) aday elenir.
 3. Konum geometriyle ve açıksa mevcut VLM doğrulamasıyla belirlenir. Belirsiz konum kaydedilmez. Kanıt karesinde eşya kutusu çizilir. Kayıtta `detail.source=vlm_reference` ve güven 0,70 olur.
 
-Videoda her eşya için çapa görünen en net `VIDEO_MAX_MISSING_VLM_FRAMES` kare sırayla denenir. İlk kabulde o eşya için arama durur. `0` iki aramayı da yalnızca videoda kapatır. Bozuk yanıt aynı adımda bir kez yinelenir. Tüm çağrılar gözlemin `VLM_BUDGET_SECONDS` süresini paylaşır.
+Videoda her eşya için çapa görünen en net `VIDEO_MAX_MISSING_VLM_FRAMES` kare sırayla denenir. İlk kabulde o eşya için arama durur. `0` iki aramayı da yalnızca videoda kapatır. Aramaya doğrudan ana modelle başlanırsa bozuk yanıt aynı adımda bir kez yinelenir. Tüm çağrılar gözlemin `VLM_BUDGET_SECONDS` süresini paylaşır.
 
 Geliştirme setinde aramayı tek başına ölçmek için worker ortamında aşağıdaki komutu kullanın. Bu komut da aynı bulut iznini gerektirir. Referansları yerel dedektörle keser, ardından taramadaki iki adımı çalıştırır. Veritabanına yazmaz. `_DOKUNMA.txt` içeren setleri reddeder.
 
@@ -442,7 +460,20 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`1908 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`1961 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+
+### Eşya soruları için ayrı model
+
+`deepseek-flash` ana model, `qwen/qwen3.7-flash` eşya modeli iken ölçüldü. “Kendi eşyalar” satırı ayara girmeyen 14 doğru karedir:
+
+| | Yalnız DeepSeek | Her iki adım Qwen | Qwen arar, DeepSeek onaylar |
+| --- | --- | --- | --- |
+| Kendi eşyalar, 5 tur | 14, 14, 14, 14, 14 | 11, 13, 13, 12, 12 | **14, 14, 14, 14, 14** |
+| Hazırlık setleri, 5 turun ortalaması | 16,8/20 | 16,4/20 | 18,2/20 |
+| “Üstünde mi?” (`data/masalar`) | 31/32 | 31/32 | 31/32 |
+| Kitap adları, emin olunanların doğrusu | yaklaşık %94 | yaklaşık %79 | DeepSeek okur |
+
+Bölünmüş düzen 263 tuzaklı tam sınavda 8 kez çalıştırıldı: 7 turda 13-14 doğru ve ortalama 2,4 yanlış, bir turda ise nedeni bulunamayan **0/14** çıktı (istekler aynıydı, hata dönmedi). Yalnız DeepSeek aynı sınavda 1-2 yanlış verdi. Qwen aynı görselleri yaklaşık iki kat token sayar, bu yüzden toplam maliyet liste fiyatındaki kadar değil yaklaşık yarı yarıya düşer ve tarama biraz uzar.
 
 ### Raftan okunan kitap listesi
 
@@ -612,4 +643,5 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev A11** — Fotoğraf ve video taramasında mobilyaya ikinci bakış, ölçümde `--tek-bakis` ile karşılaştırma.
 - [x] **Görev A12** — Yerelde bulunamayan kişisel eşyayı bulut VLM ile referans kesitlerinden arama ve ikinci kesitle doğrulama.
 - [x] **Görev A13** — Raftan okunan kitapları tarama sonucunda gözden geçirme ve seçilenleri tek onayla ekleme.
+- [x] **Görev A14** — Eşya sorularını isteğe bağlı ayrı bir bulut modeline yönlendirme ve hata halinde ana modele dönme.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

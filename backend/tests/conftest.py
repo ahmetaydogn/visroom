@@ -25,6 +25,8 @@ def isolate_settings(monkeypatch, tmp_path):
     monkeypatch.setenv("MEDIA_DIR", str(tmp_path / "media"))
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.delenv("REDIS_URL", raising=False)
+    for name in ("ITEM_VLM_MODEL", "ITEM_VLM_BASE_URL", "OPENROUTER_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
     get_settings.cache_clear()
     try:
         yield

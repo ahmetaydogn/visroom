@@ -106,13 +106,20 @@ export function privacy(status, scan = false) {
   if (provider !== "openai_compat") return "Modelin nerede çalıştığı henüz bilinmiyor.";
   if (!scan) return "Gerekirse soru metnin ve konum bilgileri buluta gönderilir. Ses kaydın burada kalır.";
   const parts = [];
-  if (status.vlm_enabled) parts.push("işaretli fotoğraf, video karesi veya kitap sırtı kırpımı");
+  if (status.vlm_enabled) {
+    parts.push(status.item_vlm_enabled ? "işaretli fotoğraf veya video karesi" : "işaretli fotoğraf, video karesi veya kitap sırtı kırpımı");
+  }
   if (status.vlm_missing_items_enabled) parts.push("eksik eşya araması için küçültülmüş tam görüntü ile eşya ve mobilya istemleri");
   if (status.vlm_reference_search_enabled) {
     parts.push("kişisel eşya araması için referans fotoğraflarından kesitler, küçültülmüş tam görüntü, aday kesiti ve eşya türü");
   }
   const note = status.vlm_reference_search_enabled
     ? " Eşya referansta bulunamazsa kesit fotoğrafın tamamını kapsar." : "";
+  if (status.item_vlm_enabled) {
+    const main = [status.vlm_enabled && "kitap sırtı kırpımları, okunan metinler",
+      status.vlm_reference_search_enabled && "bulunan eşyanın onayı için aday ve referans kesitleri"].filter(Boolean).join(", ");
+    return `Eşya soruları ayrı bir bulut hizmetine gider. Gerektiğinde ${parts.join(" ve ")} gönderilir.${note} ${main ? `Ana hizmete ${main} ve yedek sorular gider.` : "Yedek sorular ana hizmete gider."} Video dosyan bu bilgisayarda kalır.`;
+  }
   const spines = status.vlm_enabled ? " Okunan kitap sırtı metinleri de listeyi temizlemek için buluta gönderilir." : "";
   return `Gerektiğinde buluta ${parts.join(" ve ")} gönderilir.${spines}${note} Video dosyan bu bilgisayarda kalır.`;
 }

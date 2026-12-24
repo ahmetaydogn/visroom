@@ -3,7 +3,7 @@ from typing import Literal, Self
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
-from pydantic import AnyHttpUrl, Field, TypeAdapter, field_validator, model_validator
+from pydantic import AnyHttpUrl, Field, TypeAdapter, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Ollama her zaman yerel kalır. "ollama" yalnızca Docker'daki Ollama hizmeti içindir.
@@ -32,9 +32,12 @@ class Settings(BaseSettings):
     # çağrılar atlanır: iş süresi sınırı (900 sn) aşılıp hazır sonuçlar kaybolmasın. 0 bütün VLM çağrılarını atlar.
     vlm_budget_seconds: float = Field(default=300.0, ge=0.0)
     cloud_api_base_url: str = "https://openrouter.ai/api/v1"
-    cloud_api_key: str = Field(default="", repr=False)
+    cloud_api_key: str = Field(default="", repr=False, exclude=True)
     cloud_llm_model: str = "deepseek/deepseek-v4.1-flash-1214"
     cloud_vlm_model: str = "deepseek/deepseek-v4.1-flash-1214"
+    item_vlm_model: str = ""
+    item_vlm_base_url: str = "https://openrouter.ai/api/v1"
+    openrouter_api_key: str = Field(default="", repr=False, exclude=True)
     cloud_reasoning_effort: Literal["", "none", "low", "medium", "high"] = "none"
     cloud_http_referer: str = ""
     cloud_app_title: str = "Visroom"
@@ -94,6 +97,10 @@ class Settings(BaseSettings):
     def reference_search_active(self) -> bool:
         return self.vlm_reference_search_enabled and self.vlm_provider == "openai_compat" and self.vlm_budget_seconds > 0
 
+    @property
+    def item_vlm_enabled(self) -> bool:
+        return self.vlm_provider == "openai_compat" and bool(self.item_vlm_model.strip())
+
     @field_validator("ollama_url")
     @classmethod
     def _ollama_must_be_local(cls, v: str) -> str:
@@ -126,20 +133,21 @@ class Settings(BaseSettings):
             raise ValueError("CLOUD_HTTP_REFERER yalnızca yazdırılabilir ASCII karakterler içermeli")
         return v
 
-    @field_validator("cloud_api_base_url")
+    @field_validator("cloud_api_base_url", "item_vlm_base_url")
     @classmethod
-    def _validate_cloud_url(cls, v: str) -> str:
+    def _validate_cloud_url(cls, v: str, info: ValidationInfo) -> str:
+        name = info.field_name.upper()
         try:
             url = HTTP_URL.validate_python(v, strict=True)
         except ValueError:
-            raise ValueError("CLOUD_API_BASE_URL geçerli bir HTTP veya HTTPS adresi olmalı") from None
+            raise ValueError(f"{name} geçerli bir HTTP veya HTTPS adresi olmalı") from None
         if not url.host or not url.host.strip(".") or url.port == 0:
-            raise ValueError("CLOUD_API_BASE_URL geçerli bir sunucu ve port içermeli")
+            raise ValueError(f"{name} geçerli bir sunucu ve port içermeli")
         if url.username or url.password or url.query is not None or url.fragment is not None:
-            raise ValueError("CLOUD_API_BASE_URL kullanıcı bilgisi, sorgu veya parça içermemeli")
+            raise ValueError(f"{name} kullanıcı bilgisi, sorgu veya parça içermemeli")
         # Normalleştirme öncesi kontrol et. Örneğin Pydantic 127.1 adresini 127.0.0.1 yapar.
         if url.scheme == "http" and urlparse(v).hostname not in {"localhost", "127.0.0.1", "::1"}:
-            raise ValueError("CLOUD_API_BASE_URL için dış sunucularda HTTPS zorunludur")
+            raise ValueError(f"{name} için dış sunucularda HTTPS zorunludur")
         return v
 
     @model_validator(mode="after")
@@ -150,6 +158,8 @@ class Settings(BaseSettings):
             raise ValueError("LLM_PROVIDER=openai_compat iken CLOUD_LLM_MODEL boş olamaz")
         if self.vlm_provider == "openai_compat" and not self.cloud_vlm_model.strip():
             raise ValueError("VLM_PROVIDER=openai_compat iken CLOUD_VLM_MODEL boş olamaz")
+        if self.item_vlm_model.strip() and not self.openrouter_api_key.strip():
+            raise ValueError("ITEM_VLM_MODEL doluyken OPENROUTER_API_KEY boş olamaz")
         return self
 
 

@@ -178,6 +178,25 @@ test("Bulut, kapalı ve bilinmeyen durumlar ayrı anlatılır", () => {
   for (const scan of [false, true]) assert.doesNotMatch(privacy(null, scan), /bu bilgisayarda|bulut/);
 });
 
+test("Eşya hizmeti yalnızca bulut taramasında, etkin özelliklerle birlikte açıklanır", () => {
+  const s = { llm_provider: "openai_compat", vlm_provider: "openai_compat", vlm_enabled: true,
+    item_vlm_enabled: true, vlm_missing_items_enabled: true, vlm_reference_search_enabled: true };
+  const text = privacy(s, true);
+  assert.match(text, /Eşya soruları ayrı bir bulut hizmetine/);
+  assert.match(text, /Ana hizmete kitap sırtı kırpımları, okunan metinler, bulunan eşyanın onayı.*yedek sorular gider/);
+  assert.match(text, /işaretli fotoğraf.*küçültülmüş tam görüntü.*referans fotoğraflarından kesitler/);
+  assert.match(text, /fotoğrafın tamamını kapsar.*Video dosyan bu bilgisayarda kalır/);
+  assert.equal(privacy(s), privacy({ ...s, item_vlm_enabled: false }));
+  assert.doesNotMatch(privacy({ ...s, item_vlm_enabled: false }, true), /ayrı bir bulut|yedek sorular/);
+  assert.doesNotMatch(privacy({ ...s, vlm_provider: "ollama" }, true), /bulut/);
+  s.vlm_enabled = false;
+  assert.doesNotMatch(privacy(s, true), /kitap sırtı|işaretli fotoğraf/i);
+  assert.match(privacy(s, true), /Ana hizmete bulunan eşyanın onayı.*yedek sorular gider/);
+  assert.match(privacy({ ...s, vlm_reference_search_enabled: false }, true), /Yedek sorular ana hizmete gider/);
+  s.vlm_missing_items_enabled = s.vlm_reference_search_enabled = false;
+  assert.doesNotMatch(privacy(s, true), /bulut/);
+});
+
 test("Yalnızca referansla arama açıkken de buluta gönderilen görseller açıklanır", () => {
   const s = { vlm_provider: "openai_compat", vlm_enabled: false, vlm_missing_items_enabled: false };
   assert.doesNotMatch(privacy(s, true), /referans/);

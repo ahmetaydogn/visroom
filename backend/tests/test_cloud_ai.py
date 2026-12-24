@@ -47,6 +47,8 @@ def test_defaults_are_local():
     assert s.llm_provider == s.vlm_provider == "ollama"
     assert s.cloud_api_key == s.cloud_http_referer == ""
     assert s.cloud_api_base_url == BASE
+    assert s.item_vlm_base_url == BASE and not s.item_vlm_enabled
+    assert s.item_vlm_model == s.openrouter_api_key == ""
     assert s.cloud_llm_model == s.cloud_vlm_model == MODEL
     assert s.cloud_reasoning_effort == "none"
     assert s.cloud_app_title == "Visroom"
@@ -72,6 +74,7 @@ def test_cloud_does_not_relax_ollama_url():
 @pytest.mark.parametrize("url", [BASE, "http://127.0.0.1:8080/v1", "http://LOCALHOST", "http://[::1]:8080"])
 def test_cloud_url_accepted(url):
     assert Settings(_env_file=None, cloud_api_base_url=url).cloud_api_base_url == url
+    assert Settings(_env_file=None, item_vlm_base_url=url).item_vlm_base_url == url
 
 
 @pytest.mark.parametrize("url", [
@@ -84,6 +87,8 @@ def test_cloud_url_accepted(url):
 def test_cloud_url_rejected(url):
     with pytest.raises(ValueError, match="CLOUD_API_BASE_URL"):
         Settings(_env_file=None, cloud_api_base_url=url)
+    with pytest.raises(ValueError, match="ITEM_VLM_BASE_URL"):
+        Settings(_env_file=None, item_vlm_base_url=url)
 
 
 @pytest.mark.parametrize("kind", ["llm", "vlm"])

@@ -542,7 +542,7 @@ def test_status_counts_and_defaults(home, client, db_session, redis_up):
         "processing_observations": 0, "max_upload_bytes": 20 * 1024 * 1024, "video_max_upload_bytes": 100 * 1024 * 1024,
         "video_max_seconds": 30,
         "llm_provider": "ollama", "vlm_provider": "ollama", "vlm_enabled": True, "vlm_missing_items_enabled": False,
-        "vlm_reference_search_enabled": False,
+        "vlm_reference_search_enabled": False, "item_vlm_enabled": False,
         "notebook_specialist_enabled": False, "video_delete_raw_after_process": False, "media_bytes": 0,
     }
     redis_up.close.assert_called_once_with()
@@ -589,6 +589,9 @@ def test_status_survives_error_while_reading_queue(client, monkeypatch, redis_up
 
 def test_status_never_leaks_secrets_or_paths(client, monkeypatch, redis_down):
     secrets = {
+        "ITEM_VLM_MODEL": "ayri-gorsel", "ITEM_VLM_BASE_URL": "https://ayri.example.org/v1",
+        "OPENROUTER_API_KEY": "sk-ikinci-anahtar", "CLOUD_API_BASE_URL": "https://ana.example.org/v1",
+        "CLOUD_VLM_MODEL": "ana-gorsel", "CLOUD_LLM_MODEL": "ana-metin",
         "CLOUD_API_KEY": "sk-gizli-anahtar", "DATABASE_URL": "postgresql+psycopg://kisi:dbparola@sunucu/vt",
         "REDIS_URL": "redis://:redisparola@redis:6379/0", "NOTEBOOK_SPECIALIST_WEIGHTS": "/agirlik/defter.pt",
         "WEAK_OPENVOCAB_WEIGHTS": "/agirlik/zayif.pt",
@@ -603,6 +606,7 @@ def test_status_never_leaks_secrets_or_paths(client, monkeypatch, redis_down):
     response = client.get("/status")
     body = response.json()
     assert body["llm_provider"] == body["vlm_provider"] == "openai_compat"
+    assert body["item_vlm_enabled"] is True
     assert body["notebook_specialist_enabled"] is body["vlm_missing_items_enabled"] is True
     assert body["video_delete_raw_after_process"] is True
     for secret in (*secrets.values(), "gizli", "parola", "agirlik", Path(get_settings().media_dir).parent.name):

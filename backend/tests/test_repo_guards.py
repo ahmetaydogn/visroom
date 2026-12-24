@@ -67,11 +67,12 @@ def test_env_example_covers_all_settings():
     missing = {name.upper() for name in Settings.model_fields} - documented
     assert missing == set()
 
-    keys = re.findall(r"CLOUD_API_KEY[ \t]*=[ \t]*(\S*)", text)
-    # Yalnızca sayılar karşılaştırılır: yanlışlıkla yazılmış bir anahtar test çıktısına düşmesin.
-    found, filled = len(keys), sum(map(bool, keys))
-    assert found >= 1
-    assert filled == 0
+    for name in ("CLOUD_API_KEY", "OPENROUTER_API_KEY"):
+        keys = re.findall(rf"{name}[ \t]*=[ \t]*(\S*)", text)
+        # Yalnızca sayılar karşılaştırılır: yanlışlıkla yazılmış bir anahtar test çıktısına düşmesin.
+        found, filled = len(keys), sum(map(bool, keys))
+        assert found >= 1
+        assert filled == 0
 
 
 def test_docker_compose_security_and_vram_guards():
