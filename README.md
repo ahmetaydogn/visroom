@@ -460,7 +460,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`1961 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`1964 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### Eşya soruları için ayrı model
 
@@ -474,6 +474,17 @@ Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -
 | Kitap adları, emin olunanların doğrusu | yaklaşık %94 | yaklaşık %79 | DeepSeek okur |
 
 Bölünmüş düzen 263 tuzaklı tam sınavda 8 kez çalıştırıldı: 7 turda 13-14 doğru ve ortalama 2,4 yanlış, bir turda ise nedeni bulunamayan **0/14** çıktı (istekler aynıydı, hata dönmedi). Yalnız DeepSeek aynı sınavda 1-2 yanlış verdi. Qwen aynı görselleri yaklaşık iki kat token sayar, bu yüzden toplam maliyet liste fiyatındaki kadar değil yaklaşık yarı yarıya düşer ve tarama biraz uzar.
+
+**Fotoğraf boyutu.** Eşya modeli görseli 32 px'lik karelerle sayar. Referansla aramada yalnızca ona giden oda fotoğrafı kısa kenarı 1024 olacak şekilde küçültülür, ana modele giden görseller değişmez:
+
+| Kısa kenar | 3456 × 4608 fotoğrafın token'ı | Kendi eşyalar, 5 tur | Hazırlık (21 doğru, 210 tuzak) | 263 tuzakta yanlış |
+| --- | --- | --- | --- | --- |
+| 768 | 793 | 13, 14, 14, 12, 14 | 19 doğru, 2 yanlış | 4 |
+| **1024** | **1401** | **14, 14, 14, 14, 14** | **20 doğru, 0 yanlış** | **3** |
+| 1152 | 1753 | 14, 14, 14, 14, 14 | 19 doğru, 4 yanlış | 1 |
+| 1536 (önceki) | 2519 | 14, 14, 14, 14, 14 | 18-19 doğru, 1-2 yanlış | ortalama 2,4 |
+
+Tuzak sayılarındaki fark turlar arasındaki doğal oynama kadardır. Özgün boyutta gönderilen fotoğraf da 2519 token tuttu, yani hizmet büyük görseli kendisi küçültüyor.
 
 ### Raftan okunan kitap listesi
 

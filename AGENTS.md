@@ -131,7 +131,8 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   denemede eşya modelini, hata olursa ikinci denemede ana modeli kullanır. `find_reference` içinde
   aramayı eşya modeli, bulunan kutunun onayını her zaman ana model yapar. Onayı eşya modeline verme: aynı 14 doğru
   karede beş turda 11-13, ana model beşinde de 14 bildi. Aramada ağ veya HTTP hatası, zaman aşımı ya da bozuk
-  yanıt gelirse aramayı ana model yapar. İstemler iki düzende aynıdır. Geçerli ret veya boş sonuç hataları sıfırlar. `JobTimeoutException` aynen yükselir.
+  yanıt gelirse aramayı ana model yapar. İstemler iki düzende aynıdır. Yalnızca eşya modeline giden oda fotoğrafını
+  `item_photo` ile kısa kenarı 1024 olacak şekilde 32'nin katlarına küçült. 768'de termos kaçtı, ana modelin görselleri değişmez. Geçerli ret veya boş sonuç hataları sıfırlar. `JobTimeoutException` aynen yükselir.
   Eşya isteği en çok 30 sn ve kalan bütçe kadar bekler. Aynı `vlm_budget` içinde art arda iki eşya sorusu
   başarısız olursa bir kez uyar ve gözlem sonuna kadar ana modeli kullan. Kitap okuma, liste temizleme ve
   metin yanıtlarında eşya modelini kullanma. Geri dönüş için `ITEM_VLM_MODEL=` değerini boş bırakıp
@@ -326,7 +327,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   rollback sonrasında satırları okur. Hata durumunda yeni dosyaları kaldır ve taslağı koru.
 
 ## Komutlar
-GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **1961 passed**.
+GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **1964 passed**.
 Arayüz testlerini proje kökünde `node --test backend/tests/web.test.mjs` ile de çalıştırabilirsin.
 Node bulunmazsa pytest yalnızca bu adımı atlar.
 

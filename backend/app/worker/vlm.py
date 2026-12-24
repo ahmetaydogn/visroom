@@ -33,6 +33,10 @@ STRIP_OVERLAP = 0.18    # komşu parçaların ortak payı: kesim yerindeki sırt
 VLM_TIMEOUT = 180.0     # sn: tek isteğin üst sınırı (soğuk model yüklemesi ~164 sn ölçüldü)
 ITEM_VLM_TIMEOUT = 30.0
 ITEM_FAILURE_LIMIT = 2
+# Eşya modeli görseli 32 px'lik karelerle sayar. Kısa kenar 1024 iken fotoğraf 2519 yerine 1401 token tuttu ve doğruluk
+# düşmedi (kendi eşyalar 70/70). 768'de termos 5 turun 2'sinde kaçtı.
+ITEM_PHOTO_SHORT_SIDE = 1024
+ITEM_PHOTO_STEP = 32
 REQUEST_ERRORS = (httpx.HTTPError, OSError, KeyError, TypeError, ValueError, RecursionError)
 log = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -114,6 +118,17 @@ def _ask_item(ask: Callable[[Settings | None], T | None], retries: int) -> T | N
         if result is not None:
             return result
     return None
+
+
+def item_photo(image: Image.Image) -> Image.Image:
+    """Eşya modeline giden oda fotoğrafını küçült, iki kenarı da 32'nin katına yuvarla. Küçük fotoğrafı büyütme.
+    Kutular 0-1000 aralığında oransal döndüğü için yuvarlama konumu değiştirmez."""
+    image = resize_for_inference(image, 2048)[0]
+    if min(image.size) <= ITEM_PHOTO_SHORT_SIDE:
+        return image
+    scale = ITEM_PHOTO_SHORT_SIDE / min(image.size)
+    width, height = (round(side * scale / ITEM_PHOTO_STEP) * ITEM_PHOTO_STEP for side in image.size)
+    return image.resize((width, height), Image.Resampling.LANCZOS)
 
 
 def mark(image: Image.Image, box: Box) -> Image.Image:
@@ -416,7 +431,7 @@ def find_reference(
             f"REFERENCE: the user's own {name}.",
             *(resize_for_inference(ref, 512)[0] for ref in refs),
             "ROOM photo:",
-            resize_for_inference(image, 2048)[0],
+            item_photo(image) if item else resize_for_inference(image, 2048)[0],
             f"Is this SAME individual {name} visible in the ROOM photo? The angle, distance and lighting may differ. "
             f"Another {name} of a different color, shape, brand or pattern does NOT count: compare the details. "
             "If you are not sure it is the same one, answer false. "

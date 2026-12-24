@@ -1,5 +1,7 @@
 """A14. Gerçek sağlayıcıya bağlanmadan istekleri HTTP sınırında denetle."""
 
+import base64
+import io
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -303,3 +305,28 @@ def test_exhausted_budget_blocks_fallback(post, monkeypatch, query):
         assert ask() is None
     check_routes(post, ITEM)
     assert post.call_args.kwargs["timeout"] == 7
+
+
+def photo_size(call):
+    data = call.kwargs["json"]["messages"][0]["content"][-2]["image_url"]["url"].split(",", 1)[1]
+    with Image.open(io.BytesIO(base64.b64decode(data))) as image:
+        return image.size
+
+
+@pytest.mark.parametrize("size,item_size,main_size", [
+    ((3456, 4608), (1024, 1376), (1536, 2048)),
+    ((4000, 3000), (1376, 1024), (2048, 1536)),
+    ((1000, 1500), (1000, 1500), (1000, 1500)),  # küçük fotoğraf büyütülmez
+])
+def test_only_item_model_gets_smaller_room_photo(post, size, item_size, main_size):
+    """Yedeğe geçince ana model fotoğrafı eski boyutunda görür. Oransal kutu özgün fotoğrafa taşınır."""
+    post.side_effect = [reply("bozuk"), reply(FOUND), reply(SAME), reply(FOUND), reply(SAME)]
+    photo = Image.new("RGB", size)
+    w, h = size
+    expected = Box(w / 4, h / 4, w * 3 / 4, h * 3 / 4)
+    for _ in range(2):
+        assert vlm.find_reference(photo, "cup", [PHOTO]) == expected
+    check_routes(post, ITEM, MAIN, MAIN, ITEM, MAIN)
+    calls = post.call_args_list
+    assert [photo_size(calls[i]) for i in (0, 1, 3)] == [item_size, main_size, item_size]
+    assert photo_size(calls[2]) == photo_size(calls[4])  # onay kesiti iki yolda da aynı boyutta
