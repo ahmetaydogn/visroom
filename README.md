@@ -442,7 +442,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`1905 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`1908 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### Raftan okunan kitap listesi
 
@@ -455,7 +455,7 @@ Aynı gerçek salon fotoğrafı (5 katlı raf, 3456 × 4608) küçültülerek `d
 | 495 px | 47 | %70 |
 | 203 px | 17 | %64 |
 
-Sırtlar okunmayacak kadar küçükken model gerçek ama rafta olmayan kitap adları uydurabiliyor. Bu yüzden 600 px altında hiçbir kitap hazır işaretli gelmez ve ekran yaklaşıp yeniden çekmeyi önerir. Tek fotoğrafla ayarlandı, başka kitaplıklarda sonuç değişebilir. Eklenen 44 kitabın 42'si aynı fotoğraf yeniden tarandığında kitaplıkta bulundu. Bir rafta 8'den fazla kitap varsa oda çiziminde ince sırtlar gösterilir, adlar başlığın altındaki listede yer alır. Bir tarama 12 çağrı ve yaklaşık 9 bin token kullandı.
+Sırtlar okunmayacak kadar küçükken model gerçek ama rafta olmayan kitap adları uydurabiliyor. Bu yüzden 600 px altında hiçbir kitap hazır işaretli gelmez ve ekran yaklaşıp yeniden çekmeyi önerir. Kitaplığın üstü veya altı kadraj dışındaysa kaç katın göründüğü bilinmez, orada en az 1600 px genişlik de yeterlidir. Tek fotoğrafla ayarlandı, başka kitaplıklarda sonuç değişebilir. Eklenen 44 kitabın 42'si aynı fotoğraf yeniden tarandığında kitaplıkta bulundu. Bir rafta 8'den fazla kitap varsa oda çiziminde ince sırtlar gösterilir, adlar başlığın altındaki listede yer alır. Bir tarama 12 çağrı ve yaklaşık 9 bin token kullandı.
 
 ### Referansla bulut araması
 

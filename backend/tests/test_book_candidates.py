@@ -313,3 +313,10 @@ def test_small_shelf_is_never_preselected(heights, sure):
     lines = [SpineLine("HOBBIT", 7, 2, [10, 20, 90, 20 + h], 0.8) for h in heights]
     result, = parse(lines, book("Hobbit", *range(len(heights))))
     assert (result["title"], result["sure"], result["readable"]) == ("Hobbit", sure, sure)
+
+
+@pytest.mark.parametrize("level, width, sure", [(None, 1600, True), (None, 1599, False), (2, 3000, False)])
+def test_close_up_of_a_few_shelves_counts_as_readable(level, width, sure):
+    """Kesik kitaplık görünmeyen katlara da bölünür, alçak bant uzaktan çekildiği anlamına gelmez."""
+    result, = parse([SpineLine("HOBBIT", 7, level, [0, 0, width, 420], 0.8)], book("Hobbit", 0))
+    assert (result["sure"], result["readable"]) == (sure, sure)

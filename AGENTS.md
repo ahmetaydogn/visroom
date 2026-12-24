@@ -149,7 +149,8 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   Masadaki yığınları listeye katma. Videoda en çok üç kareyi kullan. Gözlem başına ilk 300 satırı
   aynı `vlm_budget` içinde tek metin isteğiyle `cloud_vlm_model` modeline gönder. Yalnızca bozuk yanıtı
   bir kez yinele. `book_candidates.py` içindeki istemi koru. Raf katı özgün fotoğrafta `MIN_BAND_HEIGHT` (600 px)
-  altındaysa hiçbir kitap hazır seçilmez (`readable=false`): sırtlar okunmayınca model gerçek kitap adları uyduruyor. Başlığın her kelimesi bildirilen satırlarda
+  altındaysa hiçbir kitap hazır seçilmez (`readable=false`): sırtlar okunmayınca model gerçek kitap adları uyduruyor.
+  Kesik kitaplıkta görünen kat sayısı bilinmediği için `MIN_CLIPPED_WIDTH` (1600 px genişlik) de yeterlidir. Başlığın her kelimesi bildirilen satırlarda
   geçmeli. Aynı adlı farklı yazarları ayır. Aynı rafta kat çelişirse katı, raflar çelişirse konumu boş bırak.
 - `GET /observations/{id}/books` adayları güncel çapa adıyla verir. Kayıtlı ad ve takma adlarla
   `spine_key` üzerinden tam eşleşenleri gösterme. `books.js` emin olunanları seçili sunar.
@@ -310,7 +311,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   rollback sonrasında satırları okur. Hata durumunda yeni dosyaları kaldır ve taslağı koru.
 
 ## Komutlar
-GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **1905 passed**.
+GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **1908 passed**.
 Arayüz testlerini proje kökünde `node --test backend/tests/web.test.mjs` ile de çalıştırabilirsin.
 Node bulunmazsa pytest yalnızca bu adımı atlar.
 

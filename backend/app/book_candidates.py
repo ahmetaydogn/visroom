@@ -11,6 +11,9 @@ MAX_LINES = 300
 # Raf katı özgün fotoğrafta bundan alçaksa sırtlar okunmuyor ve model gerçek kitap adları uyduruyor. Aynı salon
 # fotoğrafı küçültülerek ölçüldü: 1037 px'te emin olunanların %91'i, 675 px'te %82'si, 495 px'te %70'i doğruydu.
 MIN_BAND_HEIGHT = 600
+# Üstü veya altı kesik kitaplıkta kaç katın göründüğü bilinmez: iki katlık yakın çekim de kayıtlı kat sayısına bölünür
+# ve bantlar olduğundan alçak çıkar. Orada ölçü genişliktir (aynı fotoğrafta 600 px'lik kat 1583 px genişliğe denkti).
+MIN_CLIPPED_WIDTH = 1600
 BOOK_PROMPT = (
     "The numbered lines are raw OCR readings of book spines from one photo of a home bookshelf, mostly Turkish. "
     "Make a clean list of the distinct books. Rules: merge readings of the same book; keep separate volumes "
@@ -33,6 +36,12 @@ class SpineLine:
     bbox: list[float]
     confidence: float
 
+    @property
+    def readable(self) -> bool:
+        x1, y1, x2, y2 = self.bbox
+        clipped = self.shelf_level is None  # kesik kitaplıkta kat yazılmaz
+        return y2 - y1 >= MIN_BAND_HEIGHT or (clipped and x2 - x1 >= MIN_CLIPPED_WIDTH)
+
 
 def book_prompt(lines: list[SpineLine]) -> str:
     # Okumanın içindeki satır sonları numaralandırmayı değiştirmesin.
@@ -53,7 +62,7 @@ class _Book:
         best = max(sources, key=lambda line: line.confidence)
         same_anchor = all(line.anchor_id == best.anchor_id for line in sources)
         same_level = same_anchor and all(line.shelf_level == best.shelf_level for line in sources)
-        readable = any(line.bbox[3] - line.bbox[1] >= MIN_BAND_HEIGHT for line in sources)
+        readable = any(line.readable for line in sources)
         return {
             "key": key, "title": self.title, "author": self.author, "sure": self.sure and readable, "readable": readable,
             "anchor_id": best.anchor_id if same_anchor else None,
