@@ -27,6 +27,11 @@ from .vision import JobTimeoutException
 log = logging.getLogger(__name__)
 KINDS = {kind.type: kind for kind in (*ANCHOR_KINDS, *ITEM_KINDS)}
 SPEECH_FPS = 4
+# "Burası bizim odamız" ve "burası benim tarafım" cümlelerinden model `room`, `corner` ve `side` nesneleri çıkarıyor.
+PLACES = {
+    "room", "house", "home", "apartment", "flat", "dormitory", "dorm", "balcony", "kitchen", "bathroom", "hallway",
+    "corridor", "entrance", "wall", "floor", "ceiling", "corner", "area", "side", "space", "section",
+}
 
 PARSE = """A user wrote this Turkish note about photos of their room: %s
 List the separate physical objects the note talks about. Ignore a surface or place that is only used to say where something is, unless the note also says whose it is or names it.
@@ -74,6 +79,12 @@ class NoteObject(NamedTuple):
     @property
     def prompt(self) -> str:
         return ", ".join(self.search) if self.type == "other" else KINDS[self.type].detector_prompt
+
+    @property
+    def is_place(self) -> bool:
+        """Oda, duvar veya köşe takip edilecek eşya değildir. "wall clock" ve "floor lamp" ise eşyadır."""
+        word = self.search[0]
+        return self.type == "other" and (word in PLACES or word.endswith(("room", " corner", " area", " side")))
 
     @property
     def supported(self) -> bool:
@@ -428,6 +439,8 @@ def process_note(files: DraftFiles, draft: Draft, anchors, items, check_crop, ke
                 return  # Videoda yalnızca arka plan sohbeti olabilir, bu bir hata değildir.
             candidates, missing = [], []
             for obj in objects:
+                if obj.is_place:
+                    continue
                 if obj.supported:
                     candidates.append(obj)
                 else:

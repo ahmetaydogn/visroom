@@ -60,7 +60,8 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   Not, `note_missing` ad listesi ve `note_failed` bayrağı yalnızca geçici taslakta tutulur. Eski taslaklarda
   bunlar sırasıyla `None`, `[]` ve `False` olur. Paylaşım ayrıntıları `docs/bulut.md` içindedir.
 - `discover_room` GPU kilidini bıraktıktan, öneri denetimi ve ad düzeltmesi bittikten sonra `worker/notes.py`
-  çalışır. Yerel öneri olmasa da notu işle. En fazla 12 geçerli nesne al. Kitap, bilinmeyen mobilya ve
+  çalışır. Yerel öneri olmasa da notu işle. En fazla 12 geçerli nesne al. Oda, duvar ve köşe gibi
+  yerleri (`NoteObject.is_place`) sessizce atla: “burası odamız” sözü eşya olarak kaydolmuştu. Kitap, bilinmeyen mobilya ve
   80 karaktere sığmayan eşya istemlerini eksiklere yaz. Geçerli nesne yoksa veya aramaların
   hepsi hata verirse `note_failed=true` ile özgün önerileri koru. Tek nesnedeki hatayı eksiklere yaz, diğerlerini
   uygula. Denetim yanıt vermezse `check=None` kalır. FIND ve TIGHT içinde görseller sorudan önce gelir. Taslak `done` olur. `JobTimeoutException` aynen yükselir.

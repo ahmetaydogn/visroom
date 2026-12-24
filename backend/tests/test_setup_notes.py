@@ -489,3 +489,26 @@ def test_background_talk_is_not_reported_as_failure(spoken, answer, failed):
     spoken.chat.side_effect = [answer]
     draft = spoken.run()
     assert draft.speech and draft.note_failed == failed and not draft.note_missing
+
+
+@pytest.mark.parametrize("search,place", [
+    (("room", "bedroom"), True), (("living room",), True), (("bedroom",), True), (("kitchen corner", "kitchen"), True),
+    (("side", "area"), True), (("balcony",), True), (("wall",), True),
+    (("wall clock", "clock"), False), (("floor lamp",), False), (("rug", "carpet"), False),
+    (("wall outlet", "socket"), False), (("cube", "side"), False),
+])
+def test_places_are_not_items(search, place):
+    """Gerçek videoda "burası odamız" sözü komodinin üstünde duran bir eşya olarak kaydedilmişti."""
+    assert WATCH._replace(type="other", search=search).is_place == place
+
+
+def test_known_kind_is_never_a_place():
+    assert not WATCH._replace(type="desk", search=("side", "table")).is_place
+
+
+def test_note_with_only_a_place_is_neither_missing_nor_failed(setup):
+    room = WATCH._replace(name="Odamız", type="other", search=("room",))
+    setup.chat.side_effect = [json.dumps([room._asdict()])]
+    draft = setup.run()
+    assert not draft.note_failed and not draft.note_missing and not draft.suggestions
+    assert setup.chat.call_count == 1
