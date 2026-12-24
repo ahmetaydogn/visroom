@@ -14,7 +14,8 @@ from PIL import Image
 
 from app.config import get_settings
 from app.drafts import Draft, DraftFiles, Photo
-from app.kinds import ANCHOR_KINDS, CHECK_LABELS, ITEM_KINDS
+from app.kinds import ANCHOR_KINDS, CHECK_LABELS, CHECK_RENAMES, ITEM_KINDS, renamed_kind
+from app.models import Anchor, Room
 from app.spatial import Box
 from app.worker import discovery, vlm
 from app.worker.vision import Detection
@@ -304,3 +305,68 @@ def test_only_a_confirmed_weak_chair_is_preselected(setup, reply, selected):
     chair, bed = setup.run()
     assert (chair.type, chair.selected) == ("chair", selected)
     assert (bed.type, bed.selected) == ("bed", False)
+
+
+@pytest.mark.parametrize("kind_type,answer,expected", [
+    ("sofa", "yatak ve yorgan", "Yatak"), ("sofa", "yatak veya koltuk", None), ("sofa", "köpek yatağı", None),
+    ("sofa", "yatak başlığı", None), ("stool", "Bej Renkli Sandalye", "Sandalye"),
+    ("nightstand", "KİTAPLIK veya raf birimi", "Kitaplık"), ("nightstand", "kitap rafı", "Kitaplık"),
+    ("nightstand", "duvar rafı", None), ("nightstand", "Ahşap gardrop", "Dolap"), ("shelf", "gardırop", "Dolap"),
+    ("desk", "ofis sandalyesi", None), ("nightstand", "bilgisayar kasası", None), ("cup", "sandalye", None),
+])
+def test_only_measured_renames_are_accepted(kind_type, answer, expected):
+    kind = renamed_kind(kind_type, answer)
+    assert (kind and kind.name) == expected
+    types = {k.type for k in ANCHOR_KINDS}
+    assert types >= CHECK_RENAMES.keys() | set().union(*CHECK_RENAMES.values())
+
+
+def _answer(answers):
+    """Etikete göre yanıtla. Listede olmayan öneri doğrulanır."""
+    def respond(messages, **kwargs):
+        text = messages[0]["content"][0]["text"]
+        name = next((n for label, n in answers.items() if f'as "{label}"' in text), None)
+        return json.dumps({"object": name or "doğru", "correct": name is None})
+    return respond
+
+
+def test_checked_name_replaces_the_wrong_kind(setup):
+    setup.detections[:] = [
+        Detection("couch", Box(100, 300, 600, 700), 0.85), Detection("couch", Box(650, 300, 950, 700), 0.6),
+    ]
+    setup.chat.side_effect = _answer({"sofa or couch": "yatak"})
+    row, = setup.run()
+    assert (row.type, row.name, row.renamed_from, row.detector_prompt) == ("bed", "Yatak", "Koltuk", "bed")
+    assert (row.check, row.selected, row.seen_count, row.key) == ("ok", True, 1, "sofa-1")
+    public, = setup.files.public(setup.files.load())["suggestions"]
+    assert public["renamed_from"] == "Koltuk"
+
+
+@pytest.mark.parametrize("known", ["öneri", "oda"])
+def test_checked_name_never_adds_a_second_anchor_of_the_same_kind(setup, db_session, known):
+    setup.detections[:] = [Detection("stool", Box(100, 100, 300, 400), 0.52)]
+    if known == "öneri":
+        setup.detections.append(Detection("chair", Box(500, 100, 800, 600), 0.39))
+    else:
+        room = Room(name="Oda")
+        db_session.add(room)
+        db_session.flush()
+        db_session.add(Anchor(room_id=room.id, name="Koltuğum", detector_prompt="chair"))
+        db_session.commit()
+        draft = setup.files.load()
+        draft.room_id = room.id
+        setup.files.save(draft)
+    setup.chat.side_effect = _answer({"stool or small side table": "bej renkli sandalye"})
+    row = next(s for s in setup.run() if s.key == "stool-1")
+    assert (row.type, row.name, row.check, row.selected, row.renamed_from) == ("stool", "Sehpa", "doubt", False, None)
+
+
+def test_two_rejected_boxes_with_the_same_new_name_give_one_suggestion(setup):
+    setup.detections[:] = [
+        Detection("nightstand", Box(100, 100, 300, 400), 0.55), Detection("shelving unit", Box(500, 100, 800, 600), 0.45),
+    ]
+    setup.chat.side_effect = _answer({
+        "nightstand, chest of drawers or small cabinet": "gardrop", "bookshelf or shelving unit": "ahşap gardırop",
+    })
+    rows = {s.key: (s.name, s.check) for s in setup.run()}
+    assert rows == {"nightstand-1": ("Dolap", "ok"), "shelf-1": ("Kitaplık", "doubt")}

@@ -18,7 +18,7 @@ from ..db import SessionLocal
 from ..drafts import MAX_VIDEO_FRAMES, Draft, DraftFiles, Photo, SimilarItem, Suggestion
 from ..gpulock import gpu_lock, unload_ollama_if_loaded
 from ..kesfet import dedupe_room_anchors
-from ..kinds import ANCHOR_KINDS, CHECK_LABELS, CHECK_SELECTS, DEFAULT_MIN_CONFIDENCE, ITEM_KINDS, Kind
+from ..kinds import ANCHOR_KINDS, CHECK_LABELS, CHECK_SELECTS, DEFAULT_MIN_CONFIDENCE, ITEM_KINDS, Kind, renamed_kind
 from ..media import mask_local_paths, open_media_image
 from ..models import Anchor, Item, ItemReference
 from ..spatial import SAME_OBJECT_IOU, Box, is_edge_clipped
@@ -260,6 +260,20 @@ def _check_suggestions(files: DraftFiles, draft: Draft) -> None:
                     suggestion.selected = True
 
 
+def use_checked_names(suggestions: list[Suggestion], existing_anchors: tuple[str, ...]) -> None:
+    """Denetim "koltuk değil, yatak" dediyse ve yatak henüz yoksa öneriyi yatak olarak sun. Tarama istemi değişmez:
+    sandalyeyi "stool" ile de aramak gerçek videoda üstündeki çantayı kaybettirdi."""
+    occupied = {word for prompt in existing_anchors for word in prompt_list(prompt)}
+    present = {s.type for s in suggestions if s.check != "doubt"}
+    for s in sorted(suggestions, key=lambda s: -s.confidence):
+        kind = renamed_kind(s.type, s.check_object or "") if s.check == "doubt" else None
+        if kind is None or kind.type in present or occupied.intersection(prompt_list(kind.detector_prompt)):
+            continue
+        present.add(kind.type)
+        s.renamed_from, s.name, s.type, s.detector_prompt = s.name, kind.name, kind.type, kind.detector_prompt
+        s.check, s.selected, s.seen_count, s.seen_photo_index = "ok", True, 1, None
+
+
 def discover_room(draft_id: str) -> None:
     try:
         files = DraftFiles(get_settings().media_dir, draft_id)
@@ -285,6 +299,7 @@ def discover_room(draft_id: str) -> None:
         draft.suggestions = select_suggestions(photos, anchors, items)
         if get_settings().setup_check_active and draft.suggestions:
             _check_suggestions(files, draft)
+            use_checked_names(draft.suggestions, anchors)
         draft.status = "done"
     except JobTimeoutException:
         draft.status = "failed"

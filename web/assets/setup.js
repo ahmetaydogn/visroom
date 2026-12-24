@@ -291,6 +291,7 @@ function choice(s, number, mark, saved, video) {
   }
   fields.append(nameField);
   if (s.check === "doubt") fields.append(hint(`Denetim: Bu, ${s.name} olmayabilir. Fotoğrafa bak.`));
+  if (s.renamed_from) fields.append(hint(`Denetim: ${s.renamed_from} değil, ${s.name} gibi görünüyor. Fotoğrafa bak.`));
   const levels = input("shelf_levels", "İsteğe bağlı", { type: "number", min: 1, value: saved?.levels ?? "" });
   if (s.type === "shelf") fields.append(field("Raf sayısı", levels));
   if (s.seen_count > 1) {

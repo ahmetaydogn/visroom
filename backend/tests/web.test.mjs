@@ -809,12 +809,13 @@ test("Şüpheli öneri grubunun sonuna gelir, notu görünür ve kullanıcı se�
     photos: [0, 1].map(i => ({ width: 500, height: 500, preview_url: base + "/photos/" + i })),
     suggestions: [
       ["anchor", "chair", "Sandalye", "doubt", "kutu"],
+      ["anchor", "bed", "Yatak", "ok", "yatak ve yorgan", "Koltuk"],
       ["anchor", "desk", "Masa", "ok", "çalışma masası"],
       ["item", "cup", "Bardak", "doubt", "tuvalet kağıdı"],
       ["item", "pen", "Kalem", null, null],
       ["item", "wallet", "Cüzdan", "ok", "cüzdan"],
-    ].map(([category, type, name, check, check_object]) => ({
-      category, type, name, check, check_object, detector_prompt: type, selected: check !== "doubt", similar_items: [],
+    ].map(([category, type, name, check, check_object, renamed_from = null]) => ({
+      category, type, name, check, check_object, renamed_from, detector_prompt: type, selected: check !== "doubt", similar_items: [],
       key: type + "-1", bbox: [50, 50, 270, 270], photo_index: check === "doubt" ? 0 : 1,
       image_url: base + "/suggestions/" + type + "-1/image",
     })),
@@ -825,14 +826,15 @@ test("Şüpheli öneri grubunun sonuna gelir, notu görünür ve kullanıcı se�
   const rows = tree(page).filter(n => n.className?.startsWith("proposal-row "));
   const checks = rows.map(row => tree(row).find(n => n.type === "checkbox"));
   assert.deepEqual(checks.map(n => n["aria-label"]),
-    ["1. Masa seç", "2. Sandalye seç", "3. Kalem seç", "4. Cüzdan seç", "5. Bardak seç"]);
-  assert.deepEqual(checks.map(n => n.checked), [true, false, true, true, false]);
-  assert.match(rows[1].textContent, /Denetim: Bu, Sandalye olmayabilir\. Fotoğrafa bak\./);
-  assert.match(rows[4].textContent, /Denetim: Bu, Bardak olmayabilir/);
+    ["1. Yatak seç", "2. Masa seç", "3. Sandalye seç", "4. Kalem seç", "5. Cüzdan seç", "6. Bardak seç"]);
+  assert.deepEqual(checks.map(n => n.checked), [true, true, false, true, true, false]);
+  assert.match(rows[0].textContent, /Denetim: Koltuk değil, Yatak gibi görünüyor\. Fotoğrafa bak\./);
+  assert.match(rows[2].textContent, /Denetim: Bu, Sandalye olmayabilir\. Fotoğrafa bak\./);
+  assert.match(rows[5].textContent, /Denetim: Bu, Bardak olmayabilir/);
   assert.doesNotMatch(page.textContent, /tuvalet kağıdı|kutu olabilir/);  // modelin tarifi tuhaf olabiliyor
-  assert.equal(page.textContent.match(/Denetim:/g).length, 2);
+  assert.equal(page.textContent.match(/Denetim:/g).length, 3);
   assert.deepEqual(tree(page).filter(n => n.className === "setup-frame").map(n => n.hidden), [true, false]);
-  checks[4].checked = true;
+  checks[5].checked = true;
   const form = tree(page).find(n => n.tag === "form");
   assert.deepEqual(form.oninput().items.map(row => row.key), ["pen-1", "wallet-1", "cup-1"]);
   assert.equal(history.state.choices["cup-1"].checked, true);

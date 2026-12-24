@@ -1,6 +1,9 @@
 """Bulma ve kayıtta aynı istemleri kullan. places.js ile eşitliği test edilir."""
 
+import re
 from typing import NamedTuple
+
+from .textmatch import normalize
 
 DEFAULT_MIN_CONFIDENCE = 0.35
 
@@ -92,3 +95,24 @@ CHECK_LABELS = {
     "tvstand": "TV stand",
     "wardrobe": "closet or wardrobe",
 }
+
+# Denetimin reddettiği mobilyaya verdiği ad yalnızca ölçülen çiftlerde kullanılır: 200 karede 18 yeni adın 17'si gözle
+# doğrulandı. Masada önündeki sandalyenin adını da söyleyebildiği için diğer çiftler kapalıdır.
+CHECK_RENAMES = {
+    "sofa": {"bed"}, "stool": {"chair"}, "nightstand": {"shelf", "wardrobe"}, "shelf": {"wardrobe"},
+}
+_CHECK_NAMES = {
+    "bed": r"yatak( ve yorgan)?",
+    "chair": r"(.* )?sandalye(si)?",
+    "shelf": r"(.* )?(kitaplık|kitap rafı)( veya .*)?",
+    "wardrobe": r"(.* )?(gard[ıi]?rop|wardrobe)",
+}
+
+
+def renamed_kind(kind_type: str, answer: str) -> Kind | None:
+    """Denetimin yanıtındaki ad başka bir mobilya türüyse o türü döndür."""
+    text = normalize(answer)
+    return next((
+        kind for kind in ANCHOR_KINDS
+        if kind.type in CHECK_RENAMES.get(kind_type, ()) and re.fullmatch(_CHECK_NAMES[kind.type], text)
+    ), None)

@@ -46,6 +46,7 @@ class Suggestion(BaseModel):
     selected: bool
     check: Literal["ok", "doubt"] | None = None
     check_object: str | None = Field(default=None, max_length=40)
+    renamed_from: str | None = None  # denetim türü düzelttiyse dedektörün verdiği ad
     seen_count: int = 1
     seen_photo_index: int | None = None
     similar_items: list[SimilarItem] = Field(default_factory=list)
