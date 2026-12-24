@@ -14,7 +14,8 @@ import { Feedback, mapErrors, message, poll, removeRecord, request, scanUpload }
 import { changes } from "../../web/assets/forms.js";
 import { showError, whileDisabled, wait } from "../../web/assets/dom.js";
 import { active, scanRooms, scans, stateLabel } from "../../web/assets/scans.js";
-import { resultText } from "../../web/assets/scan.js";
+import { bookSelection } from "../../web/assets/books.js";
+import { resultText, scan } from "../../web/assets/scan.js";
 import {
   boxGeometry, placeBadges, selectionBody, selectionLabel, setup, setupRoute, validateSetupFiles,
 } from "../../web/assets/setup.js";
@@ -172,6 +173,8 @@ test("Bulut, kapalı ve bilinmeyen durumlar ayrı anlatılır", () => {
   assert.doesNotMatch(privacy(s, true), /kitap sırtı/);
   s.vlm_enabled = true;
   assert.match(privacy(s, true), /işaretli fotoğraf, video karesi veya kitap sırtı/);
+  assert.match(privacy(s, true), /kitap sırtı metinleri.*temizlemek için buluta/);
+  assert.doesNotMatch(privacy({ ...s, vlm_provider: "ollama" }, true), /buluta/);
   for (const scan of [false, true]) assert.doesNotMatch(privacy(null, scan), /bu bilgisayarda|bulut/);
 });
 
@@ -498,6 +501,114 @@ test("Rozetler kenarda ve aynı noktada da ayrılır, görünmeyen sekme atlanı
 function tree(node) {
   return node instanceof Node ? [node, ...node.children.flatMap(tree)] : [];
 }
+
+test("Raftaki 60 kitap tek tek bağlantı olur ve satırlara sarılabilir", t => {
+  stubDom(t);
+  const rows = Array.from({ length: 60 }, (_, i) => ({
+    item: { id: i + 1, name: "Kitap " + i + "x".repeat(150), detector_prompt: "book" },
+    last_seen: { anchor_id: 3, relation: "inside", shelf_level: 2, seen_at: "2020-01-01" },
+  }));
+  const scene = roomScene(rooms, [], new Map());
+  const area = name => tree(scene.root).find(n => n.className === "objects shelf-items " + name);
+  // Sekiz kitaba kadar adlar sırtın üstünde okunur.
+  scene.update(rows.slice(0, 8));
+  assert.equal(tree(area("spines")).filter(n => n.tag === "a").length, 8);
+  assert.ok(!area("packed") && !tree(scene.root).some(n => n.tag === "details"));
+  // Daha kalabalık rafta sırtlar incelir, adlar listeye geçer. Diğer eşyalar kendi boyutunda kalır.
+  const remote = { item: { id: 99, name: "Kumanda", detector_prompt: "remote control" }, last_seen: rows[0].last_seen };
+  scene.update([...rows, remote]);
+  const spines = tree(area("packed")).filter(n => n.dataset?.item);
+  assert.deepEqual(spines.map(n => n.dataset.item), rows.map(r => r.item.id));
+  assert.ok(spines.every(n => n.tag === "span") && spines[0].title === rows[0].item.name);
+  const names = tree(scene.root).find(n => n.tag === "details");
+  assert.match(names.textContent, /Kitapların adları \(60\)/);
+  assert.equal(tree(names).filter(n => n.tag === "a").length, 60);
+  assert.match(names.textContent, /2\. raf/);
+  assert.ok(tree(scene.root).some(n => n.tag === "a" && n.dataset?.item === 99));
+  const css = readFileSync(new URL("../../web/assets/app.css", import.meta.url), "utf8");
+  assert.match(css, /\.packed \.spine \{ width: 100%;/);
+  assert.match(css, /\.shelf-items\.spines\s*\{[^}]*max-width: 100%;[^}]*flex-wrap: wrap;/);
+});
+
+test("Tarama, raftan okunanları seçer, düzenlemeyi hatada korur ve ekledikten sonra sonuçlara odaklanır", async t => {
+  const Element = stubDom(t);
+  const page = new Element("div");
+  const find = fn => tree(page).find(fn);
+  const byText = text => find(node => node.tag === "button" && node.textContent === text);
+  const books = [
+    { key: "a", title: "Dune", sure: true, readable: true, author: "Frank Herbert", anchor_name: "Kitaplık", shelf_level: 2 },
+    { key: "b", title: "<Hobbit>", sure: false, readable: true, author: null, anchor_name: null },
+  ];
+  const sent = [];
+  let reads = 0, refreshes = 0;
+  await scan({
+    id: 5, signal: new AbortController().signal, page, title: new Element("h1"),
+    privacy: () => new Element("p"), refresh: () => refreshes++,
+    api: async (path, body) => {
+      if (path === "/rooms") return [{ id: 2, name: "Oda" }];
+      if (path === "/observations/5") return { room_id: 2, status: "done", source: "video" };
+      if (path === "/observations/5/sightings") {
+        reads++;
+        return sent.length < 2 ? [] : [{ item_id: 6, item: "Dune I", anchor_id: 2, relation: "inside" }];
+      }
+      assert.equal(path, "/observations/5/books");
+      if (!body) return sent.length < 2 ? books : [];
+      sent.push(body);
+      if (sent.length === 1) throw new Feedback("Bir kez daha dene.");
+      return { added: [{ id: 6 }, { id: 7 }], skipped: [], unlocated: 1 };
+    },
+  });
+  const checks = tree(page).filter(n => n.type === "checkbox");
+  const form = find(n => n.tag === "form");
+  const details = find(n => n.tag === "details");
+  assert.deepEqual(checks.map(n => n.checked), [true, false]);
+  assert.ok(!details.open && details.textContent.includes("Emin olunamayanlar (1)"));
+  assert.ok(byText("1 kitabı ekle"));
+  assert.match(page.textContent, /Frank Herbert · Kitaplık · 2. raf/);
+  assert.doesNotMatch(page.textContent, /yaklaşıp/);
+  byText("Seçimi temizle").onclick();
+  assert.ok(byText("0 kitabı ekle").disabled);
+  byText("Tümünü seç").onclick();
+  assert.ok(details.open && byText("2 kitabı ekle"));
+  checks[0].checked = false;
+  checks[0].onchange();
+  assert.ok(byText("1 kitabı ekle"));
+  byText("Tümünü seç").onclick();
+  const name = find(n => n.name === "a");
+  name.value = "  Dune I ";
+  const submit = () => form.onsubmit({ preventDefault() {} });
+  await submit();
+  assert.match(page.textContent, /Bir kez daha dene/);
+  assert.deepEqual(sent, [{ books: [{ key: "a", name: "Dune I" }, { key: "b", name: "<Hobbit>" }] }]);
+  assert.equal(name.value, "  Dune I ");
+  assert.ok(checks.every(n => n.checked && !n.disabled) && !byText("2 kitabı ekle").disabled);
+  await Promise.all([submit(), submit()]);
+  assert.equal(sent.length, 2);
+  assert.equal(reads, 2);
+  assert.equal(refreshes, 1);
+  assert.doesNotMatch(page.textContent, /Raftan okunan kitaplar|Emin olunamayanlar/);
+  assert.match(page.textContent, /1 eşyanın konumu doğrulandı/);
+  assert.match(find(n => n.focused).textContent, /2 kitap eklendi.*1 kitap için konum/);
+});
+
+test("Uzaktan çekilen rafta kitaplar işaretsiz ve açık listelenir, yaklaşma önerisi görünür", t => {
+  stubDom(t);
+  const book = { key: "a", title: "Dune", sure: false, readable: false, author: null, anchor_name: "Kitaplık" };
+  const root = bookSelection({}, "/observations/5/books", [book], () => {});
+  assert.match(root.textContent, /Rafa yaklaşıp yeniden çekersen/);
+  assert.ok(tree(root).find(n => n.tag === "details").open);
+  assert.ok(tree(root).every(n => n.type !== "checkbox" || !n.checked));
+});
+
+test("Adayı olmayan taramada kitap bölümü çizilmez", async t => {
+  const Element = stubDom(t);
+  const page = new Element("div");
+  await scan({ id: 4, page, title: new Element("h1"), signal: new AbortController().signal,
+    api: async path => path === "/observations/4" ? { status: "done", source: "photo" } : [],
+    privacy: () => new Element("p") });
+  assert.match(page.textContent, /Sonuçlar/);
+  assert.doesNotMatch(page.textContent, /Raftan okunan kitaplar|Durumu yenile/);
+});
 
 test("Kurulum çizimi orta sehpayı sehpadan ayırır ve özel eşya adını gösterir", t => {
   stubDom(t);

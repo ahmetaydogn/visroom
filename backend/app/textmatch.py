@@ -32,6 +32,12 @@ def _fold_spine(text: str) -> list[str]:
     return normalize(text).translate(_SPINE_FOLD).split()
 
 
+def spine_key(text: str) -> str:
+    """Adayları birebir karşılaştırırken yabancı başlıklardaki aksanları da katla."""
+    plain = "".join(c for c in unicodedata.normalize("NFD", text) if not unicodedata.combining(c))
+    return " ".join(_fold_spine(plain))
+
+
 def match_spine_titles(
     raw_titles: list[str], catalog: list[tuple[int, list[str]]], min_ratio: float = 0.72,
 ) -> list[int]:

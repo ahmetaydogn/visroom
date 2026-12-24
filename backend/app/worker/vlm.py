@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TypeVar
 
 import httpx
@@ -19,6 +20,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .. import cloud_ai
+from ..book_candidates import SpineLine, book_prompt, parse_book_candidates
 from ..config import Settings, get_settings
 from ..llm import strip_thinking
 from ..spatial import Box
@@ -124,7 +126,10 @@ def _encode(image: Image.Image) -> str:
     return base64.b64encode(buf.getvalue()).decode()
 
 
-def _chat(encoded: str, prompt: str, num_predict: int, *, repeat_penalty: float | None = None) -> str | None:
+def _chat(
+    encoded: str, prompt: str, num_predict: int, *, repeat_penalty: float | None = None,
+    usage: cloud_ai.TokenUsage | None = None,
+) -> str | None:
     if vlm_budget_exhausted():
         return None
     s = get_settings()
@@ -141,7 +146,7 @@ def _chat(encoded: str, prompt: str, num_predict: int, *, repeat_penalty: float 
             # Kısa yanıtta akıl yürütme, OCR'de uzun başlık listesi için pay bırak.
             return cloud_ai.chat_completion(
                 messages, model=s.cloud_vlm_model, max_tokens=64 if num_predict <= 16 else max(num_predict, 1024),
-                temperature=0, timeout=timeout, settings=s,
+                temperature=0, timeout=timeout, settings=s, usage=usage,
             )
 
         options: dict[str, int | float] = {"temperature": 0, "num_predict": num_predict}
@@ -484,9 +489,9 @@ def parse_spine_list(text: str) -> list[str]:
     return _parse_spines(text) or []
 
 
-def _read_titles(encoded: str, prompt: str, retries: int) -> list[str]:
+def _read_titles(encoded: str, prompt: str, retries: int, usage: cloud_ai.TokenUsage | None) -> list[str]:
     for _ in range(retries + 1):
-        text = _chat(encoded, prompt, 512, repeat_penalty=1.2)
+        text = _chat(encoded, prompt, 512, repeat_penalty=1.2, usage=usage)
         titles = _parse_spines(text) if text else None
         if titles is not None:
             return titles
@@ -497,11 +502,12 @@ def _read_titles(encoded: str, prompt: str, retries: int) -> list[str]:
 def read_book_spines(
     image: Image.Image, box: Box, catalog: list[str], *, orientation: str = "stack",
     pad_frac: float = 0.08, retries: int = 1, reverse: bool = False,
+    usage: cloud_ai.TokenUsage | None = None,
 ) -> list[str]:
     """Yalnızca Vision boşaltıldıktan sonra çağrılır. Tam fotoğrafı asla yedek olarak gönderme.
     Dikey sırtlı raf şeridi saat yönünün tersine 90° döndürülür. `reverse`: yalnızca dikey sırtlı parçaları bu kez
     saat yönünde döndürüp oku. VLM kataloğu görmediği için ikinci yöne eşleşmeye bakan çağıran karar verir."""
-    if not catalog:
+    if not catalog and (orientation != "shelf" or not book_listing_enabled(get_settings())):
         return []
     encoded = []
     try:
@@ -514,5 +520,39 @@ def read_book_spines(
     except ValueError:
         return []
     prompt = spine_question(orientation)
-    readings = [_read_titles(part, prompt, retries) for part in encoded]
+    readings = [_read_titles(part, prompt, retries, usage) for part in encoded]
     return readings[0] if len(readings) == 1 else merge_titles(readings)
+
+
+def book_listing_enabled(s: Settings) -> bool:
+    return s.vlm_enabled and s.vlm_provider == "openai_compat"
+
+
+def clean_book_candidates(
+    lines: list[SpineLine], seen_at: datetime, *, usage: cloud_ai.TokenUsage | None = None,
+) -> list[dict]:
+    """Bütün kareler için yalnızca numaralı metni gönder. Ağ hatası taramayı düşürmez."""
+    s = get_settings()
+    if not lines or not book_listing_enabled(s):
+        return []
+    messages = [{"role": "user", "content": book_prompt(lines)}]
+    for _ in range(2):
+        if vlm_budget_exhausted() or (timeout := _request_timeout()) <= 0:
+            return []
+        try:
+            text = cloud_ai.chat_completion(
+                messages, model=s.cloud_vlm_model, temperature=0, max_tokens=4096,
+                timeout=timeout, settings=s, usage=usage,
+            )
+            if vlm_budget_exhausted():
+                return []
+            return parse_book_candidates(strip_thinking(text or ""), lines, seen_at)
+        except (ValueError, RecursionError):
+            continue
+        except JobTimeoutException:
+            raise
+        except Exception as exc:
+            log.warning("Kitap listesi isteği başarısız oldu (%s)", type(exc).__name__)
+            return []
+    log.warning("Kitap listesi için geçerli yanıt alınamadı")
+    return []

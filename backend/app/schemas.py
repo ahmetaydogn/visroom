@@ -221,6 +221,42 @@ class ObservationListOut(ObservationOut):
     preview_url: str | None
 
 
+class BookCandidateOut(BaseModel):
+    key: str
+    title: str
+    author: str | None
+    sure: bool
+    readable: bool  # raf katı fotoğrafta sırtları okutacak kadar büyük mü
+    anchor_id: int | None
+    anchor_name: str | None
+    shelf_level: int | None
+    bbox: list[float] | None
+    confidence: float
+    seen_at: datetime
+
+
+class BookSelection(BaseModel, extra="forbid"):
+    key: str
+    name: ItemName
+
+
+class BooksIn(BaseModel, extra="forbid"):
+    books: list[BookSelection] = Field(min_length=1, max_length=200)
+
+    @field_validator("books")
+    @classmethod
+    def distinct_keys(cls, books: list[BookSelection]) -> list[BookSelection]:
+        if len({book.key for book in books}) != len(books):
+            raise ValueError("Her kitap yalnızca bir kez seçilebilir.")
+        return books
+
+
+class BooksOut(BaseModel):
+    added: list[ItemOut]
+    skipped: list[str]
+    unlocated: int
+
+
 class ObservationSightingOut(BaseModel):
     sighting_id: int
     item_id: int

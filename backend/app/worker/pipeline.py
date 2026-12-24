@@ -16,6 +16,8 @@ from sqlalchemy import select, union_all
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
+from ..book_candidates import SpineLine
+from ..cloud_ai import TokenUsage
 from ..config import Settings, get_settings
 from ..db import SessionLocal
 from ..gpulock import gpu_lock, unload_ollama_if_loaded
@@ -38,8 +40,8 @@ from .vision import (
     scale_box, second_look, select_reference_box, select_shelf_with_fallback, with_depth, with_tv_stand,
 )
 from .vlm import (
-    ReferenceSearchError, ask_on, find_missing_items, find_reference, has_vertical_spines, read_book_spines,
-    reference_sample, vlm_budget, vlm_budget_exhausted,
+    ReferenceSearchError, ask_on, book_listing_enabled, clean_book_candidates, find_missing_items, find_reference,
+    has_vertical_spines, read_book_spines, reference_sample, vlm_budget, vlm_budget_exhausted,
 )
 
 log = logging.getLogger("visroom.worker")
@@ -535,10 +537,13 @@ def _missing_books(frame: _Frame, catalog: _Catalog) -> list[tuple[int, list[str
     return [(it.id, [it.name, *it.aliases]) for it in catalog.books if it.id not in known]
 
 
-def _read_frame_books(frame: _Frame, obs: Observation, catalog: _Catalog, missing: list[tuple[int, list[str]]]) -> None:
+def _read_frame_books(
+    frame: _Frame, obs: Observation, catalog: _Catalog, missing: list[tuple[int, list[str]]],
+    lines: list[SpineLine] | None,
+) -> None:
     frame.sightings.extend(_read_book_spines(
         frame.image, frame.work_img, obs, missing, catalog.stacks, frame.book_boxes, frame.anchor_boxes,
-        catalog.anchor_by_id, frame.anchor_conf, frame.depth, frame.to_orig, catalog.seen_at,
+        catalog.anchor_by_id, frame.anchor_conf, frame.depth, frame.to_orig, catalog.seen_at, lines,
     ))
 
 
@@ -700,21 +705,26 @@ def _process_photo(session, obs: Observation, created: list[str] | None = None) 
     _match_frame(v, frame, catalog, obs, s.match_threshold)
 
     # İki arama da konum doğrulamasından bağımsız açılabilir.
+    collect = book_listing_enabled(s) and not catalog.shelf_ids.isdisjoint(frame.anchor_boxes)
     check_locations = s.vlm_enabled and bool(frame.uncertain or catalog.books)
     if frame.anchor_boxes and (
-        check_locations or catalog.reference_items or (s.vlm_missing_items_enabled and _missing_items(frame, catalog))
+        collect or check_locations or catalog.reference_items
+        or (s.vlm_missing_items_enabled and _missing_items(frame, catalog))
     ):
         v.unload()
+        lines: list[SpineLine] | None = [] if collect else None
         with vlm_budget(s.vlm_budget_seconds):
             if catalog.reference_items:
                 _find_references([frame], obs, catalog, s)
             if s.vlm_enabled:
                 _ask_vlm(frame.work_img, frame.uncertain, frame.anchor_boxes, catalog.anchor_by_id, frame.depth)
                 missing = _missing_books(frame, catalog)
-                if missing:
-                    _read_frame_books(frame, obs, catalog, missing)
+                if missing or collect:
+                    _read_frame_books(frame, obs, catalog, missing, lines)
             if s.vlm_missing_items_enabled:
                 _find_frame_missing_items(frame, obs, catalog)
+            if lines:
+                obs.book_candidates = clean_book_candidates(lines, catalog.seen_at)
     # Konumu bulunamayan tespitler kaydedilmez: "son görüldü" bilgisini "konumu belirsiz" ile ezerlerdi.
     # (CLAUDE.md: yanlış konum, hiç konum olmamasından kötü; belirsiz kayıt da önceki doğru konumu gölgeler.)
     sightings = frame.sightings
@@ -780,6 +790,7 @@ def _video_vlm(frames: list[_Frame], obs: Observation, catalog: _Catalog) -> Non
 
     if catalog.reference_items:
         _find_references(frames, obs, catalog, s, sharpness)
+    lines: list[SpineLine] | None = [] if book_listing_enabled(s) else None
     if s.vlm_enabled:
         confirmed = confirmed_items([frame.sightings for frame in frames])
         _ask_video_locations(frames, catalog, confirmed, sharpness)
@@ -789,12 +800,14 @@ def _video_vlm(frames: list[_Frame], obs: Observation, catalog: _Catalog) -> Non
                 continue
             missing = _missing_books(frame, catalog)
             if all(item_id in confirmed for item_id, _ in missing):
-                continue
+                if lines is None or catalog.shelf_ids.isdisjoint(frame.anchor_boxes):
+                    continue
+                missing = []  # kesinleşen kitaplara yeni oy veya masa yığını okuması ekleme
             if area := _book_coverage(frame, catalog):
                 candidates.append((area, sharpness(frame), frame, missing))
         candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
         for _, _, frame, missing in candidates[:3]:
-            _read_frame_books(frame, obs, catalog, missing)
+            _read_frame_books(frame, obs, catalog, missing, lines)
 
     if s.vlm_missing_items_enabled and s.video_max_missing_vlm_frames > 0:
         located = {sg.item_id for frame in frames for sg in frame.sightings if sg.relation is not None}
@@ -805,6 +818,8 @@ def _video_vlm(frames: list[_Frame], obs: Observation, catalog: _Catalog) -> Non
         eligible.sort(key=sharpness, reverse=True)
         for frame in eligible[:s.video_max_missing_vlm_frames]:
             _find_frame_missing_items(frame, obs, catalog, located)
+    if lines:
+        obs.book_candidates = clean_book_candidates(lines, catalog.seen_at)
 
 
 def _extract_frames(obs: Observation, s: Settings) -> list[Image.Image]:
@@ -864,41 +879,69 @@ def _process_video(
 
 def _match_shelf_titles(
     image: Image.Image, box: Box, names: list[str], catalog: list[tuple[int, list[str]]],
+    readings: list[str] | None = None, usage: TokenUsage | None = None,
 ) -> list[int]:
     """Raf şeridini oku ve katalogla eşleştir. Dikey sırtlar iki yönde de basılabilir: ilk yön hiçbir kayıtlı kitapla
     eşleşmezse ters yönü dene. Katalog VLM'e gönderilmez, karar burada verilir."""
     # Dikey pay şeride zaten eklendi.
-    raw = read_book_spines(image, box, names, orientation="shelf", pad_frac=0)
+    options = {"usage": usage} if usage is not None else {}
+    raw = read_book_spines(image, box, names, orientation="shelf", pad_frac=0, **options)
+    if readings is not None:
+        readings.extend(raw)
     matched = match_spine_titles(raw, catalog)
-    if not matched and not vlm_budget_exhausted() and has_vertical_spines(image, box, pad_frac=0):
-        raw = read_book_spines(image, box, names, orientation="shelf", pad_frac=0, reverse=True)
+    if catalog and not matched and not vlm_budget_exhausted() and has_vertical_spines(image, box, pad_frac=0):
+        raw = read_book_spines(image, box, names, orientation="shelf", pad_frac=0, reverse=True, **options)
+        if readings is not None:
+            readings.extend(raw)
         matched = match_spine_titles(raw, catalog)
     return matched
 
 
+def read_shelf_bands(
+    image: Image.Image, shelf: Box, levels: int, anchor_id: int, confidence: float,
+    catalog: list[tuple[int, list[str]]], lines: list[SpineLine] | None, *,
+    work_height: int | None = None, to_orig: float = 1.0, usage: TokenUsage | None = None,
+) -> list[tuple[int, int | None, list[float]]]:
+    """Çalışma ölçeğinde bantları belirle. Özgün çözünürlükteki okumadan eşleşmeleri ve ham satırları al."""
+    names = [variants[0] for _, variants in catalog if variants]
+    clipped = is_edge_clipped(shelf, work_height or image.height)
+    found = []
+    for level, band in shelf_band_boxes(shelf, levels):
+        if vlm_budget_exhausted():
+            break
+        band = scale_box(band, to_orig)
+        raw: list[str] | None = [] if lines is not None else None
+        matched = _match_shelf_titles(image, band, names, catalog, raw, usage)
+        bbox = [band.x1, band.y1, band.x2, band.y2]
+        known_level = None if clipped else level
+        if lines is not None and raw:
+            lines.extend(SpineLine(text, anchor_id, known_level, bbox, confidence) for text in raw)
+        found.extend((item_id, known_level, bbox) for item_id in matched)
+    return found
+
+
 def _read_book_spines(
     image, work_img, obs, catalog, stacks, book_boxes, anchor_boxes, anchor_by_id, anchor_conf, depth, to_orig,
-    seen_at=None,
+    seen_at=None, lines: list[SpineLine] | None = None,
 ) -> list[Sighting]:
     """Vision boşaltıldıktan sonra aynı katalogla tüm bölgeleri oku, çelişen konumları ele."""
-    names = [variants[0] for _, variants in catalog if variants]
     shelf_ids = _shelf_ids(anchor_by_id)
     shelves = {aid: box for aid, box in anchor_boxes.items() if aid in shelf_ids}
     surfaces = [box for aid, box in anchor_boxes.items() if aid not in shelf_ids]
     found = []
     for aid, shelf in shelves.items():
-        clipped = is_edge_clipped(shelf, work_img.height)
-        for level, band in shelf_band_boxes(shelf, anchor_by_id[aid].shelf_levels):
-            if vlm_budget_exhausted():
-                break  # önceki bantlarda okunan kitaplar kalır
-            original = scale_box(band, to_orig)
-            for item_id in _match_shelf_titles(image, original, names, catalog):
-                detail = {"source": "vlm_spine"} if clipped else {"shelf_level": level, "source": "vlm_spine"}
-                found.append(Sighting(
-                    item_id=item_id, observation_id=obs.id, anchor_id=aid, relation=Relation.inside, detail=detail,
-                    bbox=[original.x1, original.y1, original.x2, original.y2], confidence=anchor_conf[aid],
-                    seen_at=seen_at,
-                ))
+        for item_id, level, bbox in read_shelf_bands(
+            image, shelf, anchor_by_id[aid].shelf_levels, aid, anchor_conf[aid], catalog, lines,
+            work_height=work_img.height, to_orig=to_orig,
+        ):
+            detail = {"source": "vlm_spine"} if level is None else {"shelf_level": level, "source": "vlm_spine"}
+            found.append(Sighting(
+                item_id=item_id, observation_id=obs.id, anchor_id=aid, relation=Relation.inside, detail=detail,
+                bbox=bbox, confidence=anchor_conf[aid], seen_at=seen_at,
+            ))
+    if not catalog:
+        return []  # liste yalnızca raflardan çıkar, masadaki yığınları ayrıca okuma
+    names = [variants[0] for _, variants in catalog if variants]
 
     def on_shelf(box: Box) -> bool:
         """Rafın önündeki masada durduğu düzlemle doğrulanan kitap raf içi sayılmaz, kendi bölgesinde okunur."""
@@ -949,7 +992,16 @@ def _read_book_spines(
         if sum(counts[sg.item_id] == 1 for sg in pile) == size:
             for pos, sg in enumerate(pile, 1):
                 sg.detail = {**sg.detail, "stack_position": pos, "stack_size": size}
-    return [sg for sg in found if counts[sg.item_id] == 1]
+    # Örtüşen iki bant aynı kitabı gösterebilir. Yalnızca kat çelişiyorsa kitaplığı koru.
+    unique = {}
+    conflicts = set()
+    for sg in found:
+        first = unique.setdefault(sg.item_id, sg)
+        if (first.anchor_id, first.relation) != (sg.anchor_id, sg.relation):
+            conflicts.add(sg.item_id)
+        elif first is not sg:
+            first.detail.pop("shelf_level", None)
+    return [sg for item_id, sg in unique.items() if item_id not in conflicts]
 
 
 def _vlm_anchor(box: Box, anchor_boxes: dict[int, Box], anchor_by_id: dict[int, Anchor]) -> int | None:

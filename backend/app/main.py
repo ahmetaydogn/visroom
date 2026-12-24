@@ -25,7 +25,7 @@ from starlette.datastructures import Headers
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from . import jobs, llm, removal, room_setup, ui_reads
+from . import jobs, llm, observation_books, removal, room_setup, ui_reads
 from .config import get_settings
 from .db import get_session, init_db
 from .drafts import Draft, DraftBusy, DraftFiles, Photo, cleanup_drafts
@@ -34,7 +34,8 @@ from .models import (
     Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Room, Sighting, Stack, StackMember,
 )
 from .schemas import (
-    AliasList, AnchorIn, AnchorOut, AnchorPatch, AskIn, AskOut, DetectorPrompt, ItemName, ItemOut, ItemPatch,
+    AliasList, AnchorIn, AnchorOut, AnchorPatch, AskIn, AskOut, BookCandidateOut, BooksIn, BooksOut,
+    DetectorPrompt, ItemName, ItemOut, ItemPatch,
     ItemReferenceOut, ItemOverviewOut, ItemSightingOut, ManualSightingIn, ObservationListOut, ObservationOut,
     ObservationSightingOut, PlaceOut, RoomIn, RoomOut, RoomPatch, StackIn, StackListOut, StackOut, SystemStatusOut,
     Name, SetupConfirmation, VoiceAskOut, VoiceNoteOut, WhereaboutsOut, reference_image_url,
@@ -868,6 +869,16 @@ def observation_sightings(obs_id: int, db: Session = Depends(get_session)):
     """Bu gözlemde hangi eşyanın nerede bulunduğunu göster."""
     get_observation(obs_id, db)
     return ui_reads.observation_sightings(db, obs_id)
+
+
+@app.get("/observations/{obs_id}/books", response_model=list[BookCandidateOut])
+def list_observation_books(obs_id: int, db: Session = Depends(get_session)):
+    return observation_books.candidates(db, get_observation(obs_id, db))
+
+
+@app.post("/observations/{obs_id}/books", response_model=BooksOut)
+def add_observation_books(obs_id: int, body: BooksIn, db: Session = Depends(get_session)):
+    return observation_books.add_books(db, obs_id, body)
 
 
 # --- soru cevap ---

@@ -1,6 +1,6 @@
-import { el, link } from "./dom.js";
+import { el, fold, link } from "./dom.js";
 import { ageLabel, relations, time } from "./format.js";
-import { groupPlaces, itemType, riserLevels, windowSlot } from "./places.js";
+import { groupPlaces, itemType, onlyBookSpines, packBooks, riserLevels, windowSlot } from "./places.js";
 import { back, bookSpine, front, legs, objectDrawing, risers, roomWindow } from "./drawings.js";
 
 function token({ item, last_seen: place }, stacked) {
@@ -38,6 +38,32 @@ function items(groups, zone) {
   }));
 }
 
+// İnce sırta dokunmak zor. Adlar ve bağlantılar başlığın altındaki listede, sırtlar yalnızca çizimdir.
+function packedBooks(rows) {
+  const shelf = el("div", "objects shelf-items packed", ...rows.map(({ item, last_seen: place }) => {
+    const spine = el("span", "token" + (ageLabel(place.seen_at) ? " old" : ""), el("span", "spine", bookSpine(false)));
+    spine.dataset.item = item.id;
+    spine.title = item.name;
+    return spine;
+  }));
+  shelf.setAttribute("aria-hidden", "true");
+  shelf.onclick = () => {
+    const names = shelf.closest(".unit")?.querySelector(".book-names");
+    if (names) names.open = !names.open;
+  };
+  return shelf;
+}
+
+function bookNames(shelves) {
+  const rows = shelves.flatMap(({ level, groups }) => packBooks(groups).packed.map(({ item }) => ({ item, level })));
+  if (!rows.length) return null;
+  rows.sort((a, b) => a.item.name.localeCompare(b.item.name, "tr"));
+  const names = fold(`Kitapların adları (${rows.length})`, el("ul", "", ...rows.map(({ item, level }) =>
+    el("li", "", link(item.name, `#/esya/${item.id}`, "item-name"), level && el("small", "", `${level}. raf`)))));
+  names.classList.add("book-names");
+  return names;
+}
+
 export function furniture({ type, shelves = [], top = [], under = [] }) {
   const body = el("div", "furniture " + type);
   const surface = items(top, "surface-items");
@@ -51,8 +77,11 @@ export function furniture({ type, shelves = [], top = [], under = [] }) {
   body.append(surface, board);
   if (type === "shelf" && !shelves.length) body.append(el("div", "level blank"));
   for (const { level, groups } of shelves) {
+    const { packed, rest } = packBooks(groups);
+    const zone = onlyBookSpines(rest) ? "shelf-items spines" : "shelf-items";
     body.append(el("div", groups.length ? "level" : "level blank",
-      el("small", "level-label", level ? `${level}. raf` : "Katı bilinmiyor"), groups.length ? items(groups, "shelf-items") : null));
+      el("small", "level-label", level ? `${level}. raf` : "Katı bilinmiyor"),
+      rest.length ? items(rest, zone) : null, packed.length ? packedBooks(packed) : null));
   }
   const space = items(under, "under");
   space.prepend(legs(type));
@@ -64,7 +93,8 @@ function unit(block) {
   const { anchor, count, side } = block;
   const floor = el("div", "ground", furniture(block), side.length ? items(side, "side") : null);
   const heading = el("h3", "", anchor.name, el("small", "", count ? `${count} eşya` : "Boş"));
-  return el("div", count ? "unit" : "unit empty", el("div", "wall-space"), heading, floor);
+  return el("div", count ? "unit" : "unit empty", el("div", "wall-space"), heading,
+    block.shelves ? bookNames(block.shelves) : null, floor);
 }
 
 export function drawSetup(anchors, items) {

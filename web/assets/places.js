@@ -50,6 +50,21 @@ const lookupAnchor = lookup(anchorKinds);
 export const itemType = prompt => lookupItem(prompt) ?? "tag";
 export const anchorType = anchor => anchor.shelf_levels ? "shelf" : lookupAnchor(anchor.detector_prompt) ?? "surface";
 
+const looseBook = ({ stack, rows }) => !stack && itemType(rows[0].item.detector_prompt) === "book";
+
+export function onlyBookSpines(groups) {
+  return groups.every(looseBook);
+}
+
+// Kalabalık rafta kitapları ince sırtlara çevir. Yığınlar ve diğer eşyalar kendi boyutunda kalır.
+const PACK_AFTER = 8;
+export function packBooks(groups) {
+  const books = groups.filter(looseBook);
+  return books.length > PACK_AFTER
+    ? { packed: books.map(({ rows }) => rows[0]), rest: groups.filter(group => !looseBook(group)) }
+    : { packed: [], rest: groups };
+}
+
 export function shelfLevel(place, anchor) {
   const level = place.shelf_level;
   return Number.isSafeInteger(level) && level > 0 && (!anchor.shelf_levels || level <= anchor.shelf_levels) ? level : null;

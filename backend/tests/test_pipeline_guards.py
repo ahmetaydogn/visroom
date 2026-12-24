@@ -275,12 +275,29 @@ def test_shelf_spines_after_unload_in_original_coordinates(shelf_scene, monkeypa
     assert pipeline.read_book_spines.call_count == 4
 
 
-def test_ambiguous_shelf_spines_skipped(shelf_scene):
-    session, obs, _, make_stack = shelf_scene
-    make_stack(["Oblomov", "Devlet", "Beyaz Geceler"])
+def test_overlapping_shelf_spines_keep_one_location_without_level(shelf_scene):
+    session, obs, shelf, make_stack = shelf_scene
+    _, items = make_stack(["Oblomov", "Devlet", "Beyaz Geceler"])
     pipeline.read_book_spines.side_effect = [["Devlet"], ["Devlet"], [], []]
     pipeline._process(session, obs)
     session.commit()
+    row = session.query(Sighting).one()
+    assert (row.item_id, row.anchor_id, row.relation) == (items[1].id, shelf.id, Relation.inside)
+    assert row.detail == {"source": "vlm_spine"}
+    assert pipeline.read_book_spines.call_count == 4
+
+
+def test_ambiguous_shelf_spines_skipped(shelf_scene):
+    session, obs, _, make_stack = shelf_scene
+    session.add(Anchor(room_id=obs.room_id, name="İkinci", detector_prompt="shelf", shelf_levels=1))
+    make_stack(["Oblomov", "Devlet", "Beyaz Geceler"])
+    pipeline.vision().detect.side_effect = lambda img, prompts: [
+        Detection("bookshelf", SHELF, 0.9), Detection("shelf", Box(210, 10, 295, 400), 0.8),
+    ] if "bookshelf" in prompts else []
+    pipeline.read_book_spines.side_effect = [["Devlet"], ["Devlet"], [], [], ["Devlet"]]
+    pipeline._process(session, obs)
+    session.commit()
+    assert pipeline.read_book_spines.call_count == 5
     assert session.query(Sighting).count() == 0
 
 

@@ -112,6 +112,7 @@ class Observation(Base):
     status: Mapped[str] = mapped_column(String(20), default="queued")  # queued → processing → done/failed
     error: Mapped[str | None] = mapped_column(String(1000))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    book_candidates: Mapped[list[dict] | None] = mapped_column(JSON(none_as_null=True), deferred=True)
 
 
 class Sighting(Base):

@@ -66,6 +66,16 @@ Kitaplıkta (`shelf=True`) yatay düzlem aranmaz. `spatial.py`, örtüşen bir p
 
 VLM, katalog başlıklarını görmeden raf şeritlerindeki ve yığınlardaki kitap sırtlarını okur (OCR). Yerel modelde `num_predict=512` ve `repeat_penalty=1.2` kullanılır. `textmatch.match_spine_titles` Türkçe harfleri sadeleştirir (`ş → s`, `ı → i`). Metnin tamamını ve kayan kelime pencerelerini katalogdaki adlarla ve takma adlarla karşılaştırır. Böylece yazar veya yayınevi adıyla birlikte okunan başlıkları da arar. En yüksek puanı alan iki farklı kitabın puan farkı 0,05'ten küçükse eşleşmeyi eler.
 
+### Raftan okunan kitapları ekleme
+
+Bulut VLM açıksa (`VLM_ENABLED=true`, `VLM_PROVIDER=openai_compat`) raf sayısı tanımlanmış bir kitaplığı tarayın. Katalog boşken de liste çıkar. Tarama bittiğinde **Sonuçlar** altında **Raftan okunan kitaplar** bölümünü açın. Modelin emin olduğu başlıklar seçili gelir. **Emin olunamayanlar** bölümünü genişleterek diğer başlıkları inceleyin. Adları düzeltebilir, **Tümünü seç** veya **Seçimi temizle** ile işaretleri değiştirebilirsiniz. Ekleme düğmesi seçili kitap sayısını gösterir. Onay başına en fazla 200 kitap eklenir.
+
+Yazar bilgisi başlıkları ayırt etmeye yardımcı olur. Aynı adlı iki kitabı eklemek için adlarını farklılaştırın. Kayıtlı eşya adları ve takma adlarıyla harfler ve aksanlar sadeleştirildikten sonra birebir eşleşen başlıklar gizlenir. Örneğin **Dune** kayıtlı olsa da **Dune Sapkınları** görünür. Yeni aday yoksa bölüm görünmez.
+
+Worker raf bantlarını okurken aldığı satırları kullanır. Masadaki yığınlar listeye girmez. Videoda en fazla üç karenin okuması bir araya getirilir. İlk 300 satır, ortak süre bütçesinde tek metin isteğiyle aynı bulut VLM'e gönderilir. Bozuk yanıt bir kez yinelenir. Liste alınamazsa taramanın diğer sonuçları korunur. Başlığın her kelimesi modelin işaret ettiği satırlarda geçmelidir.
+
+Aynı kitap aynı kitaplığın birden çok bandında okunursa kat belirtilmez. Farklı kitaplıklarda okunan veya kitaplığı silinen adaylar konumsuz eklenir. Onaylanan kitaplar eşya olarak kalır. Taramayı veya odayı bağlı kayıtlarıyla silmek, o taramanın önerilerini ve konumlarını kaldırır.
+
 ## Temel kavramlar
 
 | Kavram | Örnek | Açıklama |
@@ -176,6 +186,8 @@ Birden çok odan varsa hızlı yanıt ve dil modeline verilen olgular, son konum
 | `GET /observations` | Son gözlemler, oda adı, bilinen konum sayısı ve `preview_url`. `room_id` odayı seçer, `scans_only=true` yalnızca fotoğraf ve videoları getirir. |
 | `GET /observations/{id}`, `GET /observations/{id}/image` | Gözlem durumu veya yalnızca fotoğraflar için en fazla 960 piksellik JPEG önizlemesi |
 | `GET /observations/{id}/sightings` | Konumu belirsiz tespitler dahil gözlemin sonuçları |
+| `GET /observations/{id}/books` | Henüz eklenmemiş kitap adayları, yazar, güven, güncel çapa adı ve biliniyorsa raf katı |
+| `POST /observations/{id}/books` | Örneğin `{"books":[{"key":"book-1","name":"Hobbit"}]}`. Yanıt eklenen eşyaları (`added`), atlanan adları (`skipped`) ve konumsuz eklenen sayısını (`unlocated`) içerir. |
 
 Gözlem listesi ve eşya geçmişi en yeni kayıttan başlar. `limit` varsayılan olarak 20, izin verilen aralık 1–200'dür. `offset` atlanacak kayıt sayısıdır ve 0'dan başlar.
 
@@ -256,6 +268,8 @@ python -m app.referans_kutulari --dry-run
 python -m app.referans_kutulari
 ```
 
+`0005_book_candidates` göçü, taramadan çıkan kitap önerileri için `observations.book_candidates` JSON sütununu ekler. Eski gözlemlerde bu alan boş kalır.
+
 Geçerli sürümü `docker compose exec api alembic current` ile kontrol edebilirsiniz. Bağlantı adresi uygulamanın `DATABASE_URL` ayarından gelir. `backend/alembic.ini` içindeki `sqlalchemy.url` boş kalır.
 
 Yeni şema değişikliklerinde modelleri güncelledikten sonra bir göç taslağı oluşturun. Çalışan konteynerler kodu salt okunur bağladığı için komut `backend/` klasörünü ayrı bir yola yazılabilir bağlar:
@@ -273,7 +287,7 @@ Uygulamadan önce `backend/alembic/versions/` altındaki dosyanın her iki yön�
 | Ayar | Sağlayıcıya gönderilen veriler |
 | --- | --- |
 | `LLM_PROVIDER=openai_compat` | Soru metni ve ilgili konum bilgileri. Sesli sorularda yazıya dökülen metin kullanılır. |
-| `VLM_PROVIDER=openai_compat` | Konum doğrulaması için işaretli fotoğraf veya video karesi, kitap okumak için yalnızca ilgili kırpım. Eksik eşya taraması da açıksa küçültülmüş tam görüntü ile eşya ve çapa istemleri gönderilir. |
+| `VLM_PROVIDER=openai_compat` | Konum doğrulaması için işaretli fotoğraf veya video karesi, kitap okumak için ilgili kırpım ve raf listesini temizlemek için okunan sırt metinleri gönderilir. Eksik eşya taraması da açıksa küçültülmüş tam görüntü ile eşya ve çapa istemleri gönderilir. |
 | Ayrıca `VLM_REFERENCE_SEARCH_ENABLED=true` | Eşyanın türü, referans fotoğraflarından en çok dört kesit, küçültülmüş tam oda fotoğrafı veya video karesi ve doğrulama için aday eşyanın kesiti gönderilir. Yerel dedektör referansta kutu bulamadıysa kesit referans fotoğrafının tamamını kapsar. |
 
 **Ses kaydı ve video dosyası yerelde kalır.** VLM için görüntü kabul eden bir model seçin. Dış sunucularda HTTPS zorunludur. `CLOUD_API_KEY` değerini yalnızca `.env` içinde tutun. OpenRouter örneğini [`.env.example`](.env.example) dosyasında bulabilirsiniz. Değişiklikleri `docker compose up -d api worker` ile uygulayın.
@@ -428,7 +442,20 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`1837 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`1905 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+
+### Raftan okunan kitap listesi
+
+Aynı gerçek salon fotoğrafı (5 katlı raf, 3456 × 4608) küçültülerek `deepseek-flash` ile ölçüldü. Doğruluk, modelin emin olduğu adların fotoğrafta gözle görülen kitaplarla karşılaştırılmasıdır:
+
+| Bir raf katının fotoğraftaki yüksekliği | Emin olunan | Doğru |
+| --- | --- | --- |
+| 1037 px (özgün fotoğraf) | 46 | **%91** |
+| 675 px | 50 | %82 |
+| 495 px | 47 | %70 |
+| 203 px | 17 | %64 |
+
+Sırtlar okunmayacak kadar küçükken model gerçek ama rafta olmayan kitap adları uydurabiliyor. Bu yüzden 600 px altında hiçbir kitap hazır işaretli gelmez ve ekran yaklaşıp yeniden çekmeyi önerir. Tek fotoğrafla ayarlandı, başka kitaplıklarda sonuç değişebilir. Eklenen 44 kitabın 42'si aynı fotoğraf yeniden tarandığında kitaplıkta bulundu. Bir rafta 8'den fazla kitap varsa oda çiziminde ince sırtlar gösterilir, adlar başlığın altındaki listede yer alır. Bir tarama 12 çağrı ve yaklaşık 9 bin token kullandı.
 
 ### Referansla bulut araması
 
@@ -504,6 +531,12 @@ DINOv2 eşleştirmesi 8 geliştirme seti ve 1.454 negatif kutu üzerinde değerl
 | Qwen3-VL 4B (yerel) | 0,453 | 0,857 | 0 |
 | DeepSeek-V4.1-Flash (bulut) | 0,519 | 0,933 | 0 |
 
+Bulut VLM açıkken bir geliştirme klasöründeki kitap listelerini ölçmek için aşağıdaki komutu kullanın. `K` kitaplığın raf sayısıdır. Araç fotoğraf başına kitapları, emin olunanların sayısını ve okuma ile temizlemenin toplam token kullanımını yazdırır. Etiket gerekmez. Veritabanına yazmaz ve kendisinde veya üst dizinlerinde `_DOKUNMA.txt` olan klasörleri reddeder.
+
+```bash
+python -m app.kitap_listesi_dene <klasör> [--limit N] --levels K
+```
+
 ### Ölçüm komutları
 
 Değerlendirme araçları etiketleri `beklenen.json` dosyasından okur ve veritabanına yazmaz. İlgili veri klasörleri hazır olduğunda komutları worker içinde çalıştırın. Köşeli parantezler isteğe bağlı seçenekleri gösterir.
@@ -578,4 +611,5 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev A10** — Videonun net ve farklı karelerinden oda kurma, iki çözünürlükte mobilya bulma ve onaydan sonra aynı videoyu tarama.
 - [x] **Görev A11** — Fotoğraf ve video taramasında mobilyaya ikinci bakış, ölçümde `--tek-bakis` ile karşılaştırma.
 - [x] **Görev A12** — Yerelde bulunamayan kişisel eşyayı bulut VLM ile referans kesitlerinden arama ve ikinci kesitle doğrulama.
+- [x] **Görev A13** — Raftan okunan kitapları tarama sonucunda gözden geçirme ve seçilenleri tek onayla ekleme.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

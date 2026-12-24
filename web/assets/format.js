@@ -113,7 +113,8 @@ export function privacy(status, scan = false) {
   }
   const note = status.vlm_reference_search_enabled
     ? " Eşya referansta bulunamazsa kesit fotoğrafın tamamını kapsar." : "";
-  return `Gerektiğinde buluta ${parts.join(" ve ")} gönderilir.${note} Video dosyan bu bilgisayarda kalır.`;
+  const spines = status.vlm_enabled ? " Okunan kitap sırtı metinleri de listeyi temizlemek için buluta gönderilir." : "";
+  return `Gerektiğinde buluta ${parts.join(" ve ")} gönderilir.${spines}${note} Video dosyan bu bilgisayarda kalır.`;
 }
 
 export function scanError(message = "") {

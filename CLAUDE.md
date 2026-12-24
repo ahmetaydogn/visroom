@@ -8,7 +8,8 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   Örneğin OpenRouter üzerinden `deepseek/deepseek-v4.1-flash-1214` kullanılabilir.
   Dış sunucularda HTTPS zorunludur. `CLOUD_API_KEY` yalnızca `.env` içinde tutulur.
   Bulut LLM'e soru metni ve konum olguları, bulut VLM'e işaretli fotoğraf, video karesi veya
-  kitap sırtı kırpımı gönderilir. Eksik eşya taraması açıksa bulut VLM'e küçültülmüş tam görüntü
+  kitap sırtı kırpımı gönderilir. Bulut VLM raf listesini temizlemek için okunan sırt metinlerini de alır.
+  Eksik eşya taraması açıksa bulut VLM'e küçültülmüş tam görüntü
   ile eşya ve çapa istemleri de gönderilir. Referansla arama açıksa eşya türü, referans fotoğraflarından
   kesitler, küçültülmüş tam görüntü ve aday kesiti gönderilir. Yerel tespitte eşya bulunamazsa kaydedilen
   kesit referans fotoğrafının tamamını kapsar. Ses kaydı ve video dosyası yerelde kalır.
@@ -77,7 +78,8 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   Bütün göçler tek işlemde çalışır. PostgreSQL'de ilk ifade `pg_advisory_xact_lock` olduğundan aynı anda açılan
   API süreçleri göçleri sırayla uygular. Göçte veya `env.py` içinde ara commit yapma, kilit erken düşer.
   `0003_fk_indexes` göçü `sightings.observation_id`, `item_references.item_id` ve `anchors.room_id` indekslerini ekler.
-  Son sürüm `0004_reference_bbox` ile `item_references.bbox` boş kalabilen JSON sütunudur.
+  `0004_reference_bbox` ile `item_references.bbox`, `0005_book_candidates` ile `observations.book_candidates`
+  boş kalabilen JSON sütunlarıdır. Adaylar yalnızca gerektiğinde yüklenir.
 - `backend/app/jobs.py`: iki RQ kuyruğu. Worker kuyrukları `voice visroom` sırasıyla dinler ve sıra önceliktir:
   kullanıcının beklediği ses işleri fotoğraf, video ve referans işlerinden önce alınır. Süren iş bölünmez.
   `rq` her işi ayrı süreçte (fork) çalıştırır: `pipeline._vision` dahil modeller işler arasında bellekte kalmaz,
@@ -135,11 +137,25 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   `with_depth`, `_locate`, konum doğrulaması ve video oylaması ortak kalır. Konum belirsizse kaydetme.
   Konum doğrulansa da `detail.source=vlm_reference` ve güven 0,70 kalır. Kanıt kutusu özgün koordinattadır.
 - Kitap sırtları için `worker/vlm.py` VLM'e katalog göndermeden açık OCR uygular
-  (Ollama'da `num_predict=512`, `repeat_penalty=1.2`). Katalog boşsa çağrı yapılmaz. `textmatch.match_spine_titles`
+  (Ollama'da `num_predict=512`, `repeat_penalty=1.2`). Boş katalogda yerel okuma ve yığın okuması yapılmaz.
+  `textmatch.match_spine_titles`
   Türkçe harfleri katlar, tam metni ve kayan kelime pencerelerini ad ve takma adlarla karşılaştırır.
   Eşiği geçen iki farklı kitabın puan farkı 0,05'ten küçükse eşleşme elenir.
   Dikey sırtlarda (`gx/gy >= 1.15`) yalnızca raf şeridi OCR öncesinde saat yönünün tersine 90° döndürülür.
-  Bu yön hiçbir kayıtlı kitapla eşleşmezse ters yön de denenir.
+  Aranan kitap varsa ve bu yön hiçbir kayıtlı kitapla eşleşmezse ters yön de denenir.
+  Aynı kitap aynı çapa ve ilişkide iki bantta okunursa tek konum tut, kat yazma. Çapalar çelişirse ele.
+- Yalnızca `VLM_ENABLED=true` ve `VLM_PROVIDER=openai_compat` birlikteyken, aranan kitap olmasa da
+  bulunan rafların bantlarını oku. `pipeline.read_shelf_bands` aynı okumadan ham satırları ve eşleşmeleri alır.
+  Masadaki yığınları listeye katma. Videoda en çok üç kareyi kullan. Gözlem başına ilk 300 satırı
+  aynı `vlm_budget` içinde tek metin isteğiyle `cloud_vlm_model` modeline gönder. Yalnızca bozuk yanıtı
+  bir kez yinele. `book_candidates.py` içindeki istemi koru. Raf katı özgün fotoğrafta `MIN_BAND_HEIGHT` (600 px)
+  altındaysa hiçbir kitap hazır seçilmez (`readable=false`): sırtlar okunmayınca model gerçek kitap adları uyduruyor. Başlığın her kelimesi bildirilen satırlarda
+  geçmeli. Aynı adlı farklı yazarları ayır. Aynı rafta kat çelişirse katı, raflar çelişirse konumu boş bırak.
+- `GET /observations/{id}/books` adayları güncel çapa adıyla verir. Kayıtlı ad ve takma adlarla
+  `spine_key` üzerinden tam eşleşenleri gösterme. `books.js` emin olunanları seçili sunar.
+  Aynı yola POST ile 1–200 farklı anahtar ve düzenlenmiş ad gönderilir. `observation_books.py`
+  gözlemi kilitler, adları tekrar kontrol eder ve eklenen anahtarları `added` ile işaretler.
+  Çapa yoksa yalnızca eşya oluştur. Varsa gözleme bağlı `inside` konumu aynı işlemde yazılır.
 - Tespit istemleri virgülle eşanlamlı alabilir (`textmatch.prompt_list`): "bottle, plastic bottle". Kelime seçimi
   çok önemli: "water bottle" 3/6, "bottle" 6/6; "notebook" laptop ile karışıyor, "open notebook" daha iyi.
 - `backend/app/textmatch.py`: Türkçe ad eşleştirme (ekler, ünsüz yumuşaması) ve "üstünde / en alt rafta" ayrıştırma.
@@ -241,7 +257,8 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   Sesli notta “Söylediğim oda” varsayılanı `room_id` göndermez. Yalnızca `room_mismatch` için söylenen odayı
   seçip yeniden gönderme düğmesi çıkar. `multiple_rooms` mesajı konum cümlesi alanında, bu alan yoksa form sonunda görünür.
 - Yaşayan oda için `places.js` DOM kullanmadan son konumları gruplar. Raf katını `PlaceOut.shelf_level` verir.
-  `drawings.js` SVG çizimlerini, `scene.js` bağlantıları ve bulucu çerçeveyi üretir. Yeşil eşya,
+  Raf katında 8'den fazla ayrı kitap varsa `packBooks` onları ince, bağlantısız sırtlara ayırır, bağlantılar
+  "Kitapların adları" listesindedir. `drawings.js` SVG çizimlerini, `scene.js` bağlantıları ve bulucu çerçeveyi üretir. Yeşil eşya,
   camgöbeği çapa anlamındadır. Hareket azaltma seçiminde çerçeve doğrudan hedefte görünür.
 - `#/odalar/kur` ve `#/odalar/kur/{taslak}` ekranları `setup.js` içindedir. `POST /room-drafts`
   1–3 `images` veya tek `video` alır. Mevcut odaya eklerken `room_id` gerekir. `drafts.py` yüklemeleri,
@@ -293,7 +310,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   rollback sonrasında satırları okur. Hata durumunda yeni dosyaları kaldır ve taslağı koru.
 
 ## Komutlar
-GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **1837 passed**.
+GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **1905 passed**.
 Arayüz testlerini proje kökünde `node --test backend/tests/web.test.mjs` ile de çalıştırabilirsin.
 Node bulunmazsa pytest yalnızca bu adımı atlar.
 
@@ -305,6 +322,8 @@ python scripts/sor.py "Cüzdanım nerede?"            # soru sor
 docker compose exec api python -m app.medya_temizle --days 30 --dry-run  # silmeden önce özet
 # Oda önerilerini her fotoğraf için ayrı ölç. Taslağa veya veritabanına yazmaz, _DOKUNMA.txt olan seti reddeder.
 python -m app.oda_kur_dene <klasör> [--limit N]
+# Bulut VLM açıkken fotoğraf başına raf listesini ve token sayılarını yazdır. Dokunulmamış setleri reddeder.
+python -m app.kitap_listesi_dene <klasör> [--limit N] --levels K
 # Konum doğruluğunu ölç (DB'ye yazmaz; klasörde beklenen.json gerekir). Git Bash'te başa MSYS_NO_PATHCONV=1 ekle.
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/ornek     # oda seti (ayar)
 docker compose exec -w /root/.cache/weights worker python -m app.degerlendir /data/masalar   # masa yakın çekim seti (ayar)
@@ -399,3 +418,4 @@ README.md'deki "Yol haritası" bölümüne bak ve aşama bitince işaretle.
 - [x] **Görev A10** — Videonun net ve farklı karelerinden oda kurma, iki çözünürlükte mobilya bulma ve onaydan sonra aynı videoyu tarama.
 - [x] **Görev A11** — Fotoğraf ve video taramasında mobilyaya ikinci bakış, ölçümde `--tek-bakis` ile karşılaştırma.
 - [x] **Görev A12** — Yerelde bulunamayan kişisel eşyayı bulut VLM ile referans kesitlerinden arama ve ikinci kesitle doğrulama.
+- [x] **Görev A13** — Raftan okunan kitapları tarama sonucunda gözden geçirme ve seçilenleri tek onayla ekleme.
