@@ -331,7 +331,7 @@ Uygulamadan önce `backend/alembic/versions/` altındaki dosyanın her iki yön�
 | `VLM_PROVIDER=openai_compat` | Konum doğrulaması için işaretli fotoğraf veya video karesi, kitap okumak için ilgili kırpım ve raf listesini temizlemek için okunan sırt metinleri gönderilir. Eksik eşya taraması da açıksa küçültülmüş tam görüntü ile eşya ve çapa istemleri gönderilir. |
 | Ayrıca `VLM_REFERENCE_SEARCH_ENABLED=true` | Eşyanın türü, referans fotoğraflarından en çok dört kesit, küçültülmüş tam oda fotoğrafı veya video karesi ve doğrulama için aday eşyanın kesiti gönderilir. Yerel dedektör referansta kutu bulamadıysa kesit referans fotoğrafının tamamını kapsar. |
 | Ayrıca `SETUP_CHECK_ENABLED=true` | Oda kurarken önerileri onaylamadan önce her önerinin türü ve fotoğraf veya video karesinden alınan kırmızı kutulu kesiti gönderilir. |
-| Ayrıca `SETUP_NOTE_ENABLED=true` | Yalnızca not yazıldığında veya videodaki konuşma seçildiğinde, onaydan önce not metni, konuşmanın yazısı, küçültülmüş tam kareler ve yakın kesitler ana bulut hizmetine gönderilir. Denetim açıksa bulunan kesitler eşya hizmetine gider. |
+| Ayrıca `SETUP_NOTE_ENABLED=true` | Yalnızca not yazıldığında veya videodaki konuşma seçildiğinde, onaydan önce not metni, konuşmanın yazısı, küçültülmüş tam kareler ve yakın kesitler ana bulut hizmetine gönderilir. Denetim açıksa bulunan kesitler eşya hizmetine gider. Ayrı eşya hizmeti açıksa bulunamayan nesnenin tarifi ve küçültülmüş tam kareler ona da gönderilir. |
 | Ayrıca `TWIN_ANCHORS_ENABLED=true` | Aynı türden iki mobilyası olan odanın taramasında mobilyaların saklanan kareleri ve taranan kareler küçültülmüş olarak ana bulut hizmetine gönderilir. |
 | Ayrıca `SURFACE_CHECK_ENABLED=true` | Kayıtlı mobilyaların üstünde bulunamayan eşyanın işaretli fotoğrafı veya video karesi, yerde mi duvar rafında mı diye ana hizmete gönderilir. Ayrı eşya modeli açıksa önce ona gider, ana hizmete yalnızca olumlu cevabı doğrulamak için gönderilir. |
 
@@ -506,7 +506,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2317 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2336 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### Oda kurma önerilerinin denetimi
 
@@ -723,4 +723,5 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev A24** — Aynı türden ikinci mobilyayı ekleme ve taramada ayırt etme.
 - [x] **Görev A25** — Kurulumda videoyu üç kez yerine bir kez açma (159 sn → 118 sn, kareler aynı).
 - [x] **Görev A26** — Yerde ve duvar rafında duran eşyaların yerini görsel modele sorarak yazma.
+- [x] **Görev A27** — Notta veya konuşmada geçip bulunamayan eşyaya ikinci kez bakma.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

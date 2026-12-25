@@ -47,8 +47,10 @@ export function setupNote(ctx, scan = false) {
     const check = !s.setup_check_enabled ? "" : s.item_vlm_enabled
       ? " Denetim için öneri kesitleri ve türleri ayrı eşya hizmetine, hata olursa ana hizmete gider."
       : " Denetim için öneri kesitleri ve türleri de ana hizmete gider.";
+    const second = s.item_vlm_enabled
+      ? " Bulunamayan eşyanın tarifi ve küçültülmüş tam kareler ayrı eşya hizmetine de gider." : "";
     return "Not yazarsan onaydan önce notun, küçültülmüş tam kareler ve yakın kesitler ana bulut hizmetine gider." +
-      check + " Video dosyan bu bilgisayarda kalır.";
+      second + check + " Video dosyan bu bilgisayarda kalır.";
   }));
   if (scan) row.append(hint("Not yazarsan önce önerileri onaylarsın, sonra oda taranır."));
   row.append(option, tip);

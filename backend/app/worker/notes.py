@@ -7,6 +7,7 @@ import math
 import re
 from collections import Counter, defaultdict
 from contextlib import ExitStack
+from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 from threading import Lock
@@ -15,7 +16,7 @@ from typing import NamedTuple
 from PIL import Image, ImageDraw, ImageFont
 
 from .. import cloud_ai
-from ..config import get_settings
+from ..config import Settings, get_settings
 from ..drafts import MAX_NOTE_OBJECTS, Draft, DraftFiles, Sentence, Suggestion, similar_items
 from ..kinds import ANCHOR_KINDS, CHECK_LABELS, ITEM_KINDS, anchor_entries, can_add_anchor
 from ..media import open_media_image
@@ -98,6 +99,16 @@ class Found(NamedTuple):
     bbox: tuple[float, float, float, float]
     boxes: tuple[int, ...]
     check: tuple[bool, str] | None = None
+
+    @property
+    def accepted(self) -> bool:
+        return self.check is None or self.check[0]
+
+
+class Look(NamedTuple):
+    """Bir bakışın sonucu. `boxes`, modelin bu nesneye ait dediği dedektör kutularının numaralarıdır."""
+    found: Found | None
+    boxes: tuple[int, ...] = ()
 
 
 def _json(text: str):
@@ -315,13 +326,19 @@ def select_speech_frames(frames: list[Frame], sentence: Sentence, retry: bool = 
     return selected
 
 
+@lru_cache(maxsize=64)
+def _small_frame(path: Path) -> tuple[tuple[int, int], Image.Image]:
+    """Özgün boyut ve FIND'a giden küçük kopya. Aynı 4K kare her nesne için yeniden açılmasın. Kopyaya çizme."""
+    with open_media_image(path) as image:
+        return image.size, _resize(image, 1024)
+
+
 def _photos(frames: list[Frame], suggestions: list[Suggestion], *, numbered: bool = False) -> list[dict]:
     parts = []
     font = ImageFont.load_default(size=20)
     for position, photo in enumerate(frames, 1):
-        with open_media_image(photo.path) as image:
-            w, h = image.size
-            frame = _resize(image, 1024)
+        (w, h), small = _small_frame(photo.path)
+        frame = small.copy()
         draw = ImageDraw.Draw(frame)
         for number, s in enumerate(suggestions, 1):
             if s.photo_index != photo.index:
@@ -341,21 +358,35 @@ def _photos(frames: list[Frame], suggestions: list[Suggestion], *, numbered: boo
     return parts
 
 
-def _ask(active, prompt: str, tokens: int, images: list[dict] | None = None) -> str:
-    settings = get_settings()
+def _ask(active, prompt: str, tokens: int, images: list[dict] | None = None, item: Settings | None = None) -> str:
+    """`item` eşya modelinin ayarlarıdır, verilmezse ana modele sor."""
+    settings = item or get_settings()
     content = [*images, {"type": "text", "text": prompt}] if images else prompt  # ölçümdeki sıra: görseller önce
-    if not active() or vlm.vlm_budget_exhausted() or (timeout := vlm._request_timeout()) <= 0:
+    if not active() or vlm.vlm_budget_exhausted() or (timeout := vlm._request_timeout(item=item is not None)) <= 0:
         raise TimeoutError
-    answer = cloud_ai.chat_completion(
-        [{"role": "user", "content": content}], model=settings.cloud_vlm_model, settings=settings,
-        temperature=0, max_tokens=tokens, timeout=timeout,
-    )
+    try:
+        answer = cloud_ai.chat_completion(
+            [{"role": "user", "content": content}], model=settings.cloud_vlm_model, settings=settings,
+            temperature=0, max_tokens=tokens, timeout=timeout,
+        )
+    except JobTimeoutException:
+        raise
+    except Exception:
+        if item is not None:
+            vlm._record_item_result(False)
+        raise
+    if item is not None:
+        vlm._record_item_result(True)
     if vlm.vlm_budget_exhausted():
         raise TimeoutError
     return answer
 
 
-def _locate(obj: NoteObject, draft: Draft, frames: list[Frame], images, active, image_lock, check_crop) -> Found | None:
+def _locate(
+    obj: NoteObject, draft: Draft, frames: list[Frame], images, active, image_lock, check_crop,
+    pointer: Settings | None = None,
+) -> Look:
+    """Kaba yeri `pointer` (verilmezse ana model) gösterir. Son kutuyu her zaman ana model çizer."""
     sentence = draft.speech[obj.sentence - 1] if obj.sentence else None
     args = (obj.phrase, obj.look, ", ".join(obj.search))
     prompt = SPEECH_FIND % (sentence.text, *args) if sentence else FIND % args
@@ -367,11 +398,11 @@ def _locate(obj: NoteObject, draft: Draft, frames: list[Frame], images, active, 
                 continue
             with image_lock:
                 images = _photos(photos, draft.suggestions, numbered=True)
-        data = _json(_ask(active, prompt, 300, images))
+        data = _json(_ask(active, prompt, 300, images, pointer))
         if data.get("visible") is not False:
             break
     else:
-        return None
+        return Look(None)
     number = data.get("photo")
     if data.get("visible") is not True or type(number) is not int or not 1 <= number <= len(photos):
         raise ValueError("Geçersiz kare")
@@ -390,19 +421,16 @@ def _locate(obj: NoteObject, draft: Draft, frames: list[Frame], images, active, 
     try:
         bbox = scaled_box(_json(answer), region)
     except (TypeError, ValueError, RecursionError):
-        return None
-    if not bbox:
-        return None
-    box = Box(*bbox)
-    if min(box.w, box.h) < 8:
-        return None
+        bbox = None
+    if not bbox or min((box := Box(*bbox)).w, box.h) < 8:
+        return Look(None, boxes)
     check = None
     if get_settings().setup_check_active:
         label = CHECK_LABELS.get(obj.type) or " or ".join(obj.search)
         with image_lock, open_media_image(photo.path) as image:
             crop = check_crop(image, box)
         check = vlm.check_suggestion(crop, label, active)  # Yanıt gelmezse öneri denetimsiz kalır.
-    return Found(obj, photo.index, bbox, boxes, check)
+    return Look(Found(obj, photo.index, bbox, boxes, check), boxes)
 
 
 def group_mentions(objects: list[NoteObject]) -> list[list[NoteObject]]:
@@ -413,26 +441,46 @@ def group_mentions(objects: list[NoteObject]) -> list[list[NoteObject]]:
     return list(groups.values())
 
 
+def _detected(obj: NoteObject, suggestions: list[Suggestion], numbers: set[int]) -> Found | None:
+    """Kutu çizilemediyse modelin aynı nesne dediği, aynı türdeki tek dedektör kutusu. Denetim reddettiyse kullanma."""
+    rows = [(n, s) for n in sorted(numbers) if (s := suggestions[n - 1]).type == obj.type and s.check != "doubt"]
+    if obj.category != "item" or len(rows) != 1:
+        return None
+    number, s = rows[0]
+    return Found(obj, s.photo_index, tuple(s.bbox), (number,), (True, s.check_object) if s.check == "ok" else None)
+
+
 def _locate_mentions(mentions: list[NoteObject], draft: Draft, timed, photos, *args) -> Found | None:
-    """Denetimin onayladığı ilk sözü kullan. Yoksa reddedilen ilk sonucu, o da yoksa hatayı ver."""
+    """Denetimin onayladığı ilk sonucu kullan. Önce bütün sözlere ana modelle bak. Ana model nesneyi tanıyıp yerini
+    kaydırabiliyor (67 nesnenin 32'si), bu yüzden bulunamayana ikinci kez eşya modelinin gösterdiği yerde bak.
+    O da olmazsa dedektör kutusunu, reddedilen ilk sonucu, hiç yanıt alınamadıysa hatayı ver."""
     # Ad ilk sözden gelir. Sahiplik herhangi birinde söylenmiş olabilir ("masam", sonra "masada").
     known = dict(name=mentions[0].name, track=all(m.track for m in mentions),
                  owner=next((m.owner for m in mentions if m.owner != "unknown"), "unknown"))
-    doubtful, error = None, None
-    for obj in (m._replace(**known) for m in mentions):
-        try:
-            hit = _locate(obj, draft, timed if obj.sentence else photos, *args)
-        except JobTimeoutException:
-            raise
-        except Exception as exc:
-            error = exc
-            continue
-        if hit and (hit.check is None or hit.check[0]):
-            return hit
-        doubtful = doubtful or hit
-    if doubtful is None and error:
+    objects = [m._replace(**known) for m in mentions]
+    doubtful, error, answered, boxes = None, None, False, set()
+    for second in (False, True):
+        pointer = vlm._item_settings(get_settings()) if second else None
+        if second and pointer is None:
+            break
+        for obj in objects:
+            try:
+                look = _locate(obj, draft, timed if obj.sentence else photos, *args, pointer)
+            except JobTimeoutException:
+                raise
+            except Exception as exc:
+                error = exc
+                continue
+            answered = True
+            if look.found and look.found.accepted:
+                return look.found
+            doubtful = doubtful or look.found
+            boxes.update(look.boxes)
+    if hit := _detected(objects[0], draft.suggestions, boxes) or doubtful:
+        return hit
+    if not answered:
         raise error
-    return doubtful
+    return None
 
 
 def _parse_sources(draft: Draft, active) -> list[NoteObject]:

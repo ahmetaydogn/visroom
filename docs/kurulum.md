@@ -82,6 +82,22 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   1'den numarala. `visible=false` için bir kez daha sor. TIGHT için özgün kareden kutunun uzun kenarının
   %60'ı kadar payla kes ve uzun kenarı 896 px yap. Kutuyu çizme. Her iki aşamada JPEG kalitesi 88.
   Görülmeyen nesneyi, bozuk veya boş son kutuyu ve özgün karede 8×8 pikselden küçük kutuyu eksiklere yaz.
+- **İkinci bakış (`_locate_mentions`):** Ana model nesneyi tanıyıp yerini kaydırabiliyor: elle kutulanan 67 nesnenin
+  32'sinde kaba kutu gerçek kutuyla yarıdan az örtüştü, küçük eşya yakın kesitin dışında kalıp "yok" sayıldı.
+  Önce bütün sözlere ana modelle bak. Hiçbiri bulunamaz veya denetim hepsini reddederse kaba yeri eşya modeli gösterir,
+  son kutuyu yine ana model çizer. O da olmazsa modelin aynı nesne dediği, aynı türdeki tek dedektör kutusunu kullan
+  (yalnızca eşyada, denetim reddetmediyse). İlk bakışta bulunan nesneye dokunma. Ayrı eşya modeli yoksa tek bakış yapılır.
+  | Denetimle birlikte | Doğru | Yanlış | Şüpheli | Yok |
+  | --- | --- | --- | --- | --- |
+  | 47 eşya, kural seçilirken görülmeyen 5 fotoğraf: tek bakış | 27 | 7 | 8 | 5 |
+  | aynı eşyalar, iki bakış | **37** | 6 | 2 | 2 |
+  | 67 eşya, kuralın seçildiği 9 fotoğraf: tek bakış | 49 | 3 | 6 | 9 |
+  | aynı eşyalar, iki bakış | **57** | 3 | 3 | 4 |
+
+  İkinci bakış `odam2` videosunda not adımına 10 sn ekledi, `_small_frame` ile geri kazanıldı (18,8 → 29,3 → 19,7 sn): 4K
+  kareler her nesne için baştan açılıp küçültülüyordu. Önbellekteki kopyaya çizme.
+  Denenip elenenler (67 eşyada IoU ≥ 0,50 kutu): kaba yer ve kutu ana modelden 51, ikisi de eşya modelinden 50, kaba yer
+  ana modelden kutu eşya modelinden 46, kaba yer eşya modelinden kutu ana modelden 55.
 - Eşleşmeleri özgün öneriler üzerinden yap. Aynı kategoride aynı karede IoU ≥ 0,50 veya bildirilen kutu
   numarası yeterlidir. Denetimin onayladığı farklı türe dokunma. Bir kutuyu yalnızca bir nesneye ver.
   Eşyada yeni istemle benzerleri baştan bul. `kinds.can_add_anchor` kuralı yalnızca `twin_anchors_active` açıkken,

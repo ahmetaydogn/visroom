@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import time
+import unicodedata
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
@@ -403,7 +404,10 @@ def check_suggestion(image: Image.Image, label: str, active: Callable[[], bool])
             return None
         if type(data.get("correct")) is not bool or not isinstance(data.get("object"), str):
             return None
-        printable = "".join(c if c.isprintable() else " " for c in data["object"])
+        # Eşya modeli Türkçe adın içine Çince karakter karıştırabiliyor ("ceviz形装饰容器"). Yalnızca Latin harfleri kalsın.
+        printable = "".join(
+            c if c.isprintable() and (not c.isalpha() or unicodedata.name(c, "").startswith("LATIN ")) else " "
+            for c in data["object"])
         name = " ".join(printable.split())[:40].rstrip()
         return (data["correct"], name) if name else None
 

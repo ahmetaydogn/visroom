@@ -111,6 +111,8 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   kabul eder. Taslakta veya odada o tür yoksa `discovery.use_checked_names` öneriyi yeni türle işaretli sunar, eski adı
   `renamed_from` alanında tutar. Eski istemi çapaya ekleme: "chair, stool" gerçek videoda sandalyedeki çantayı kaybettirdi. İstek hatasında veya bütçe dolunca öneriyi koru ve taslağı tamamla. Eski taslaklarda
   iki alan da `None` olur. İptal edilmiş taslağı geri getirme.
+- Eşya modeli Türkçe adın içine Çince karakter karıştırabiliyor. `check_suggestion` adda yalnızca Latin harflerini
+  bırakır. Hiç Latin harfi yoksa yanıt geçersizdir ve ana modele sorulur.
 
 ## Fotoğraf veya video notu
 - `SETUP_NOTE_ENABLED=false` varsayılandır. Yalnızca açık onayla `true` seçildiğinde ve
@@ -120,6 +122,9 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   Video dosyası yerelde kalır. Not boşsa bu isteklerin hiçbiri yapılmaz.
 - `worker/notes.py` içindeki ölçülmüş PARSE, FIND ve TIGHT istemlerini koru. Üçü de ana
   `cloud_vlm_model` modeline, sıcaklık 0 ve sırasıyla 2000, 300, 150 yanıt token sınırıyla gider.
+- **İkinci bakış:** Ana model nesneyi bulamazsa veya denetim kutuyu reddederse ve ayrı eşya hizmeti açıksa aynı FIND
+  (konuşmada SPEECH_FIND) istemi eşya modeline de sorulur. Yani **nesnenin tarifi, konuşma cümlesi ve küçültülmüş
+  tam kareler eşya hizmetine de gider.** Son kutuyu yine ana model çizer. Ayrı hizmet yoksa ikinci bakış yapılmaz.
   `SETUP_CHECK_ENABLED` de açıksa bulunan nesnelerin türü ve kırmızı kutulu kesiti `check_suggestion`
   ile eşya hizmetine gider. Ayrı hizmet yoksa veya yanıt alınamazsa ana hizmet kullanılır.
   Notun tüm aşamaları ve kesit denetimleri kendilerine ayrılan 60 saniyeyi paylaşır. Aynı anda

@@ -5,7 +5,8 @@ import json
 from contextlib import nullcontext
 from io import BytesIO
 from pathlib import Path
-from threading import Barrier, Lock
+from queue import SimpleQueue
+from threading import Barrier, Event, Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -170,7 +171,8 @@ def test_note_after_check_and_rename_uses_main_then_item_service(setup, monkeypa
     monkeypatch.setattr(discovery, "use_checked_names", renamed)
     budgets = []
     answers = iter(['{"object":"yatak","correct":false}', PARSED, NO, VISIBLE, TIGHT,
-                    '{"object":"kutu","correct":false}'])
+                    '{"object":"kutu","correct":false}',
+                    VISIBLE, '{"bbox_2d": [0, 0, 500, 500]}', '{"object":"şişe","correct":false}'])
 
     def respond(messages, **kwargs):
         if kwargs["max_tokens"] == 2000:
@@ -188,9 +190,11 @@ def test_note_after_check_and_rename_uses_main_then_item_service(setup, monkeypa
     assert budgets[0] is not budgets[1] and all(b is budgets[1] for b in budgets[1:])
     calls = setup.chat.call_args_list
     assert [(c.kwargs["model"], c.kwargs["max_tokens"]) for c in calls] == [
-        ("eşya", 200), ("ana", 2000), ("ana", 300), ("ana", 300), ("ana", 150), ("eşya", 200)]
+        ("eşya", 200), ("ana", 2000), ("ana", 300), ("ana", 300), ("ana", 150), ("eşya", 200),
+        ("eşya", 300), ("ana", 150), ("eşya", 200)]  # denetim reddedince yeri eşya modeli gösterir
     assert all(c.kwargs["temperature"] == 0 and 0 < c.kwargs["timeout"] <= 60 for c in calls)
-    _, parse, find, retry, tight, check = [c.args[0][0]["content"] for c in calls]
+    _, parse, find, retry, tight, check, second, *_ = [c.args[0][0]["content"] for c in calls]
+    assert second == find and watch.check_object == "kutu"  # iki bakış da reddedildiyse ilki kalır
     labels = "; ".join(f"{k} = {v}" for k, v in CHECK_LABELS.items())
     assert parse == notes.PARSE % (json.dumps(draft.note, ensure_ascii=False), labels)
     assert find == retry and find[-1]["text"] == notes.FIND % (WATCH.phrase, WATCH.look, "watch, wristwatch")
@@ -228,6 +232,7 @@ def test_no_detections_video_uses_all_frames_and_other_label(setup, monkeypatch)
     [NO, NO], [VISIBLE, "bozuk"], [VISIBLE, '{"bbox_2d":null}'], [VISIBLE, '{"bbox_2d":[0,0,35,900]}'],
 ])
 def test_missing_and_unsupported_objects_do_not_fail_note(setup, replies):
+    setup.s.item_vlm_model = ""  # ayrı eşya modeli yoksa tek bakış yapılır
     book = WATCH._replace(name="Kitabım", type="book")
     setup.chat.side_effect = [json.dumps([book._asdict(), WATCH._asdict()]), *replies]
     draft = setup.run()
@@ -275,6 +280,7 @@ def test_worker_rechecks_setting_before_sending_note(setup):
 
 
 def test_shared_budget_and_six_parallel_objects(setup):
+    setup.s.item_vlm_model = ""
     lock, barrier = Lock(), Barrier(6, timeout=5)
     budgets = []
     active = peak = 0
@@ -301,13 +307,22 @@ def test_shared_budget_and_six_parallel_objects(setup):
 
 
 def test_deadline_stops_retry(setup, monkeypatch):
-    clock = SimpleNamespace(now=0)
+    clock, waiting = SimpleNamespace(now=0), Event()
     monkeypatch.setattr(vlm, "time", SimpleNamespace(monotonic=lambda: clock.now))
+
+    class Finished(SimpleQueue):
+        def get(self, timeout):
+            waiting.set()  # kalan süre hesaplandı
+            return super().get(timeout=timeout)
+
+    monkeypatch.setattr(vlm, "SimpleQueue", Finished)
 
     def respond(messages, **kwargs):
         if kwargs["max_tokens"] == 2000:
             clock.now = 45
             return PARSED
+        # Saat, ana iş parçacığı beklemeye geçmeden ilerlerse nesne hata yerine "bulunamadı" sayılıyordu.
+        assert waiting.wait(5)
         clock.now = 61
         return NO
 
@@ -399,6 +414,7 @@ def test_speech_uses_candidate_time_and_numbered_red_boxes_before_wider_retry(sp
         return discovery.PhotoDetections(400, 320, [Detection("cup", Box(80, 80, 160, 160), .9)])
 
     monkeypatch.setattr(discovery, "detect_photo", detect)
+    spoken.s.item_vlm_model = ""
     spoken.chat.side_effect = [spoken.parsed, NO, NO]
     draft = spoken.run()
     assert not draft.speech_failed and draft.note_missing == ["Saatim"]
@@ -443,6 +459,7 @@ def test_speech_reuses_keyframe_and_ignores_box_outside_window(spoken):
 
 
 def test_written_objects_take_priority_and_share_speech_budget(spoken):
+    spoken.s.item_vlm_model = ""
     draft = spoken.files.load()
     draft.note = "Saatlerim"
     spoken.files.save(draft)
@@ -656,3 +673,117 @@ def test_same_name_with_different_kind_stays_separate():
     bed = WATCH._replace(type="bed", name="Eski")
     assert notes.group_mentions([bed, WATCH, bed._replace(name="ESKİ"), WATCH._replace(name="Kol saatim")]) == [
         [bed, bed._replace(name="ESKİ")], [WATCH], [WATCH._replace(name="Kol saatim")]]
+
+
+def answers(setup, **replies):
+    """`ana_300` gibi anahtarlarla modele ve yanıt sınırına göre sıradaki cevap. Fazladan istek hata verir."""
+    replies = {key: iter(rows) for key, rows in replies.items()}
+
+    def respond(messages, **kwargs):
+        if kwargs["max_tokens"] == 2000:
+            return PARSED
+        answer = next(replies[f"{kwargs['model']}_{kwargs['max_tokens']}"])
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    setup.chat.side_effect = respond
+    return setup.run()
+
+
+EMPTY = '{"bbox_2d": null}'
+CORNER = '{"visible": true, "photo": 1, "bbox_2d": [800, 800, 900, 900], "boxes": []}'
+
+
+@pytest.mark.parametrize("first, tight", [
+    ([CORNER], [EMPTY, TIGHT]), ([NO, NO], [TIGHT]), (["bozuk"], [TIGHT]), ([httpx.ConnectTimeout("süre")], [TIGHT]),
+])
+def test_second_look_uses_place_shown_by_item_model(setup, first, tight):
+    """Ana model iPhone kutusunu tanıyıp masanın öbür ucunu göstermişti, yakın kesitte kutu olmadığı için kaybolmuştu."""
+    draft = answers(setup, ana_300=first, ana_150=tight, eşya_300=[VISIBLE])
+    row, = draft.suggestions
+    assert (row.name, row.bbox, row.selected) == ("Saatim", (195, 195, 305, 305), True)
+    assert not draft.note_missing and not draft.note_failed
+
+
+def test_second_look_replaces_rejected_box(setup):
+    setup.s.setup_check_enabled = True
+    draft = answers(setup, ana_300=[CORNER], ana_150=[TIGHT, TIGHT], eşya_300=[VISIBLE],
+                    eşya_200=['{"object":"şişe","correct":false}', '{"object":"saat","correct":true}'])
+    row, = draft.suggestions
+    assert (row.check, row.check_object, row.selected, row.bbox) == ("ok", "saat", True, (195, 195, 305, 305))
+
+
+@pytest.mark.parametrize("prompt, verdict, used", [
+    ("wristwatch", None, True), ("wristwatch", "true", True), ("wristwatch", "false", False), ("cup", None, False),
+])
+def test_detector_box_named_by_model_is_last_resort(setup, prompt, verdict, used):
+    setup.detections.append(Detection(prompt, Box(200, 200, 300, 300), .9))
+    setup.s.setup_check_enabled = verdict is not None
+    checks = [f'{{"object":"nesne","correct":{verdict}}}'] if verdict else []
+    named = CORNER.replace("[]", "[1]")
+    draft = answers(setup, ana_300=[named], ana_150=[EMPTY, EMPTY], eşya_300=[named], eşya_200=checks)
+    row, = draft.suggestions
+    assert row.bbox == (200, 200, 300, 300) and draft.note_missing == ([] if used else ["Saatim"])
+    assert (row.note, row.name == "Saatim") == (("mine", True) if used else (None, False))
+
+
+def test_two_boxes_of_same_kind_are_ambiguous(setup):
+    for x in (200, 600):
+        setup.detections.append(Detection("wristwatch", Box(x, 200, x + 100, 300), .9))
+    named = CORNER.replace("[]", "[1, 2]")
+    draft = answers(setup, ana_300=[named], ana_150=[EMPTY, EMPTY], eşya_300=[named])
+    assert draft.note_missing == ["Saatim"]
+
+
+@pytest.mark.parametrize("error", [httpx.ConnectTimeout("süre"), RuntimeError("özel metin")])
+def test_failed_second_look_keeps_first_answer(setup, error, caplog):
+    draft = answers(setup, ana_300=[NO, NO], eşya_300=[error])
+    assert draft.note_missing == ["Saatim"] and not draft.note_failed and "özel metin" not in caplog.text
+
+
+def test_job_timeout_in_second_look_is_not_swallowed(setup):
+    with pytest.raises(vlm.JobTimeoutException):
+        answers(setup, ana_300=[NO, NO], eşya_300=[vlm.JobTimeoutException("süre")])
+
+
+def test_every_mention_is_tried_with_main_model_first(spoken):
+    rows = [WATCH._replace(sentence=n)._asdict() for n in (1, 2)]
+    replies = iter([json.dumps(rows), NO, NO, VISIBLE, TIGHT])
+    spoken.chat.side_effect = lambda *args, **kwargs: next(replies)
+    draft = spoken.run()
+    assert not draft.note_missing and [s.name for s in draft.suggestions] == ["Saatim"]
+    assert {c.kwargs["model"] for c in spoken.chat.call_args_list} == {"ana"}
+
+
+@pytest.mark.parametrize("answer, name", [
+    ("ceviz形装饰容器", "ceviz"), ("Yüzük kutusu, ığşçöü İ2", "Yüzük kutusu, ığşçöü İ2"), ("saat часы", "saat"),
+])
+def test_checked_name_keeps_only_latin_letters(setup, answer, name):
+    setup.s.setup_check_enabled = True
+    draft = answers(setup, ana_300=[VISIBLE], ana_150=[TIGHT],
+                    eşya_200=[json.dumps({"object": answer, "correct": True}, ensure_ascii=False)])
+    assert draft.suggestions[0].check_object == name
+
+
+def test_checked_name_without_latin_letters_is_asked_to_main_model(setup):
+    setup.s.setup_check_enabled = True
+    draft = answers(setup, ana_300=[VISIBLE], ana_150=[TIGHT], eşya_200=['{"object":"容器","correct":false}'],
+                    ana_200=['{"object":"saat","correct":true}'])
+    assert (draft.suggestions[0].check, draft.suggestions[0].check_object) == ("ok", "saat")
+
+
+def test_frame_is_opened_once_and_drawing_does_not_leak(tmp_path, monkeypatch):
+    """4K kareler her nesne için baştan açılınca ilk altı arama 10 saniye bekliyordu."""
+    path = tmp_path / "kare.png"
+    Image.new("RGB", (2000, 1000), "white").save(path)
+    opened = Mock(wraps=notes.open_media_image)
+    monkeypatch.setattr(notes, "open_media_image", opened)
+    row = Suggestion(key="cup-1", category="item", type="cup", name="Bardak", detector_prompt="cup", photo_index=0,
+                     bbox=(200, 200, 1800, 800), confidence=.9, selected=True)
+    frames = [notes.Frame(0, path)]
+    drawn, plain = notes._photos(frames, [row], numbered=True), notes._photos(frames, [])
+    with image(drawn[1]) as first, image(plain[1]) as second:
+        assert first.size == second.size == (1024, 512)
+        assert first.convert("L").getextrema()[0] < 60 and second.convert("L").getextrema() == (255, 255)
+    opened.assert_called_once_with(path)
