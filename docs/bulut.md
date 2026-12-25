@@ -140,16 +140,21 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
 - Açıkken aynı türden iki mobilyası olan odanın taramasında mobilyaların saklanan kareleri ve taranan kareler
   küçültülmüş olarak ana bulut hizmetine gider.
 
-## Maliyet ölçümü (25.12.2026)
+## Maliyet ölçümü (25.12.2026, akşam)
 Konuşmalı 108 MB'lık bir oda videosu, 10 bilinen eşya, sakin saat tarifesi, 1 $ = 51,51 TL. Öneri + referans + tarama toplamı.
 
 | Düzen | Ücret | Süre | Doğru eşya |
 | --- | --- | --- | --- |
-| Tamamen yerel (konuşma ve kurulum denetimi yok) | 0 | 98 sn | 7/10 |
-| Hibrit (ikinci mobilya açık) | 31 kuruş, 93 bin token | 159 sn, video tek kez açılınca 118 sn | 9/10 |
-| Yalnızca DeepSeek (yerel model ve Qwen yok) | 60 kuruş ölçüldü, konuşma ve sesle ~85 | 44 sn, konuşma hariç | 10/10 |
+| Tamamen yerel (konuşma ve kurulum denetimi yok) | 0 | 97 sn, görsel model soğuksa 180 | 7/10 |
+| Hibrit (canlıdaki ayarlar) | 52 kuruş, 100 bin token | 129 sn | 9/10 |
+| Yerel modeller + DeepSeek (`ITEM_VLM_MODEL=` boş) | 67 kuruş, 86 bin token | 133 sn | 8/10 |
+| Yalnızca DeepSeek (yerel model ve Qwen yok) | 71 kuruş ölçüldü, konuşma ve sesle ~113 | 45 sn, konuşma hariç | 10/10 |
 
-- Hibrit dört denemede 25-35 kuruş arasında kaldı. Önbelleğe düşen istem oranı ücreti değiştirir.
-- Son satırda konuşma payı hibritin ölçümünden, sesin yazıya dökülmesi tarifeden hesaplandı. Ses hiçbir yere gönderilmedi.
-- Tek videodur ve referansların çoğu aynı videodan kesildi. Doğruluk sütunu genellemeyi ölçmez.
-- Bağlantı ölçümün ortasında kopunca iş çökmedi: sorulamayan mobilya ve eşya boş bırakıldı, yanlış konum yazılmadı.
+- **Aynı videoyla ücret ölçerken önbelleği kır.** DeepSeek daha önce gördüğü görüntüyü 50 kat ucuza sayıyor: aynı hibrit
+  deneme önbellekle 35, her çalışmada görüntünün köşesine farklı bir iz konunca 52 kuruş tuttu. Önceki 31 kuruş da
+  önbellekliydi. İlk kez yüklenen videoda indirim yoktur.
+- Yoğun saatte (hafta içi TR 04-07 ve 09-13) DeepSeek iki katı ücret alır, hibrit yaklaşık 98 kuruş olur.
+- Son satırda konuşma payı üçüncü düzenin ölçümünden, sesin yazıya dökülmesi tarifeden hesaplandı. Ses gönderilmedi.
+- Tek videodur ve referansların çoğu aynı videodan kesildi. Doğruluk sütunu genellemeyi ölçmez. Bulut modelleri her
+  çalışmada aynı cevabı vermediği için sonuç denemeden denemeye bir eşya oynayabilir.
+- Bağlantı bir ölçümün ortasında kopunca iş çökmedi: sorulamayan mobilya ve eşya boş bırakıldı, yanlış konum yazılmadı.
