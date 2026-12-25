@@ -8,7 +8,7 @@ import {
   time, uploadLimits, visualProvider,
 } from "../../web/assets/format.js";
 import {
-  anchorKinds, anchorType, groupPlaces, itemKinds, itemType, riserLevels, shelfLevel, windowSlot,
+  anchorKinds, anchorType, groupPlaces, itemKinds, itemType, riserLevels, shelfLevel, surfaceKinds, windowSlot,
 } from "../../web/assets/places.js";
 import { Feedback, mapErrors, message, poll, removeRecord, request, scanUpload } from "../../web/assets/api.js";
 import { changes, itemEditor } from "../../web/assets/forms.js";
@@ -36,7 +36,7 @@ test("Yalnızca birden başlayan kesintisiz sıra numaraları çıkarılır", ()
 
 test("Türler tam istemle seçilir, eşanlamlılar ve elle giriş korunur", () => {
   for (const [, prompt, type] of itemKinds) assert.equal(itemType(prompt), type);
-  for (const [, prompt, type] of anchorKinds) assert.equal(anchorType({ detector_prompt: prompt }), type);
+  for (const [, prompt, type] of [...anchorKinds, ...surfaceKinds]) assert.equal(anchorType({ detector_prompt: prompt }), type);
   assert.equal(itemType("something, OPEN NOTEBOOK"), "notebook");
   assert.equal(itemType("earbuds case"), "case");
   assert.equal(itemType("unlisted"), "tag");
@@ -186,6 +186,7 @@ test("Eşya hizmeti yalnızca bulut taramasında, etkin özelliklerle birlikte a
   assert.match(text, /Ana hizmete kitap sırtı kırpımları, okunan metinler, bulunan eşyanın onayı.*yedek sorular gider/);
   assert.match(text, /işaretli fotoğraf.*küçültülmüş tam görüntü.*referans fotoğraflarından kesitler/);
   assert.match(text, /fotoğrafın tamamını kapsar.*Video dosyan bu bilgisayarda kalır/);
+  assert.match(privacy({ ...s, surface_check_enabled: true }, true), /Ana hizmete eşyanın yerde.*işaretli fotoğraf.*yedek sorular gider/);
   assert.equal(privacy(s), privacy({ ...s, item_vlm_enabled: false }));
   assert.doesNotMatch(privacy({ ...s, item_vlm_enabled: false }, true), /ayrı bir bulut|yedek sorular/);
   assert.doesNotMatch(privacy({ ...s, vlm_provider: "ollama" }, true), /bulut/);
@@ -918,10 +919,11 @@ test("Adayı olmayan taramada kitap bölümü çizilmez", async t => {
 
 test("Kurulum çizimi orta sehpayı sehpadan ayırır ve özel eşya adını gösterir", t => {
   stubDom(t);
-  const anchors = anchorKinds.map(([name, detector_prompt], id) => ({ id, name, detector_prompt }));
+  const kinds = [...anchorKinds, ...surfaceKinds];
+  const anchors = kinds.map(([name, detector_prompt], id) => ({ id, name, detector_prompt }));
   const scene = drawSetup(anchors, [{ name: "Mavi şişem", detector_prompt: "thermos, bottle, water bottle" }]);
   const nodes = tree(scene);
-  for (const [name, , type] of anchorKinds) {
+  for (const [name, , type] of kinds) {
     assert.ok(nodes.some(node => node.className === "furniture " + type));
     assert.ok(nodes.some(node => node.tag === "h3" && node.textContent.startsWith(name)));
   }
@@ -1049,6 +1051,7 @@ test("Kurulumda seçim, kutu odağı, adlar ve tarama tercihi yenilemede korunur
   assert.notEqual(front("wardrobe").height, front("tvstand").height);
   assert.notEqual(front("wardrobe").height, front("surface").height);
   assert.ok(front("coffeetable").height < front("desk").height);
+  assert.ok(front("floor").height < front("coffeetable").height);
   controller.abort();
   assert.equal(disconnected, 3);
 });

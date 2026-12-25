@@ -26,7 +26,7 @@ with warnings.catch_warnings():
 from app import cloud_ai, drafts, jobs, main, oda_kur_dene, room_setup
 from app.config import get_settings
 from app.db import get_session
-from app.kinds import ANCHOR_KINDS, ITEM_KINDS, TWIN_KINDS, Kind, anchor_entries, can_add_anchor
+from app.kinds import ANCHOR_KINDS, ITEM_KINDS, SURFACE_KINDS, TWIN_KINDS, Kind, anchor_entries, can_add_anchor
 from app.medya_temizle import cleanup_media
 from app.models import Anchor, Item, ItemReference, Observation, ObservationSource, Room
 from app.spatial import Box
@@ -35,7 +35,8 @@ from app.worker.discovery import PhotoDetections, select_suggestions
 from app.worker.vision import Detection
 
 
-@pytest.mark.parametrize("variable,kinds", [("itemKinds", ITEM_KINDS), ("anchorKinds", ANCHOR_KINDS)])
+@pytest.mark.parametrize("variable,kinds", [("itemKinds", ITEM_KINDS), ("anchorKinds", ANCHOR_KINDS),
+                                              ("surfaceKinds", SURFACE_KINDS)])
 def test_kind_dictionary(web, variable, kinds):
     js = web("places").split(f"export const {variable} = [")[1].split("];")[0]
     rows = [json.loads(line.strip().rstrip(",")) for line in js.splitlines() if line.strip().startswith("[")]

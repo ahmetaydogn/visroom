@@ -1,6 +1,6 @@
 import { checkFile, Feedback, message, photos, requireRoom } from "./api.js";
 import { editor, el, field, group, hint, input, link, options, select, status } from "./dom.js";
-import { anchorKinds, bookPrompt, itemKinds, sharedPrompt, words } from "./places.js";
+import { anchorKinds, bookPrompt, itemKinds, sharedPrompt, surfaceKinds, words } from "./places.js";
 
 export function roomSelect(ctx, rooms, preferred = ctx.roomId) {
   const control = select("room_id", rooms.map(room => [room.id, room.name]), preferred);
@@ -99,7 +99,7 @@ function detector(kinds, original, warn) {
 export function anchorEditor(ctx, room, anchor) {
   const name = nameInput(anchor?.name);
   const levels = input("shelf_levels", "Ör. 4", { type: "number", min: 1, value: anchor?.shelf_levels ?? "" });
-  const detectorInput = detector(anchorKinds, anchor?.detector_prompt, value => {
+  const detectorInput = detector([...anchorKinds, ...surfaceKinds], anchor?.detector_prompt, value => {
     const other = room.anchors.find(a => a.id !== anchor?.id && a.detector_prompt === value);
     if (other) return `“${other.name}” aynı tespit kelimesini kullanıyor. Bu odada iki mobilya da taramada atlanacak.`;
     if (room.anchors.some(a => a.id !== anchor?.id && words(a.detector_prompt).some(w => words(value).includes(w)))) {

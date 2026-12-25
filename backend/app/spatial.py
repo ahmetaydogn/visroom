@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .models import Relation
+from .textmatch import normalize
 
 
 @dataclass(frozen=True)
@@ -786,6 +787,15 @@ RELATION_TR = {
 }
 
 
+# "Zemin üstünde" denmez. Çapayı kullanıcı yeniden adlandırdıysa genel kural geçerlidir.
+_SURFACE_TR = {"zemin": "yerde", "duvar rafı": "duvar rafında"}
+
+
+def surface_phrase(rel: Relation | None, anchor_name: str | None) -> str | None:
+    """Zemin ve duvar rafının üstündeki eşya için doğal söyleyiş, diğer yerlerde None."""
+    return _SURFACE_TR.get(" ".join(normalize(anchor_name).split())) if rel == Relation.on and anchor_name else None
+
+
 def describe(rel: Relation | None, anchor_name: str | None, detail: dict | None = None) -> str:
     """Veritabanı kaydını LLM'e verilecek kısa, belirsizliği olmayan Türkçe olguya çevir."""
     detail = detail or {}
@@ -796,7 +806,7 @@ def describe(rel: Relation | None, anchor_name: str | None, detail: dict | None 
             parts.append(f"{anchor_name}, alttan {shelf}. raf")
             shelf = None
         else:
-            parts.append(RELATION_TR[rel].format(a=anchor_name))
+            parts.append(surface_phrase(rel, anchor_name) or RELATION_TR[rel].format(a=anchor_name))
     if shelf:
         parts.append(f"alttan {shelf}. raf")
     if "stack_position" in detail and "stack_size" in detail:

@@ -333,6 +333,7 @@ Uygulamadan önce `backend/alembic/versions/` altındaki dosyanın her iki yön�
 | Ayrıca `SETUP_CHECK_ENABLED=true` | Oda kurarken önerileri onaylamadan önce her önerinin türü ve fotoğraf veya video karesinden alınan kırmızı kutulu kesiti gönderilir. |
 | Ayrıca `SETUP_NOTE_ENABLED=true` | Yalnızca not yazıldığında veya videodaki konuşma seçildiğinde, onaydan önce not metni, konuşmanın yazısı, küçültülmüş tam kareler ve yakın kesitler ana bulut hizmetine gönderilir. Denetim açıksa bulunan kesitler eşya hizmetine gider. |
 | Ayrıca `TWIN_ANCHORS_ENABLED=true` | Aynı türden iki mobilyası olan odanın taramasında mobilyaların saklanan kareleri ve taranan kareler küçültülmüş olarak ana bulut hizmetine gönderilir. |
+| Ayrıca `SURFACE_CHECK_ENABLED=true` | Kayıtlı mobilyaların üstünde bulunamayan eşyanın işaretli fotoğrafı veya video karesi, yerde mi duvar rafında mı diye ana hizmete gönderilir. Ayrı eşya modeli açıksa önce ona gider, ana hizmete yalnızca olumlu cevabı doğrulamak için gönderilir. |
 
 **Ses kaydı ve video dosyası yerelde kalır.** VLM için görüntü kabul eden bir model seçin. Dış sunucularda HTTPS zorunludur. `CLOUD_API_KEY` ve `OPENROUTER_API_KEY` değerlerini yalnızca `.env` içinde tutun. OpenRouter örneğini [`.env.example`](.env.example) dosyasında bulabilirsiniz. Değişiklikleri `docker compose up -d api worker` ile uygulayın.
 
@@ -505,7 +506,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2252 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2317 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### Oda kurma önerilerinin denetimi
 
@@ -721,4 +722,5 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev A23** — Kurulum, istem değişikliği ve kutu tamamlamada referans fotoğraflarını tek işte toplu gömme.
 - [x] **Görev A24** — Aynı türden ikinci mobilyayı ekleme ve taramada ayırt etme.
 - [x] **Görev A25** — Kurulumda videoyu üç kez yerine bir kez açma (159 sn → 118 sn, kareler aynı).
+- [x] **Görev A26** — Yerde ve duvar rafında duran eşyaların yerini görsel modele sorarak yazma.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

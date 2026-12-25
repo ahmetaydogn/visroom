@@ -2,7 +2,7 @@ import { Feedback } from "./api.js";
 import { deleteButton, editor, el, field, fold, group, hint, link, section } from "./dom.js";
 import { anchorEditor, changes, nameInput } from "./forms.js";
 import { furniture } from "./scene.js";
-import { anchorType } from "./places.js";
+import { anchorType, surfaceKinds } from "./places.js";
 
 export async function room(ctx) {
   const id = ctx.id;
@@ -21,7 +21,8 @@ export async function room(ctx) {
     })));
   const places = section("Mobilyalar", hint("Masa, kitaplık gibi sabit mobilyaları ekle. Eşyaların konumu bunlara göre kaydedilir."));
   for (const anchor of anchors) {
-    const label = [`Tespit kelimesi: ${anchor.detector_prompt}`, anchor.shelf_levels && `${anchor.shelf_levels} raf`]
+    const surface = surfaceKinds.some(([, prompt]) => prompt === anchor.detector_prompt);
+    const label = [surface ? "Yerini görsel model belirler" : `Tespit kelimesi: ${anchor.detector_prompt}`, anchor.shelf_levels && `${anchor.shelf_levels} raf`]
       .filter(Boolean).join(" · ");
     const icon = furniture({ type: anchorType(anchor) });
     icon.setAttribute("aria-hidden", "true");

@@ -24,6 +24,35 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   metin yanıtlarında eşya modelini kullanma. Geri dönüş için `ITEM_VLM_MODEL=` değerini boş bırakıp
   `docker compose up -d api worker` çalıştır.
 
+## Yerde ve duvar rafında
+- `SURFACE_CHECK_ENABLED=false` varsayılandır. `true`, `VLM_ENABLED=true` ve pozitif süre bütçesi birlikte
+  `surface_check_active` ve `/status` içindeki `surface_check_enabled` değerini `true` yapar. Yerel modelle de çalışır.
+- Geometri ve `ask_on` eşyaya "üstünde" veya "içinde" diyemezse `vlm.ask_surface` aynı kırmızı kutulu görselle
+  eşyanın neyin üstünde durduğunu sorar: `floor`, `wallshelf`, `furniture`, `hanging`, `unsure`. Önce eşya modeli yanıtlar.
+  `floor` veya `wallshelf` derse ana model de aynı cevabı vermelidir. Vermezse veya yanıtlamazsa yer yazılmaz, eşya
+  modeli bu işte devre dışıysa hiç sorulmaz. İki modelin de onayı gerektiği için sıra kararı değiştirmez, eşya modeli
+  soru başına üçte bir ücretle çalıştığı için önce gelir. Ayrı eşya modeli yoksa (tek bulut modeli veya yerel) yalnızca `floor` kabul edilir.
+- `surface_question` metni ölçülmüştür, koru. `ask_on` sorusunu "floor" ile kullanma: 161 eşyanın 16'sına yanlış
+  "yerde" dedi, çünkü masadaki eşya da "yerdeki bir şeyin üstünde" sayıldı.
+- Ölçüm (25.12.2026): beş ayar setinden, geometrinin yer söyleyemediği 237 eşya. 76'sı yerde, 29'u duvar rafındaydı.
+
+| Kural | Yerde: doğru | Yerde: yanlış | Rafta: doğru | Rafta: yanlış |
+| --- | --- | --- | --- | --- |
+| **DeepSeek ve Qwen aynı cevabı verirse** | 73/76 | 0/161 | 29/29 | 2/208 |
+| Yalnızca DeepSeek | 73/76 | 0/161 | 29/29 | 5/208 |
+| Yalnızca Qwen | 76/76 | 5/161 | 29/29 | 10/208 |
+| Yerel `qwen3-vl:4b-instruct` | 62/76 | 1/161 | 29/29 | 15/208 |
+
+- Modeller sıcaklık 0'da bile aynı soruya hep aynı cevabı vermiyor. Aynı eşyalar `ask_surface` ile yeniden sorulunca
+  yerde 69/76 ve rafta 28/29 doğru çıktı, yanlışlar değişmedi (0 ve 2). Eşya modeli öne alınınca yerde 72/76 ve
+  rafta 28/29 doğru, 1 ve 2 yanlış çıktı. Yeni yanlış kitaplığın en alt gözündeki karanlık bir kutuydu, iki model de ona
+  5 sorunun 5'inde "yerde" dedi. Fark sıradan değil, modellerin değişen cevaplarından geliyor.
+- Soru başına DeepSeek yaklaşık 580 (0,45 kuruş), Qwen 850 token (0,13 kuruş) harcar. Ana modele 237 eşyanın yaklaşık
+  yarısında gitmek gerekiyor. Önbelleksiz hesapla 237 eşya yaklaşık 120 kuruş yerine 85 kuruş tutar.
+- Sınırlar: kural birkaç seçenek arasından aynı fotoğraflarda seçildi, etiketleri tek kişi verdi, belirsiz 77 eşya
+  ölçüme girmedi. Odada iki duvar rafı varsa hangisi olduğu bilinmez. Geometrinin yanlışlıkla "üstünde" dediği eşya
+  (yerdeki 83 eşyanın 7'si) sorulmadığı için düzelmez.
+
 ## Eksik eşya ve referansla arama
 - Eksik eşya taraması `VLM_MISSING_ITEMS_ENABLED=false` ile kapalıdır ve ek çağrı maliyeti yoktur.
   `VLM_ENABLED` ayarından bağımsızdır. Açıldığında YOLOE'nin hiç bulamadığı adaylar fotoğraf başına

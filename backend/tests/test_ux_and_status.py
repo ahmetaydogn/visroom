@@ -547,7 +547,7 @@ def test_status_counts_and_defaults(home, client, db_session, redis_up):
         "video_max_seconds": 30,
         "llm_provider": "ollama", "vlm_provider": "ollama", "vlm_enabled": True, "vlm_missing_items_enabled": False,
         "vlm_reference_search_enabled": False, "item_vlm_enabled": False, "setup_check_enabled": False,
-        "setup_note_enabled": False, "twin_anchors_enabled": False,
+        "setup_note_enabled": False, "twin_anchors_enabled": False, "surface_check_enabled": False,
         "notebook_specialist_enabled": False, "video_delete_raw_after_process": False, "media_bytes": 0,
     }
     redis_up.close.assert_called_once_with()

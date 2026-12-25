@@ -22,6 +22,7 @@ from ..config import Settings, get_settings
 from ..db import SessionLocal
 from ..gpulock import gpu_lock, unload_ollama_if_loaded
 from ..jobs import setup_barrier
+from ..kinds import SURFACE_KINDS, surface_kind
 from ..media import mask_local_paths, resolve_media_path, save_evidence_image
 from ..models import Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Room, Sighting, Stack
 from ..spatial import (
@@ -29,7 +30,7 @@ from ..spatial import (
     merge_book_regions, neighbors, on_verified_surface, select_anchor_parts, shelf_band_boxes, shelf_level,
     support_chain, surface_undecided, vlm_candidate, x_overlap, y_overlap,
 )
-from ..textmatch import book_prompt, match_spine_titles, prompt_list
+from ..textmatch import book_prompt, match_spine_titles, name_key, prompt_list
 from ..whereabouts import latest_rooms
 from .matching import assign_greedy, compatible_item_costs, cosine_distance, stack_matches_room
 from .twins import resolve_twins
@@ -42,8 +43,9 @@ from .vision import (
     scale_box, second_look, select_reference_box, select_shelf_with_fallback, with_depth, with_tv_stand,
 )
 from .vlm import (
-    ReferenceSearchError, VlmPool, ask_on, book_listing_enabled, clean_book_candidates, find_missing_items, find_reference,
-    has_vertical_spines, read_book_spines, reference_sample, vlm_budget, vlm_budget_exhausted,
+    SURFACES, ReferenceSearchError, VlmPool, ask_on, ask_surface, book_listing_enabled, clean_book_candidates,
+    find_missing_items, find_reference, has_vertical_spines, read_book_spines, reference_sample, vlm_budget,
+    vlm_budget_exhausted,
 )
 
 log = logging.getLogger("visroom.worker")
@@ -52,6 +54,7 @@ _vision: Vision | None = None
 VIDEO_VLM_FRAMES = 2  # konumu belirsiz eşya başına VLM'e sorulan en net kare sayısı
 REFERENCE_BATCH_SIZE = 16
 REFERENCE_WORKERS = 6
+SURFACE_WORKERS = 6
 MOVE_ROOM_CONFIDENCE = 0.50  # referanssız eşyayı başka odaya taşımak için gereken tespit güveni
 CLOCK_TOLERANCE = timedelta(minutes=5)  # kamera ile sunucu saati arasındaki kabul edilen fark
 OBSERVATION_LOCK_TTL = 960  # sn: RQ iş süresinden (900) uzun, kilit iş bitmeden kendiliğinden düşmesin
@@ -367,8 +370,10 @@ def _prepare_catalog(session, obs: Observation, s: Settings, seen_at: datetime) 
         stack_rooms = latest_rooms(session, stack_item_ids)
     books = [it for it in items if it.id in stack_item_ids or book_prompt(it.detector_prompt)]
 
+    # Zemin ve duvar rafı YOLOE'ye sorulmaz, istemleri diğer tespitleri de değiştirmesin.
+    detected = [a for a in anchors if surface_kind(a.detector_prompt) is None]
     # Her çapa/eşya virgülle birden çok istem taşıyabilir ("bottle, plastic bottle").
-    anchor_owners = Counter(p for a in anchors for p in prompt_list(a.detector_prompt))
+    anchor_owners = Counter(p for a in detected for p in prompt_list(a.detector_prompt))
     item_owners = Counter(p for it in items for p in prompt_list(it.detector_prompt))
     item_words = set(item_owners)
     if stacks or books:
@@ -381,12 +386,12 @@ def _prepare_catalog(session, obs: Observation, s: Settings, seen_at: datetime) 
     # (YOLOE her kutuya tek sınıf verir: şişe "bottle" olunca "water bottle" eşyası bulunamaz).
     support_only = sorted(set(s.support_prompts) - prompts - extra_distractors)
     anchors_by_prompt: dict[str, list[Anchor]] = defaultdict(list)
-    for a in anchors:
+    for a in detected:
         anchors_by_prompt[a.detector_prompt].append(a)
     anchor_by_id = {a.id: a for a in anchors}
     shelf_ids = _shelf_ids(anchor_by_id)
     # Eşya (yığın üyeleri dahil) veya rafla paylaşılan istemlerin ilk kutularını koru.
-    shelf_words = {p for a in anchors if a.id in shelf_ids for p in prompt_list(a.detector_prompt)}
+    shelf_words = {p for a in detected if a.id in shelf_ids for p in prompt_list(a.detector_prompt)}
     furniture_groups = [set(prompt_list(text)) - item_words - shelf_words for text in anchors_by_prompt]
     tracked = sorted((i for i in items if i.id not in stack_item_ids), key=lambda i: i.id)
     item_prompts = {it.id: set(prompt_list(it.detector_prompt)) for it in tracked}
@@ -834,7 +839,9 @@ def _process_photo(session, obs: Observation, created: list[str] | None = None) 
     # İki arama da konum doğrulamasından bağımsız açılabilir.
     collect = book_listing_enabled(s) and not catalog.shelf_ids.isdisjoint(frame.anchor_boxes)
     check_locations = s.vlm_enabled and bool(frame.uncertain or catalog.books)
-    if frame.anchor_boxes and (
+    # Yerdeki çantanın yakın çekiminde hiçbir mobilya görünmeyebilir.
+    check_surfaces = s.surface_check_active and obs.room_id is not None and bool(_weak_entries(frame))
+    if check_surfaces or frame.anchor_boxes and (
         collect or check_locations or catalog.reference_items
         or (s.vlm_missing_items_enabled and _missing_items(frame, catalog))
     ):
@@ -845,7 +852,8 @@ def _process_photo(session, obs: Observation, created: list[str] | None = None) 
                 _find_references([frame], obs, catalog, s)
             if s.vlm_enabled:
                 _ask_vlm(frame.work_img, frame.uncertain, frame.anchor_boxes, catalog.anchor_by_id, frame.depth)
-                missing = _missing_books(frame, catalog)
+                _ask_surfaces(session, [frame], obs, catalog, s)
+                missing = _missing_books(frame, catalog) if frame.anchor_boxes else []
                 if missing or collect:
                     _read_frame_books(frame, obs, catalog, missing, lines)
             if s.vlm_missing_items_enabled:
@@ -906,7 +914,7 @@ def _ask_video_locations(
             _ask_vlm(frame.work_img, entries, frame.anchor_boxes, catalog.anchor_by_id, frame.depth)
 
 
-def _video_vlm(frames: list[_Frame], obs: Observation, catalog: _Catalog) -> None:
+def _video_vlm(session: Session, frames: list[_Frame], obs: Observation, catalog: _Catalog) -> None:
     """Referansla bulunanlar da konum doğrulamasına ve kare oylamasına katılır."""
     s = get_settings()
     scores: dict[int, float] = {}
@@ -922,6 +930,7 @@ def _video_vlm(frames: list[_Frame], obs: Observation, catalog: _Catalog) -> Non
     if s.vlm_enabled:
         confirmed = confirmed_items([frame.sightings for frame in frames])
         _ask_video_locations(frames, catalog, confirmed, sharpness)
+        _ask_surfaces(session, frames, obs, catalog, s, sharpness)
         candidates = []
         for frame in frames:
             if not frame.anchor_boxes:
@@ -998,7 +1007,7 @@ def _process_video(
 
     if s.vlm_enabled or s.vlm_missing_items_enabled or catalog.reference_items:
         with vlm_budget(s.vlm_budget_seconds):
-            _video_vlm(frames, obs, catalog)
+            _video_vlm(session, frames, obs, catalog)
     # VLM'in sonradan eklediği kutusuz tespitler de kendi karelerini korur.
     source_frames = {id(sg): frame for frame in frames for sg in frame.sightings}
     for frame in frames:
@@ -1180,16 +1189,84 @@ def _ask_vlm(
             # Çapanın kutusuyla örtüşen eşyada kalan "altında"/"yanında" yalnızca kutu tahminidir, kaydetme.
             _clear_location(sg)
             continue
-        sg.anchor_id, sg.relation = aid, Relation.on
-        # Komşular geometri kararına göre hesaplanmıştı: "masa üstünde, masa yanında" çelişkisi kalmasın.
-        detail = {key: value for key, value in (sg.detail or {}).items() if key != "neighbors"}
-        if near := _neighbor_names(box, anchor_boxes, anchor_by_id, aid, depth):
-            detail["neighbors"] = near
-        # Referansla iki adımda doğrulanan eşyanın sabit güvenini ve kimlik kaynağını koru.
-        if detail.get("source") != "vlm_reference":
-            detail["source"] = "vlm"
-            sg.confidence = float(sg.confidence) * 0.8
-        sg.detail = detail
+        _place_on(sg, aid, _neighbor_names(box, anchor_boxes, anchor_by_id, aid, depth), "vlm")
+
+
+def _place_on(sg: Sighting, anchor_id: int, near: list[str], source: str) -> None:
+    """Görsel modelin "üstünde" kararını yaz."""
+    sg.anchor_id, sg.relation = anchor_id, Relation.on
+    # Komşular geometri kararına göre hesaplanmıştı: "masa üstünde, masa yanında" çelişkisi kalmasın.
+    detail = {key: value for key, value in (sg.detail or {}).items() if key != "neighbors"}
+    if near:
+        detail["neighbors"] = near
+    # Referansla iki adımda doğrulanan eşyanın sabit güvenini ve kimlik kaynağını koru.
+    if detail.get("source") != "vlm_reference":
+        detail["source"] = source
+        sg.confidence = float(sg.confidence) * 0.8
+    sg.detail = detail
+
+
+def _weak_entries(frame: _Frame) -> list[tuple[Sighting, Box, str]]:
+    """Geometrinin ve konum sorusunun "üstünde" veya "içinde" diyemediği eşyalar."""
+    return [entry for entry in frame.uncertain if entry[0].relation not in (Relation.on, Relation.inside)]
+
+
+def _surface_anchor(session: Session, room_id: int, catalog: _Catalog, surface: str) -> Anchor:
+    """Odanın zemin veya duvar rafı çapası. İlk karara kadar yoktur, kullanıcının aynı adlı mobilyası da olabilir."""
+    kind = next(kind for kind in SURFACE_KINDS if kind.type == surface)
+    anchors = catalog.anchor_by_id.values()
+    anchor = next((a for a in anchors if surface_kind(a.detector_prompt) == kind), None) or next(
+        (a for a in anchors if name_key(a.name) == name_key(kind.name)), None)
+    if anchor is None:
+        anchor = Anchor(room_id=room_id, name=kind.name, detector_prompt=kind.detector_prompt)
+        session.add(anchor)
+        session.flush()  # kimlik oylamada gerekir, kalıcı olması yine işin tek commit'ine bağlıdır
+        catalog.anchor_by_id[anchor.id] = anchor
+    return anchor
+
+
+def _ask_surfaces(
+    session: Session, frames: list[_Frame], obs: Observation, catalog: _Catalog, s: Settings,
+    sharpness: Callable[[_Frame], float] = lambda frame: 0.0,
+) -> None:
+    """Yeri kesinleşmeyen eşyaları en net karelerinde "yerde mi, duvar rafında mı" diye sor. Kareler çelişirse veya
+    model başka bir yer söylerse geometrinin kararına dokunma."""
+    if not s.surface_check_active or obs.room_id is None:
+        return
+    confirmed = confirmed_items([frame.sightings for frame in frames])
+    pending: dict[int, list[tuple[_Frame, tuple[Sighting, Box, str]]]] = defaultdict(list)
+    for frame in frames:
+        for entry in _weak_entries(frame):
+            if entry[0].item_id not in confirmed:
+                pending[entry[0].item_id].append((frame, entry))
+    if not pending or vlm_budget_exhausted():
+        return
+    # Yerel Ollama tek istek işler, sıradaki istek kendi süresini beklerken tüketmesin.
+    with VlmPool(SURFACE_WORKERS if s.vlm_provider == "openai_compat" else 1) as pool:
+        asked = {}
+        for item_id, candidates in pending.items():
+            candidates.sort(key=lambda c: sharpness(c[0]), reverse=True)
+            asked[item_id] = [
+                (frame, sg, box, pool.submit(ask_surface, frame.work_img, box, prompt))
+                for frame, (sg, box, prompt) in candidates[:VIDEO_VLM_FRAMES]
+            ]
+        answers = {item_id: [pool.result(entry[3]) for entry in entries] for item_id, entries in asked.items()}
+    for item_id, entries in asked.items():
+        given = {answer for answer in answers[item_id] if answer}
+        log.warning("gözlem %s: eşya %s yer sorusu -> %s", obs.id, item_id, answers[item_id])
+        if len(given) != 1 or not given <= set(SURFACES):
+            continue
+        anchor = _surface_anchor(session, obs.room_id, catalog, given.pop())
+        placed = set()
+        for (frame, sg, box, _), answer in zip(entries, answers[item_id], strict=True):
+            if answer:
+                near = _neighbor_names(box, frame.anchor_boxes, catalog.anchor_by_id, anchor.id, frame.depth)
+                _place_on(sg, anchor.id, near, "vlm_surface")
+                placed.add(id(sg))
+        # Sorulmayan karelerdeki "masanın yanında" oyları bu kararı bastırmasın.
+        for sg in (sg for frame in frames for sg in frame.sightings if sg.item_id == item_id and id(sg) not in placed):
+            if sg.relation not in (None, Relation.on, Relation.inside):
+                _clear_location(sg)
 
 
 def _overlap(a, b) -> float:

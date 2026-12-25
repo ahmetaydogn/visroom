@@ -31,5 +31,7 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   sırtla çizilir, sırtlar raf genişliğine göre daralır ve 60'tan sonra yeni sıraya geçer. Bağlantılar
   "Kitapların adları" listesindedir. `drawings.js` SVG çizimlerini, `scene.js` bağlantıları ve bulucu çerçeveyi üretir. Yeşil eşya,
   camgöbeği çapa anlamındadır. Hareket azaltma seçiminde çerçeve doğrudan hedefte görünür.
+- `places.js` içindeki `surfaceKinds`, `kinds.SURFACE_KINDS` ile eş kalır. Zemin ince bir çizgi, duvar rafı ayaksız ve
+  dirsekli bir tahta olarak çizilir. Oda ekranında tespit kelimesi yerine "Yerini görsel model belirler" yazar.
 - Video seçilince not alanının altında “Videodaki konuşmamı kullan” kutusu görünür, dosya değişince kapanır. Tara ekranında
   kutu işaretliyse not boş olsa da taslak yolu kullanılır. Öneri ekranında cümleler “Duyduklarım” altında saniyesiyle listelenir.

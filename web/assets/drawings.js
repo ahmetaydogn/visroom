@@ -135,16 +135,19 @@ const fronts = {
   chair: ["M12 6Q12 2 24 2H176Q188 2 188 6V18H12Z", "M13 12H187V17H13Z", "M12 11H188"],
   bed: ["M3 2H197V29H3Z", "M4 20H196V29H4Z", "M3 20H197M52 2V20M60 2V20"],
   sofa: ["M3 3H197V30H3Z", "M4 20H196V29H4Z", "M4 19H196M100 3V19M21 3V19M179 3V19"],
+  floor: ["M0 1H200V7H0Z", "M0 5H200V7H0Z", ""],
+  wallshelf: ["M2 2H198V12H2ZM28 12H36V34H28ZM164 12H172V34H164Z", "M3 8H197V12H3Z", "M36 30L56 12M164 30L144 12"],
   nightstand: ["M3 2H197V10H3ZM10 10H190V70H10Z", "M178 11H190V70H178Z", "M10 40H190M88 23H112M88 53H112"],
 };
 export function front(type) {
   if (type === "shelf") return drawing(200, 14, "M0 1H200V14H0Z", "M1 9H199V13H1Z", "", true);
   const paths = fronts[type] ?? ["M2 2H198V14H2Z", "M3 9H197V14H3Z", ""];
-  const height = { desk: 43, coffeetable: 16, bed: 31, sofa: 32, nightstand: 72, tvstand: 50, wardrobe: 174 }[type] ?? 20;
+  const height = { desk: 43, coffeetable: 16, bed: 31, sofa: 32, nightstand: 72, tvstand: 50, wardrobe: 174, floor: 8, wallshelf: 36 }[type] ?? 20;
   return drawing(200, height, ...paths, true);
 }
 
 export function legs(type) {
+  if (type === "floor" || type === "wallshelf") return drawing(200, 80, "", "", "", true);
   const angled = type === "chair" || type === "stool";
   return drawing(200, 80, angled ? "M33 1H43L28 79H18ZM157 1H167L182 79H172Z" :
     "M11 1H20V79H11ZM180 1H189V79H180Z", "", angled ? "M28 53H172" : "", true);

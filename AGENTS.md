@@ -18,6 +18,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   öneri onayından önce not metni, konuşmanın yazısı, küçültülmüş tam kareler ve yakın kesitler ana bulut hizmetine gider. Denetim açıksa bulunan
   kesitler eşya hizmetine gider.
   `TWIN_ANCHORS_ENABLED=false` açıkken aynı türden iki mobilyası olan odanın taramasında mobilyaların saklanan kareleri ve taranan kareler küçültülmüş olarak ana bulut hizmetine gider.
+  `SURFACE_CHECK_ENABLED=false` açıkken yeri bulunamayan eşyanın işaretli fotoğrafı "yerde mi, duvar rafında mı" diye bulut hizmetine gider. Ayrı eşya hizmeti açıksa önce ona, gerekirse ana hizmete de gönderilir.
   Eksik eşya taraması açıksa bulut VLM'e küçültülmüş tam görüntü
   ile eşya ve çapa istemleri de gönderilir. Referansla arama açıksa eşya türü, referans fotoğraflarından
   kesitler, küçültülmüş tam görüntü ve aday kesiti gönderilir. Yerel tespitte eşya bulunamazsa kaydedilen
@@ -112,7 +113,7 @@ Her işte geçerli olanlar:
 - **Arayüz:** Derleme, CDN, satır içi betik ve `innerHTML` yok. Sunucu metnini `textContent` ile yaz.
 
 ## Komutlar
-GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **2252 passed**.
+GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **2317 passed**.
 Arayüz testlerini proje kökünde `node --test backend/tests/web.test.mjs` ile de çalıştırabilirsin.
 Node bulunmazsa pytest yalnızca bu adımı atlar.
 

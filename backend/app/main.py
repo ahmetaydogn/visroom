@@ -323,7 +323,7 @@ def system_status(request: Request):
         vlm_enabled=s.vlm_enabled, vlm_missing_items_enabled=s.vlm_missing_items_enabled,
         vlm_reference_search_enabled=s.reference_search_active, item_vlm_enabled=s.item_vlm_enabled,
         setup_check_enabled=s.setup_check_active, setup_note_enabled=s.setup_note_active,
-        twin_anchors_enabled=s.twin_anchors_active,
+        twin_anchors_enabled=s.twin_anchors_active, surface_check_enabled=s.surface_check_active,
         notebook_specialist_enabled=bool(s.notebook_specialist_weights.strip()),
         max_upload_bytes=MAX_UPLOAD_BYTES, video_max_upload_bytes=s.video_max_upload_bytes,
         video_max_seconds=s.video_max_candidates / s.video_sample_fps if s.video_sample_fps > 0 else 0,

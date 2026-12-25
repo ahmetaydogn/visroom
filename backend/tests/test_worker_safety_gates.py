@@ -484,6 +484,122 @@ def test_weak_relation_without_overlap_is_not_touched(scene):
     pipeline.ask_on.assert_not_called()
 
 
+# --------------------------------------------------------------------------- yerde ve duvar rafında
+
+FLOOR_BAG = Box(155, 130, 185, 170)  # masanın yanında, onunla örtüşmüyor
+AWAY = Box(170, 10, 190, 30)         # hiçbir mobilyayla ilişkisi yok
+
+
+@pytest.fixture
+def surfaces(scene, monkeypatch):
+    """Yer sorusu açık. `answers`: istem -> yanıt veya karelerin sırasına göre yanıtlar."""
+    scene.settings.vlm_enabled = scene.settings.surface_check_enabled = True
+    scene.answers = {}
+
+    def ask(image, box, prompt):
+        answer = scene.answers.get(prompt)
+        return answer.pop(0) if isinstance(answer, list) else answer
+
+    scene.ask = Mock(side_effect=ask)
+    monkeypatch.setattr(pipeline, "ask_surface", scene.ask)
+    scene.names = lambda: sorted(a.name for a in scene.session.query(Anchor))
+    return scene
+
+
+def test_surface_question_places_items_and_reuses_anchor(surfaces):
+    surfaces.anchor("masa", "desk")
+    bag, vase, cup = surfaces.item("çanta", "bag"), surfaces.item("vazo", "vase"), surfaces.item("kupa", "cup")
+    surfaces.answers = {"bag": "floor", "vase": "wallshelf"}
+    detections = [("desk", DESK, 0.9), ("bag", FLOOR_BAG, 0.8), ("vase", AWAY, 0.8), ("cup", ON_DESK, 0.8)]
+    prompts = []
+    for _ in range(2):
+        surfaces.session.query(Sighting).delete()
+        surfaces.v.detect.reset_mock()
+        rows = surfaces.run(*detections)
+        anchors = {a.name: a for a in surfaces.session.query(Anchor)}
+        assert {i: (sg.relation, sg.anchor_id) for i, sg in rows.items()} == {
+            bag.id: (Relation.on, anchors["Zemin"].id), vase.id: (Relation.on, anchors["Duvar rafı"].id),
+            cup.id: (Relation.on, anchors["masa"].id),
+        }
+        assert rows[bag.id].detail == {"neighbors": ["masa"], "source": "vlm_surface"}
+        assert rows[bag.id].confidence == pytest.approx(0.8 * 0.7 * 0.8)
+        prompts.append([call.args[1] for call in surfaces.v.detect.call_args_list])
+    # İkinci taramada çapalar vardır. YOLOE yine aynı istemlerle çalışır, çapalar çoğalmaz.
+    assert prompts[0] == prompts[1] and len(anchors) == 3
+    assert (anchors["Zemin"].detector_prompt, anchors["Duvar rafı"].detector_prompt) == ("floor", "wall shelf")
+    assert {call.args[2] for call in surfaces.ask.call_args_list} == {"bag", "vase"}  # masadaki kupa sorulmaz
+
+
+@pytest.mark.parametrize("answer", ["furniture", "hanging", None])
+def test_other_answers_keep_geometry(surfaces, answer):
+    desk = surfaces.anchor("masa", "desk")
+    bag, vase = surfaces.item("çanta", "bag"), surfaces.item("vazo", "vase")
+    surfaces.answers = {"bag": answer, "vase": answer}
+    rows = surfaces.run(("desk", DESK, 0.9), ("bag", FLOOR_BAG, 0.8), ("vase", AWAY, 0.8))
+    assert rows.keys() == {bag.id} and vase.id not in rows
+    assert (rows[bag.id].relation, rows[bag.id].anchor_id) == (Relation.next_to, desk.id)
+    assert surfaces.names() == ["masa"]
+
+
+def test_close_up_without_furniture_is_asked_after_unloading_models(surfaces):
+    bag = surfaces.item("çanta", "bag")
+    surfaces.stack("yığın", "Oblomov")
+    surfaces.answers = {"bag": "floor"}
+    order = Mock()
+    order.attach_mock(surfaces.v.unload, "unload")
+    order.attach_mock(surfaces.ask, "ask")
+    rows = surfaces.run(("bag", AWAY, 0.8), ("book", DESK, 0.8))
+    assert rows.keys() == {bag.id} and [call[0] for call in order.mock_calls] == ["unload", "ask"]
+    pipeline.ask_on.assert_not_called()
+    pipeline.read_book_spines.assert_not_called()
+
+
+def test_surface_uses_furniture_with_same_name(surfaces):
+    own = surfaces.anchor("duvar RAFI", "floating shelf")
+    vase = surfaces.item("vazo", "vase")
+    surfaces.answers = {"vase": "wallshelf"}
+    rows = surfaces.run(("floating shelf", Box(150, 40, 200, 60), 0.9), ("vase", Box(160, 45, 175, 58), 0.8))
+    assert (rows[vase.id].anchor_id, rows[vase.id].detail) == (own.id, {"source": "vlm_surface"})
+    assert surfaces.names() == ["duvar RAFI"]
+
+
+def test_ask_on_no_leads_to_surface_question(surfaces):
+    """Masanın önünde yerde duran çanta masa kutusuyla örtüşür. "Masada mı" hayır, "neyin üstünde" yer der."""
+    surfaces.anchor("masa", "desk")
+    bag = surfaces.item("çanta", "bag")
+    pipeline.ask_on.return_value, surfaces.answers = False, {"bag": "floor"}
+    rows = surfaces.run(("desk", DESK, 0.9), ("bag", OVER_DESK, 0.8))
+    assert rows[bag.id].anchor.name == "Zemin" and pipeline.ask_on.call_count == surfaces.ask.call_count == 1
+    pipeline.ask_on.return_value = True
+    surfaces.session.query(Sighting).delete()
+    assert surfaces.run(("desk", DESK, 0.9), ("bag", OVER_DESK, 0.8))[bag.id].anchor.name == "masa"
+    assert surfaces.ask.call_count == 1
+
+
+@pytest.mark.parametrize("change", [
+    lambda s: setattr(s.settings, "surface_check_enabled", False), lambda s: setattr(s.settings, "vlm_enabled", False),
+    lambda s: setattr(s.settings, "vlm_budget_seconds", 0), lambda s: setattr(s.obs, "room_id", None),
+])
+def test_disabled_surface_question_makes_no_request(surfaces, change):
+    surfaces.item("çanta", "bag")
+    surfaces.answers = {"bag": "floor"}
+    change(surfaces)
+    assert surfaces.run(("bag", AWAY, 0.8)) == {}
+    surfaces.ask.assert_not_called()
+    surfaces.v.unload.assert_not_called()
+    assert surfaces.names() == []
+
+
+def test_failed_scan_leaves_no_surface_anchor(surfaces, monkeypatch):
+    surfaces.item("çanta", "bag")
+    surfaces.answers = {"bag": "floor"}
+    surfaces.detections = [Detection("bag", AWAY, 0.8)]
+    monkeypatch.setattr(pipeline, "_drop_near_undecided", Mock(side_effect=RuntimeError("hata")))
+    with pytest.raises(RuntimeError):
+        pipeline.process_observation(surfaces.obs.id)
+    assert surfaces.names() == [] and surfaces.obs.status == "failed"
+
+
 @pytest.mark.parametrize("text, expected", [
     ("**Yes**", True), ("`No`", False), ("*Evet*", True), ("__hayır__.", False), ("** Yes **", True),
     ("**No**, it is behind", False), ("Yes.", True), ("***", None), ("**Maybe**", None), ("", None),
@@ -1006,6 +1122,22 @@ def test_video_vlm_no_is_not_outvoted_by_unasked_weak_frames(clip):
     frame = [("desk", DESK, 0.9), ("cup", Box(60, 145, 90, 175), 0.8)]  # geometri: zayıf "altında"
     _, rows = clip.play(*[frame] * 5)
     assert pipeline.ask_on.call_count == 2 and rows == {}
+
+
+@pytest.mark.parametrize("answers, expected", [
+    (["floor", "floor"], "Zemin"), (["floor", None], "Zemin"), ([None, "wallshelf"], "Duvar rafı"),
+    (["floor", "furniture"], "masa"), (["floor", "wallshelf"], "masa"), ([None, None], "masa"),
+])
+def test_video_surface_needs_agreeing_frames(clip, surfaces, answers, expected):
+    clip.anchor("masa", "desk")
+    bag, phone = clip.item("çanta", "bag"), clip.item("telefon", "phone")
+    surfaces.answers = {"bag": [*answers]}
+    frame = [("desk", DESK, 0.9), ("bag", FLOOR_BAG, 0.8), ("phone", ON_DESK, 0.8)]  # çanta her karede masanın yanında
+    images, rows = clip.play(*[frame] * 5)
+    assert [(call.args[0], call.args[2]) for call in surfaces.ask.call_args_list] == [
+        (images[4], "bag"), (images[3], "bag")]
+    assert (rows[bag.id].anchor.name, rows[phone.id].anchor.name) == (expected, "masa")
+    assert rows[bag.id].detail["video_frames"] == (5 if expected == "masa" else sum(a is not None for a in answers))
 
 
 def test_confirmed_items_does_not_mutate_and_needs_strong_winner():

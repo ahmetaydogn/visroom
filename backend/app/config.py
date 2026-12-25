@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     setup_check_enabled: bool = False
     setup_note_enabled: bool = False
     twin_anchors_enabled: bool = False
+    surface_check_enabled: bool = False
     # Bir gözlemdeki tüm VLM çağrılarının (konum, kitap sırtı ve iki eşya araması) ortak süresi (sn). Dolunca kalan
     # çağrılar atlanır: iş süresi sınırı (900 sn) aşılıp hazır sonuçlar kaybolmasın. 0 bütün VLM çağrılarını atlar.
     vlm_budget_seconds: float = Field(default=300.0, ge=0.0)
@@ -111,6 +112,11 @@ class Settings(BaseSettings):
     @property
     def twin_anchors_active(self) -> bool:
         return self.twin_anchors_enabled and self.vlm_provider == "openai_compat"
+
+    @property
+    def surface_check_active(self) -> bool:
+        """Zemin ve duvar rafı sorusu, konum doğrulamasının devamıdır. Yerel modelle de çalışır."""
+        return self.surface_check_enabled and self.vlm_enabled and self.vlm_budget_seconds > 0
 
     @property
     def item_vlm_enabled(self) -> bool:

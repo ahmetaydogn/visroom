@@ -386,6 +386,8 @@ nav [aria-current] { color: var(--ink); border-bottom-color: var(--focus); }
 .empty .under { min-height: 1.1rem; }
 .empty .desk .under { min-height: 2.7rem; }
 .coffeetable .under { min-height: 1.8rem; }
+.furniture.floor .under { min-height: 0; }
+.empty .floor .front { height: .4rem; }
 .empty .front { height: 1rem; }
 .empty .nightstand .front { height: 2.6rem; }
 .empty .tvstand .front { height: 2rem; }

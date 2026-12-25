@@ -120,7 +120,8 @@ export function privacy(status, scan = false) {
   const note = status.vlm_reference_search_enabled
     ? " Eşya referansta bulunamazsa kesit fotoğrafın tamamını kapsar." : "";
   if (status.item_vlm_enabled) {
-    const main = [status.vlm_enabled && "kitap sırtı kırpımları, okunan metinler",
+    const main = [status.surface_check_enabled && "eşyanın yerde veya duvar rafında olup olmadığını sormak için işaretli fotoğraf veya video karesi",
+      status.vlm_enabled && "kitap sırtı kırpımları, okunan metinler",
       status.vlm_reference_search_enabled && "bulunan eşyanın onayı için aday ve referans kesitleri"].filter(Boolean).join(", ");
     return `Eşya soruları ayrı bir bulut hizmetine gider. Gerektiğinde ${parts.join(" ve ")} gönderilir.${note} ${main ? `Ana hizmete ${main} ve yedek sorular gider.` : "Yedek sorular ana hizmete gider."} Video dosyan bu bilgisayarda kalır.`;
   }

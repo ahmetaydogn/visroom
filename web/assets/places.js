@@ -35,6 +35,12 @@ export const anchorKinds = [
   ["Dolap", "closet, wardrobe", "wardrobe"],
 ];
 
+// Dedektör bu iki yeri bulamaz. Tarama, görsel modelin cevabıyla kendisi ekler.
+export const surfaceKinds = [
+  ["Zemin", "floor", "floor", "ground"],
+  ["Duvar rafı", "wall shelf", "wallshelf", "floating shelf, wall mounted shelf"],
+];
+
 export const words = prompt => prompt.toLowerCase().split(",").map(s => s.trim().replace(/\s+/g, " ")).filter(Boolean);
 export const bookPrompt = prompt => /(^|[^\p{L}\p{N}_])books?($|[^\p{L}\p{N}_])/iu.test(prompt);
 
@@ -58,7 +64,7 @@ function lookup(kinds) {
 }
 
 const lookupItem = lookup(itemKinds);
-const lookupAnchor = lookup(anchorKinds);
+const lookupAnchor = lookup([...anchorKinds, ...surfaceKinds]);
 export const itemType = prompt => lookupItem(prompt) ?? "tag";
 export const anchorType = anchor => anchor.shelf_levels ? "shelf" : lookupAnchor(anchor.detector_prompt) ?? "surface";
 

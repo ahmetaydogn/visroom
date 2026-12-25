@@ -99,6 +99,9 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   (`anchor_id.is_not(None)`): konumu eksik bir kayıt önceki doğru konumu gölgelemez.
   Birden çok oda varsa hızlı yanıt ve olgularda son yer ve her sık görülen yer odasıyla yazılır.
   `locative` ek üretemezse oda adı paranteze alınır. Tek odada eski metin korunur.
+- Adı "Zemin" veya "Duvar rafı" olan çapada `on` ilişkisi `describe` ve `place_title` içinde "yerde" ve "duvar rafında"
+  diye yazılır (`spatial.surface_phrase`). Çapanın adı değişirse genel kural geçerlidir. "Zeminde ne var?" sorusu çalışır.
+  Konum cümlesinde "yerde" sözcüğü tanınmaz, "zeminin üstünde" yazılmalıdır.
 - `backend/app/llm.py` içinde `prepare_answer` olguları getirir. API oturumu kapatıp `complete_answer` çağırır.
   LLM yalnızca kayıtlı olgulara dayanmalı, konum uydurmamalı.
   `POST /ask` ve `POST /voice/ask` tek eşyanın son konumunu soran basit sorularda LLM'siz `quick=true`

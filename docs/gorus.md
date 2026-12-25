@@ -106,6 +106,17 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
 - Hangi ikiz olduğu bilinmeyen kutu `_Frame.undecided` içindedir. İçindeki eşyayı öteki mobilyanın "yanında" veya
   "altında" diye yazma (`_drop_near_undecided`).
 
+- **Zemin ve duvar rafı:** YOLOE bu iki yeri bulamıyor. 292 ayar karesinde `floor` 2 kutu verdi, `wall shelf` 101 raflı
+  karenin en çok 1'ini buldu. `floating shelf` 1280 px'te 29'unda doğru rafı gösterdi, 640 px'te 9'da kaldı. `shelf`,
+  `hanging shelf` ve `picture ledge` rafsız karelerde de kutu verdi. **İstem değiştirerek yeniden deneme.**
+  `kinds.SURFACE_KINDS` içindeki "Zemin" ve "Duvar rafı" bu yüzden tespit istemlerine, çapa gruplarına ve destek zincirine
+  girmez, `_prepare_catalog` onları ayırır. `_ask_surfaces`, `_ask_vlm` sonrasında ilişkisi hâlâ `on` veya `inside`
+  olmayan eşyaları `ask_surface` ile sorar (`docs/bulut.md`). Karede kayıtlı mobilya görünmese de sorar.
+  Kabul edilen karar odanın ilgili çapasına `on` olarak yazılır, "yanında" mobilyaları komşu kalır. Çapa ilk kararda
+  taramanın kendi commit'iyle oluşur. Odada aynı adlı mobilya varsa o kullanılır. Diğer cevaplarda geometrinin kararına dokunma.
+  Videoda eşya en net `VIDEO_VLM_FRAMES` karede sorulur. Boş cevap dışındakilerin hepsi aynı yeri göstermelidir,
+  o zaman sorulmayan karelerdeki "yanında" ve "altında" oyları silinir.
+
 ## Video
 - `POST /observations/video` seçili odanın videosunu yerel diske kaydeder (varsayılan 100 MB).
   Seçenek A+ için `worker/video.py` FFmpeg ile saniyede 2 kare örnekler. İlk 60 adaydan netlik ve

@@ -27,7 +27,7 @@ def isolate_settings(monkeypatch, tmp_path):
     monkeypatch.delenv("REDIS_URL", raising=False)
     for name in (
         "ITEM_VLM_MODEL", "ITEM_VLM_BASE_URL", "OPENROUTER_API_KEY",
-        "SETUP_CHECK_ENABLED", "SETUP_NOTE_ENABLED", "TWIN_ANCHORS_ENABLED",
+        "SETUP_CHECK_ENABLED", "SETUP_NOTE_ENABLED", "TWIN_ANCHORS_ENABLED", "SURFACE_CHECK_ENABLED",
     ):
         monkeypatch.delenv(name, raising=False)
     get_settings.cache_clear()

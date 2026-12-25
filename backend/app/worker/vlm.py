@@ -40,6 +40,8 @@ ITEM_FAILURE_LIMIT = 2
 # düşmedi (kendi eşyalar 70/70). 768'de termos 5 turun 2'sinde kaçtı.
 ITEM_PHOTO_SHORT_SIDE = 1024
 ITEM_PHOTO_STEP = 32
+SURFACES = ("floor", "wallshelf")
+SURFACE_ANSWERS = (*SURFACES, "furniture", "hanging", "unsure")
 REQUEST_ERRORS = (httpx.HTTPError, OSError, KeyError, TypeError, ValueError, RecursionError)
 log = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -314,6 +316,55 @@ def _ask_once(
 ) -> bool | None:
     text = _chat(_encode(mark(image, box)), question(item, anchor), 5, item_settings=item_settings)
     return parse_answer(text) if text else None
+
+
+def surface_question(item: str) -> str:
+    """Ölçülmüş metin. `question(item, "floor")` kullanma: "yerdeki şeylerin üstünde" sözü masadaki eşyaya da evet dedirtti."""
+    return (
+        f"Look at the object inside the red box (it is a {item}). What is it resting on? "
+        "Answer with exactly one word from this list: floor (directly on the floor or on a rug), "
+        "wallshelf (a shelf mounted on the wall that does not reach the floor), "
+        "furniture (on or inside a desk, table, bed, chair, sofa, cabinet, bookcase, stand or windowsill), "
+        "hanging (hung on a wall, hook, ceiling or another object), unsure."
+    )
+
+
+def parse_surface(text: str) -> str | None:
+    """İlk sözcük listedeki cevaplardan biri değilse None."""
+    words = (word.strip(".,!:;\"'*`_()") for word in strip_thinking(text).lower().split())
+    first = next((word for word in words if word), None)
+    return first if first in SURFACE_ANSWERS else None
+
+
+def ask_surface(image: Image.Image, box: Box, item: str) -> str | None:
+    """Eşya yerde mi, duvar rafında mı? "floor" ve "wallshelf" yalnızca güvenilir olduğunda döner.
+    Ayrı eşya modeli varsa iki model aynı şeyi söylemeli. Önce ucuz olan eşya modeline sor, ana modele yalnızca bu iki
+    cevapta git: sıra kararı değiştirmez, ücreti düşürür. Tek model varsa yalnızca "floor" kabul edilir: 237 eşyada
+    ana modelin ve yerel modelin "floor" cevabı 161'de en çok 1, "wallshelf" cevabı 208'de 5-15 kez yanlıştı."""
+    if vlm_budget_exhausted():
+        return None
+    encoded, prompt = _encode(mark(image, box)), surface_question(item)
+
+    def ask(item_settings: Settings | None = None) -> str | None:
+        text = _chat(encoded, prompt, 8, item_settings=item_settings)
+        return parse_surface(text) if text else None
+
+    s = get_settings()
+    first = None
+    if s.item_vlm_enabled:
+        item_settings = _item_settings(s)
+        if item_settings is None:
+            return None  # ikinci görüş alınamıyor: yanlış yer yazmaktansa boş bırak
+        first = ask(item_settings)
+        _record_item_result(first is not None)
+        if first not in SURFACES:
+            return None if first == "unsure" else first
+        if vlm_budget_exhausted():
+            return None
+    answer = ask() or ask()
+    if first is not None:
+        return answer if answer == first else None
+    return None if answer in ("wallshelf", "unsure") else answer
 
 
 def _json_object(text: str) -> dict:

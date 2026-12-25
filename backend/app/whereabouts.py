@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from .config import get_settings
 from .models import Anchor, Item, Observation, ObservationSource, Relation, Room, Sighting
-from .spatial import RELATION_TR, describe
+from .spatial import RELATION_TR, describe, surface_phrase
 from .textmatch import (
     find_items, name_key, name_score, normalize, parse_placement, parse_relation, parse_shelf_level, room_mentions, tokens,
 )
@@ -415,7 +415,7 @@ def place_title(relation: Relation | None, name: str | None, detail: dict | None
     if relation == Relation.inside and level:
         title = f"{locative(name)} alttan {level}. raf"
     else:
-        title = _relation_word(relation, genitive(name))
+        title = surface_phrase(relation, name) or _relation_word(relation, genitive(name))
         if level:
             title += f", alttan {level}. raf"
     if detail.get("stack_position"):

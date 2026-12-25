@@ -59,6 +59,20 @@ ANCHOR_KINDS = (
     Kind("Dolap", "closet, wardrobe", "wardrobe", 0.40, None),
 )
 
+# YOLOE bu iki yeri bulamıyor (292 karede "floor" 2 kutu, "wall shelf" en çok 1 raf). Taramada aranmazlar,
+# görsel modelin cevabıyla kullanılırlar (vlm.ask_surface). Kurulum önerilerine girmezler.
+SURFACE_KINDS = (
+    Kind("Zemin", "floor", "floor"),
+    Kind("Duvar rafı", "wall shelf", "wallshelf"),
+)
+
+
+def surface_kind(prompt: str) -> Kind | None:
+    """Çapa istemi yalnızca zemini veya duvar rafını anlatıyorsa türünü ver."""
+    words = prompt_list(prompt)
+    return next((kind for kind in SURFACE_KINDS if words == [kind.detector_prompt]), None)
+
+
 # Taramada görsel olarak ayırt edilebilen ikiz mobilya türleri (kitaplık ve TV ünitesi hariç).
 TWIN_KINDS = frozenset({"bed", "desk", "chair", "sofa", "stool", "coffeetable", "nightstand", "wardrobe"})
 
