@@ -73,9 +73,16 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   ayırt edilemezler, grup uyarıyla atlanır.
   `seen_at` işleme anı değil çekim zamanıdır (`pipeline._capture_time`): fotoğrafta EXIF, videoda `creation_time`,
   yoksa `obs.created_at`. 2000 öncesi ve 5 dakikadan fazla gelecekteki zamanlar geçersiz sayılır.
-  `embed_reference` önce `imgsz=640` veya ayar daha düşükse o değeri dener ve kutuları güven, alan ve merkeze yakınlığa göre puanlar.
-  Gömme ile birlikte özgün koordinattaki kutuyu yazar. Tespit yoksa tüm görüntünün kutusunu yazar.
-  `bbox` boşsa bilgi satırı yaz ve o referansı buluta gönderme. Eski referansları `app.referans_kutulari` ile kuyruğa al.
+  `embed_references` GPU kilidini, `setup_barrier`'ı ve Ollama boşaltmasını bir kez yapar. Aynı istem listesine
+  sahip referansları arka arkaya gelecek biçimde en çok 16'lık gruplarla işler: gruptaki tespitler (`reference_target`)
+  → `unload_detector()` → her kesit için ayrı `embed([target])` (sonraki grup varsa `unload_embedder()`). Grupta yalnızca
+  kesitleri tut, tam boy görüntüleri hemen bırak. `reference_target` önce `imgsz=640` veya ayar daha düşükse o değeri dener
+  ve kutuları güven, alan ve merkeze yakınlığa göre puanlar; tespit yoksa tüm görüntünün kutusunu verir. Her referansın
+  gömmesini ve özgün koordinattaki kutusunu `UPDATE ... WHERE id` ile kendi commit'inde yaz; iş sürerken silinen referansı
+  sessizce atla. Okunamayan veya hata veren referansı loglayıp kalanlara devam et, hepsi bitince en az biri başarısızsa
+  `RuntimeError` yükselt; `JobTimeoutException` hemen yükselir ve o ana kadar yazılanlar kalır. 12 gerçek referansta 95,8 saniye 18,0
+  saniyeye indi, gömmeler ve kutular birebir aynı kaldı. `embed_reference` eski kuyruk işleri için tek kimlikle `embed_references` çağırır, eksik referansta uyarıyla model yüklemeden döner.
+  `bbox` boşsa bilgi satırı yaz ve o referansı buluta gönderme. Eski referansları `app.referans_kutulari` tek işte kuyruğa alır.
   Aynı eşyada SHA-256 özeti aynı dosya ikinci kez kaydedilmez (`reference_files.py`): uç var olan referansı döndürür, kurulum
   onayı kesiti atlar. Eski kopyaları `app.referans_tekille` siler, gömmesi olan küçük kimlik kalır.
   DINOv2 gömmesinde uzun ince eşyaların uçları kesilmesin diye `vision.pad_square` kırpmaları gri dolguyla kareye tamamlar.

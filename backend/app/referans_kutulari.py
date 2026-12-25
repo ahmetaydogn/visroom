@@ -6,7 +6,7 @@ from redis.exceptions import RedisError
 from sqlalchemy import select
 
 from .db import SessionLocal
-from .jobs import enqueue_reference
+from .jobs import enqueue_references
 from .models import ItemReference
 
 
@@ -15,17 +15,17 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--dry-run", action="store_true", help="Kuyruğa eklemeden yalnızca sayıyı yaz")
     args = parser.parse_args(argv)
     with SessionLocal() as session:
-        ids = session.scalars(
+        ids = list(session.scalars(
             select(ItemReference.id).where(ItemReference.bbox.is_(None)).order_by(ItemReference.id)
-        ).all()
+        ))
     print(f"Kutusu boş referans sayısı {len(ids)}")
     if args.dry_run:
         return
-    for count, ref_id in enumerate(ids):
+    if ids:
         try:
-            enqueue_reference(ref_id)
+            enqueue_references(ids)
         except (RedisError, OSError):
-            raise SystemExit(f"Kuyruğa erişilemedi. {count} referans eklendi, {len(ids) - count} kaldı.") from None
+            raise SystemExit(f"Kuyruğa erişilemedi. 0 referans eklendi, {len(ids)} kaldı.") from None
     print(f"Gömme kuyruğuna {len(ids)} referans eklendi.")
 
 

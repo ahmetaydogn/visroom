@@ -830,11 +830,47 @@ def test_general_jobs_stay_on_default_queue(monkeypatch):
     redis, queue = Mock(), Mock()
     monkeypatch.setattr(jobs, "Redis", redis)
     monkeypatch.setattr(jobs, "Queue", queue)
+    jobs.enqueue_references([])
+    redis.from_url.assert_not_called()
     jobs.enqueue_observation(1)
     jobs.enqueue_reference(2)
-    assert [call.args for call in queue.call_args_list] == [("visroom",), ("visroom",)]
+    jobs.enqueue_references([3, 4, 5])
+    assert [call.args for call in queue.call_args_list] == [("visroom",), ("visroom",), ("visroom",)]
+    assert queue.return_value.enqueue.call_args_list == [
+        (("app.worker.pipeline.process_observation", 1), {"job_timeout": jobs.OBSERVATION_JOB_TIMEOUT}),
+        (("app.worker.pipeline.embed_reference", 2), {"job_timeout": 300}),
+        (("app.worker.pipeline.embed_references", [3, 4, 5]), {"job_timeout": 390}),
+    ]
     # Yanıt vermeyen Redis isteği sonsuza kadar bekletmesin, 503 dönebilsin.
     assert all(call.kwargs == {"socket_connect_timeout": 2, "socket_timeout": 5} for call in redis.from_url.call_args_list)
+
+
+def test_enqueue_setup_batches_references_first_and_scales_timeout(monkeypatch):
+    q = Mock()
+    q.prepare_data.side_effect = lambda name, *, args, timeout: (name, args, timeout)
+    created = [Mock(), Mock()]
+    q.enqueue_many.return_value = created
+    monkeypatch.setattr(jobs, "queue", Mock(return_value=q))
+
+    assert jobs.enqueue_setup([], [], 9) == []
+    jobs.queue.assert_not_called()
+
+    returned = jobs.enqueue_setup([4, 5, 6, 7], [10, 11], 9)
+    assert returned == created
+    q.enqueue_many.assert_called_once_with([
+        ("app.worker.pipeline.embed_references", ([4, 5, 6, 7], 9), 420),
+        ("app.worker.pipeline.process_observation", (10, 9), jobs.OBSERVATION_JOB_TIMEOUT),
+        ("app.worker.pipeline.process_observation", (11, 9), jobs.OBSERVATION_JOB_TIMEOUT),
+    ])
+    for job in returned:
+        jobs.cancel_job(job)
+        job.cancel.assert_called_once_with()
+
+    q.enqueue_many.reset_mock()
+    jobs.enqueue_setup([], [10], 9)
+    q.enqueue_many.assert_called_once_with([
+        ("app.worker.pipeline.process_observation", (10, 9), jobs.OBSERVATION_JOB_TIMEOUT),
+    ])
 
 
 @pytest.mark.parametrize("cancel_error", [None, REDIS_DOWN, InvalidJobOperation("zaten iptal")])

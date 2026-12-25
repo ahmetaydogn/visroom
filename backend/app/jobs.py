@@ -42,6 +42,13 @@ def enqueue_reference(reference_id: int) -> None:
     queue().enqueue("app.worker.pipeline.embed_reference", reference_id, job_timeout=300)
 
 
+def enqueue_references(reference_ids: list[int]) -> None:
+    ids = list(reference_ids)
+    if not ids:
+        return
+    queue().enqueue("app.worker.pipeline.embed_references", ids, job_timeout=300 + 30 * len(ids))
+
+
 def enqueue_discovery(draft_id: str) -> None:
     queue().enqueue("app.worker.discovery.discover_room", draft_id, job_timeout=600)
 
@@ -53,14 +60,16 @@ def setup_barrier(session: Session, key: int | None) -> None:
 
 
 def enqueue_setup(reference_ids: list[int], observation_ids: list[int], key: int):
-    """Tek Redis işlemiyle önce referansları, sonra fotoğrafları sıraya koy."""
-    if not reference_ids and not observation_ids:
+    """Tek Redis işlemiyle önce referansları tek işte, sonra gözlemleri sıraya koy."""
+    ids = list(reference_ids)
+    if not ids and not observation_ids:
         return []
     q = queue()
-    batch = [
-        q.prepare_data("app.worker.pipeline.embed_reference", args=(ref, key), timeout=300)
-        for ref in reference_ids
-    ]
+    batch = []
+    if ids:
+        batch.append(
+            q.prepare_data("app.worker.pipeline.embed_references", args=(ids, key), timeout=300 + 30 * len(ids))
+        )
     batch.extend(
         q.prepare_data("app.worker.pipeline.process_observation", args=(obs, key), timeout=OBSERVATION_JOB_TIMEOUT)
         for obs in observation_ids

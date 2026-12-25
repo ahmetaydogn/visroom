@@ -11,6 +11,7 @@ import pytest
 from PIL import Image
 
 from app.config import Settings
+from app.models import EMBED_DIM, Item, ItemReference
 from app.spatial import Box
 from app.worker import pipeline
 from app.worker.vision import Detection, Vision, pad_square, select_reference_box
@@ -24,25 +25,25 @@ def test_select_reference_box_prefers_large_centered_item():
 
 
 @pytest.mark.parametrize("first_hit, sizes", [(True, [640]), (False, [640, 1280])])
-def test_embed_reference_detection_order_and_crop(monkeypatch, first_hit, sizes):
+def test_embed_reference_detection_order_and_crop(db_session, monkeypatch, first_hit, sizes):
     settings = Settings(_env_file=None, detect_imgsz=1280)
     image = Image.new("RGB", (100, 100))
-    ref = Mock(image_path="ref.jpg")
-    ref.item.detector_prompt = "wallet"
-    session = Mock()
-    session.get.return_value = ref
+    ref = ItemReference(item=Item(name="cüzdan", detector_prompt="wallet"), image_path="ref.jpg")
+    db_session.add(ref)
+    db_session.commit()
     hits = [Detection("wallet", Box(0, 0, 20, 20), 0.75), Detection("wallet", Box(10, 10, 90, 90), 0.54)]
+    vector = [0.25] + [0.0] * (EMBED_DIM - 1)
     v = Mock()
     v.detect.side_effect = [hits] if first_hit else [[], hits]
-    v.embed.return_value = [[0.1, 0.2]]
+    v.embed.return_value = [vector]
     monkeypatch.setattr(pipeline, "get_settings", lambda: settings)
-    monkeypatch.setattr(pipeline, "SessionLocal", lambda: nullcontext(session))
+    monkeypatch.setattr(pipeline, "SessionLocal", lambda: nullcontext(db_session))
     monkeypatch.setattr(pipeline, "gpu_lock", nullcontext)
     monkeypatch.setattr(pipeline, "unload_ollama_if_loaded", Mock())
     monkeypatch.setattr(pipeline, "open_image", Mock(return_value=image))
     monkeypatch.setattr(pipeline, "_vision", v)
 
-    pipeline.embed_reference(1)
+    pipeline.embed_reference(ref.id)
 
     assert v.method_calls == [
         *(call.detect(image, ["wallet"], imgsz=size) for size in sizes),
@@ -50,6 +51,91 @@ def test_embed_reference_detection_order_and_crop(monkeypatch, first_hit, sizes)
         call.embed([image.crop((10, 10, 90, 90))]),
         call.unload(),
     ]
+    db_session.expire_all()
+    saved = db_session.get(ItemReference, ref.id)
+    assert saved.bbox == [10, 10, 90, 90]
+    assert list(saved.embedding) == vector
+
+
+def test_single_and_batch_reference_embedding_give_identical_boxes_and_vectors(db_session, tmp_path, monkeypatch):
+    def normalize(features, dim):
+        unit = features / np.linalg.norm(features, axis=dim, keepdims=True)
+        return SimpleNamespace(cpu=lambda: unit)
+
+    torch = Mock(inference_mode=nullcontext)
+    torch.cuda.is_available.return_value = False
+    torch.nn.functional.normalize = normalize
+    transformers = Mock()
+
+    def process(*, images, return_tensors):
+        assert return_tensors == "pt" and len(images) == 1
+        arr = np.asarray(images[0], dtype=np.float64)
+        vec = np.zeros((1, EMBED_DIM), dtype=np.float64)
+        vec[0, 0] = arr[..., 0].mean() + 1.0
+        vec[0, 1] = arr[..., 1].mean() + 2.0
+        vec[0, 2] = arr[..., 2].mean() + 3.0
+        vec[0, 3] = float(images[0].width)
+        return SimpleNamespace(to=lambda _device: {"pixel_values": vec})
+
+    model = Mock()
+    model.to.return_value.eval.return_value = lambda **inputs: SimpleNamespace(pooler_output=inputs["pixel_values"])
+    transformers.AutoImageProcessor.from_pretrained.return_value = process
+    transformers.AutoModel.from_pretrained.return_value = model
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+
+    specs = [
+        ("termos", "thermos, bottle", (300, 160), (20, 40, 60), [Detection("thermos", Box(30, 20, 210, 140), 0.8)]),
+        ("cüzdan", "wallet", (120, 260), (90, 10, 30), []),
+        ("matara", "bottle, thermos", (240, 240), (15, 80, 140), [
+            Detection("bottle", Box(0, 0, 25, 25), 0.9), Detection("bottle", Box(40, 30, 200, 210), 0.7),
+        ]),
+    ]
+    detections = {}
+    ref_ids = []
+    for index, (name, prompt, size, color, dets) in enumerate(specs):
+        path = tmp_path / f"ref_{index}.png"
+        img = Image.new("RGB", size, color)
+        img.putpixel((size[0] // 2, size[1] // 2), (250, 120, index * 40))
+        img.save(path)
+        detections[size] = dets
+        ref = ItemReference(item=Item(name=name, detector_prompt=prompt), image_path=str(path))
+        db_session.add(ref)
+        db_session.flush()
+        ref_ids.append(ref.id)
+    db_session.commit()
+
+    def make_vision():
+        v = Vision()
+        monkeypatch.setattr(v, "detect", lambda img, prompts, *, imgsz=None: detections[img.size])
+        return v
+
+    monkeypatch.setattr(pipeline, "SessionLocal", lambda: nullcontext(db_session))
+    monkeypatch.setattr(pipeline, "gpu_lock", nullcontext)
+    monkeypatch.setattr(pipeline, "unload_ollama_if_loaded", Mock())
+
+    for ref_id in ref_ids:
+        monkeypatch.setattr(pipeline, "_vision", make_vision())
+        pipeline.embed_reference(ref_id)
+    db_session.expire_all()
+    single = {
+        ref_id: (db_session.get(ItemReference, ref_id).bbox, list(db_session.get(ItemReference, ref_id).embedding))
+        for ref_id in ref_ids
+    }
+    for ref_id in ref_ids:
+        row = db_session.get(ItemReference, ref_id)
+        row.bbox = None
+        row.embedding = None
+    db_session.commit()
+
+    monkeypatch.setattr(pipeline, "_vision", make_vision())
+    pipeline.embed_references(ref_ids)
+    db_session.expire_all()
+    batch = {
+        ref_id: (db_session.get(ItemReference, ref_id).bbox, list(db_session.get(ItemReference, ref_id).embedding))
+        for ref_id in ref_ids
+    }
+    assert batch == single
 
 
 @pytest.mark.parametrize("size, offset", [((3, 9), (3, 0)), ((9, 3), (0, 3))])

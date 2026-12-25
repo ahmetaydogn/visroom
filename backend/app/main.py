@@ -565,20 +565,17 @@ def edit_item(item_id: int, body: ItemPatch, db: Session = Depends(get_session))
     ref_ids = []
     if body.detector_prompt is not None and body.detector_prompt != item.detector_prompt:
         refs = select(ItemReference.id).where(ItemReference.item_id == item_id).order_by(ItemReference.id)
-        ref_ids = db.scalars(refs).all()
+        ref_ids = list(db.scalars(refs))
     for key, value in body.model_dump(exclude_unset=True).items():
         setattr(item, key, value)
     _commit_change(db)
     # İlk kayıttan farklı olarak kuyruk hatasında düzenleme ve mevcut gömmeler korunur.
-    for index, ref_id in enumerate(ref_ids):
+    if ref_ids:
         try:
-            jobs.enqueue_reference(ref_id)
-        except (RedisError, OSError) as e:
+            jobs.enqueue_references(ref_ids)
+        except (RedisError, OSError, ValueError) as e:
             log.warning("eşya %s için %s referans yeniden gömme kuyruğuna eklenemedi (%s)",
-                        item_id, len(ref_ids) - index, type(e).__name__)
-            break
-        except ValueError as e:
-            log.warning("referans %s yeniden gömme kuyruğuna eklenemedi (%s)", ref_id, type(e).__name__)
+                        item_id, len(ref_ids), type(e).__name__)
     return item
 
 

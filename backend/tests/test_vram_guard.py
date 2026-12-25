@@ -15,7 +15,7 @@ from redis.exceptions import LockNotOwnedError
 from app import gpulock, llm
 from app.config import get_settings
 from app.gpulock import LOCK_NAME, gpu_lock, unload_ollama_if_loaded
-from app.models import Anchor, Item, Observation, ObservationSource, Relation, Room, Sighting
+from app.models import EMBED_DIM, Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Room, Sighting
 from app.spatial import Box
 from app.worker import pipeline, vision as vision_mod, vlm
 from app.worker.vision import Detection, Vision, resize_for_inference, scale_box
@@ -324,13 +324,13 @@ def test_gpu_lock_expired_release_does_not_crash():
         pass
 
 
-# --- embed_reference ---
+# --- embed_reference ve embed_references ---
 
-@contextmanager
-def _fake_session(ref):
-    session = mock.Mock()
-    session.get.return_value = ref
-    yield session
+def _save_reference(session, image_path: str, prompt: str = "thermos") -> ItemReference:
+    ref = ItemReference(item=Item(name=f"eşya-{prompt}", detector_prompt=prompt), image_path=image_path)
+    session.add(ref)
+    session.commit()
+    return ref
 
 
 @pytest.fixture
@@ -343,44 +343,166 @@ def fake_pipeline(monkeypatch):
     return v, unload_ollama, monkeypatch
 
 
-def test_embed_reference_missing_ref_returns_safely(fake_pipeline):
+def test_embed_reference_missing_ref_returns_safely(fake_pipeline, db_session, caplog):
     v, unload_ollama, mp = fake_pipeline
-    mp.setattr(pipeline, "SessionLocal", lambda: _fake_session(None))
+    mp.setattr(pipeline, "SessionLocal", lambda: nullcontext(db_session))
     pipeline.embed_reference(999)
+    assert "referans 999 bulunamadı" in caplog.text
     v.detect.assert_not_called()
+    v.embed.assert_not_called()
     unload_ollama.assert_not_called()
     v.unload.assert_called_once()
 
 
-def test_embed_reference_unloads_even_on_error(fake_pipeline):
+def test_embed_reference_unloads_even_on_error(fake_pipeline, db_session):
     v, _, mp = fake_pipeline
-    ref = mock.Mock(image_path="/yok/boyle/bir/dosya.jpg")
-    mp.setattr(pipeline, "SessionLocal", lambda: _fake_session(ref))
-    with pytest.raises(FileNotFoundError):
-        pipeline.embed_reference(1)
+    ref = _save_reference(db_session, "/yok/boyle/bir/dosya.jpg")
+    mp.setattr(pipeline, "SessionLocal", lambda: nullcontext(db_session))
+    with pytest.raises(RuntimeError):
+        pipeline.embed_reference(ref.id)
     v.unload.assert_called_once()
 
 
 @pytest.mark.parametrize("imgsz, sizes", [(512, [512]), (1280, [640, 1280])])
-def test_embed_reference_stages(fake_pipeline, tmp_path, imgsz, sizes):
+def test_embed_reference_stages(fake_pipeline, db_session, tmp_path, imgsz, sizes):
     v, unload_ollama, mp = fake_pipeline
     mp.setattr(get_settings(), "detect_imgsz", imgsz)
     path = tmp_path / "ref.png"
     Image.new("RGB", (40, 30)).save(path)
-    ref = mock.Mock(image_path=str(path))
-    ref.item.detector_prompt = "thermos, bottle"
+    ref = _save_reference(db_session, str(path), "thermos, bottle")
+    vector = [0.5] + [0.0] * (EMBED_DIM - 1)
     v.detect.return_value = []
-    v.embed.return_value = [[0.1, 0.2]]
-    mp.setattr(pipeline, "SessionLocal", lambda: _fake_session(ref))
-    pipeline.embed_reference(1)
+    v.embed.return_value = [vector]
+    mp.setattr(pipeline, "SessionLocal", lambda: nullcontext(db_session))
+    pipeline.embed_reference(ref.id)
     unload_ollama.assert_called_once()
     assert [call.kwargs["imgsz"] for call in v.detect.call_args_list] == sizes
     assert all(call.args[1] == ["thermos", "bottle"] for call in v.detect.call_args_list)
     v.unload_detector.assert_called_once()
     assert v.embed.call_args.args[0][0].size == (40, 30)
-    assert ref.bbox == [0, 0, 40, 30]
-    assert ref.embedding == [0.1, 0.2]
+    db_session.expire_all()
+    saved = db_session.get(ItemReference, ref.id)
+    assert saved.bbox == [0, 0, 40, 30]
+    assert list(saved.embedding) == vector
     v.unload.assert_called_once()
+
+
+def _install_stage_tracked_vision(monkeypatch):
+    """Gerçek Vision üzerinde dedektör ve gömme modelinin yüklenme, çağrı ve bellek çakışmasını izle."""
+    events: list[str] = []
+    detectors: list[_FakeYOLOE] = []
+    v = Vision()
+    v.s.detect_imgsz = 640
+
+    def load_detector(_weights):
+        assert v._embedder is None, "dedektör yüklenirken gömme modeli bellekte kalmış"
+        events.append("load_detector")
+        det = _FakeYOLOE()
+        orig_predict = det.predict
+
+        def predict(image, **kwargs):
+            assert v._embedder is None
+            events.append("detect")
+            return orig_predict(image, **kwargs)
+
+        det.predict = predict
+        detectors.append(det)
+        return det
+
+    torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None),
+        inference_mode=nullcontext,
+        nn=types.SimpleNamespace(functional=types.SimpleNamespace(
+            normalize=lambda feats, dim: types.SimpleNamespace(cpu=lambda: feats),
+        )),
+    )
+
+    def load_pretrained(component, _name):
+        assert v._detector is None, "gömme modeli yüklenirken dedektör bellekte kalmış"
+        if component == "proc":
+            events.append("load_embedder")
+            return lambda *, images, return_tensors: types.SimpleNamespace(to=lambda _d: {"n": len(images)})
+        return types.SimpleNamespace(to=lambda _d: types.SimpleNamespace(
+            eval=lambda: (lambda **kw: (
+                events.append(f"embed:{kw['n']}"),
+                types.SimpleNamespace(pooler_output=np.tile([1.0] + [0.0] * (EMBED_DIM - 1), (kw["n"], 1))),
+            )[1]),
+        ))
+
+    transformers = types.SimpleNamespace(AutoImageProcessor="proc", AutoModel="model")
+    monkeypatch.setattr(vision_mod, "_load_detector", load_detector)
+    monkeypatch.setattr(vision_mod, "_load_pretrained", load_pretrained)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    monkeypatch.setattr(pipeline, "_vision", v)
+    return v, events, detectors
+
+
+def test_embed_references_three_items_loads_each_model_once_and_groups_prompts(db_session, tmp_path, monkeypatch):
+    v, events, detectors = _install_stage_tracked_vision(monkeypatch)
+    locks = []
+
+    @contextmanager
+    def lock():
+        locks.append("lock")
+        yield
+
+    unload_ollama = mock.Mock(return_value=[])
+    monkeypatch.setattr(pipeline, "gpu_lock", lock)
+    monkeypatch.setattr(pipeline, "unload_ollama_if_loaded", unload_ollama)
+    monkeypatch.setattr(pipeline, "SessionLocal", lambda: nullcontext(db_session))
+
+    refs = []
+    for idx, prompt in enumerate(("thermos, bottle", "wallet", "bottle, thermos")):
+        path = tmp_path / f"r{idx}.png"
+        Image.new("RGB", (40 + idx * 10, 30)).save(path)
+        refs.append(_save_reference(db_session, str(path), prompt))
+
+    pipeline.embed_references([r.id for r in refs])
+
+    assert locks == ["lock"]
+    unload_ollama.assert_called_once()
+    assert events == ["load_detector", "detect", "detect", "detect", "load_embedder", "embed:1", "embed:1", "embed:1"]
+    assert len(detectors) == 1
+    # 1. ve 3. referans aynı istem kümesini paylaştığı için arka arkaya tespit edilir; set_classes 3 değil 2 kez çalışır.
+    assert [classes for classes, _ in detectors[0].set_calls] == [("bottle", "thermos"), ("wallet",)]
+    assert v._detector is None and v._embedder is None
+    db_session.expire_all()
+    assert all(db_session.get(ItemReference, r.id).embedding is not None for r in refs)
+    assert [db_session.get(ItemReference, r.id).bbox for r in refs] == [
+        [0, 0, 40, 30], [0, 0, 50, 30], [0, 0, 60, 30],
+    ]
+
+
+def test_embed_references_seventeen_items_runs_in_two_batches(db_session, tmp_path, monkeypatch):
+    v, events, _ = _install_stage_tracked_vision(monkeypatch)
+    monkeypatch.setattr(pipeline, "gpu_lock", nullcontext)
+    unload_ollama = mock.Mock(return_value=[])
+    monkeypatch.setattr(pipeline, "unload_ollama_if_loaded", unload_ollama)
+    monkeypatch.setattr(pipeline, "SessionLocal", lambda: nullcontext(db_session))
+    commits = mock.Mock(wraps=db_session.commit)
+
+    refs = []
+    for idx in range(17):
+        path = tmp_path / f"r{idx}.png"
+        Image.new("RGB", (32, 24)).save(path)
+        refs.append(_save_reference(db_session, str(path), "thermos"))
+    monkeypatch.setattr(db_session, "commit", commits)
+
+    pipeline.embed_references([r.id for r in refs])
+
+    unload_ollama.assert_called_once()
+    assert events == [
+        "load_detector", *(["detect"] * 16),
+        "load_embedder", *(["embed:1"] * 16),
+        "load_detector", "detect",
+        "load_embedder", "embed:1",
+    ]
+    assert commits.call_count == 17
+    assert v._detector is None and v._embedder is None
+    db_session.expire_all()
+    assert all(db_session.get(ItemReference, r.id).bbox == [0, 0, 32, 24] for r in refs)
+    assert all(db_session.get(ItemReference, r.id).embedding is not None for r in refs)
 
 
 # --- llm.answer ---
@@ -504,21 +626,24 @@ def test_scale_box_back_to_original_drops_mask():
     assert (box.x1, box.mask is not None) == (100, True)  # asıl kutu değişmedi
 
 
-def test_embed_reference_crops_original_resolution(fake_pipeline, tmp_path, monkeypatch):
+def test_embed_reference_crops_original_resolution(fake_pipeline, db_session, tmp_path):
     """Tespit küçültülmüş görüntüde, DINOv2 kırpması orijinal çözünürlükten."""
     v, _, mp = fake_pipeline
     path = tmp_path / "ref.png"
     Image.new("RGB", (400, 200)).save(path)
-    ref = mock.Mock(image_path=str(path))
-    ref.item.detector_prompt = "thermos"
+    ref = _save_reference(db_session, str(path), "thermos")
+    vector = [0.25] + [0.0] * (EMBED_DIM - 1)
     mp.setattr(get_settings(), "max_image_side", 100)  # 400x200 -> 100x50, ölçek 0.25
     v.detect.return_value = [Detection("thermos", Box(10, 10, 30, 40), 0.9)]
-    v.embed.return_value = [[0.1]]
-    mp.setattr(pipeline, "SessionLocal", lambda: _fake_session(ref))
-    pipeline.embed_reference(1)
+    v.embed.return_value = [vector]
+    mp.setattr(pipeline, "SessionLocal", lambda: nullcontext(db_session))
+    pipeline.embed_reference(ref.id)
     assert v.detect.call_args.args[0].size == (100, 50)
     assert v.embed.call_args.args[0][0].size == (80, 120)  # (30-10)*4 x (40-10)*4
-    assert ref.bbox == [40, 40, 120, 160]
+    db_session.expire_all()
+    saved = db_session.get(ItemReference, ref.id)
+    assert saved.bbox == [40, 40, 120, 160]
+    assert list(saved.embedding) == vector
 
 
 def test_process_saves_bbox_in_original_coordinates(db_session, tmp_path, monkeypatch):

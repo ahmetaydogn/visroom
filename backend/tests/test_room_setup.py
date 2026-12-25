@@ -310,7 +310,8 @@ def test_video_draft_all_frames_then_one_original_video(api, monkeypatch, config
         assert crop.size == (124, 124) and crop.getpixel((1, 1))[0] > 250
     batch = api.queue.enqueue_many.call_args.args[0]
     assert [(name.split(".")[-1], args[0]) for name, args in batch] == [
-        ("embed_reference", 1), ("embed_reference", 2), ("process_observation", 1)]
+        ("embed_references", [1, 2]), ("process_observation", 1)]
+    assert [c.kwargs["timeout"] for c in api.queue.prepare_data.call_args_list] == [360, jobs.OBSERVATION_JOB_TIMEOUT]
     assert len({args[1] for _, args in batch}) == 1
 
 
@@ -510,7 +511,10 @@ def test_lifecycle_local_only_original_scale_and_exif(api):
         assert pipeline._capture_time(obs, get_settings()) == datetime(2022, 3, 4, 12, 6, 7)
     batch = api.queue.enqueue_many.call_args.args[0]
     assert [(name.split(".")[-1], args[0]) for name, args in batch] == [
-        ("embed_reference", 1), ("embed_reference", 2), ("process_observation", 1), ("process_observation", 2)]
+        ("embed_references", [1, 2]), ("process_observation", 1), ("process_observation", 2)]
+    assert [c.kwargs["timeout"] for c in api.queue.prepare_data.call_args_list] == [
+        360, jobs.OBSERVATION_JOB_TIMEOUT, jobs.OBSERVATION_JOB_TIMEOUT,
+    ]
     assert len({args[1] for _, args in batch}) == 1
     assert api.client.get(path).status_code == api.client.post(path + "/confirm", json=request_body()).status_code == 404
     assert not list((api.root / "setup").iterdir())
@@ -670,7 +674,8 @@ def test_multiple_references_to_one_existing_item_and_new_item_in_same_batch(api
     assert refs[0].image_path == "eski.jpg"
     assert len({ref.image_path for ref in refs[1:] if Path(ref.image_path).is_file()}) == 3
     assert [(name.split(".")[-1], args[0]) for name, args in api.queue.enqueue_many.call_args.args[0]] == [
-        ("embed_reference", 2), ("embed_reference", 3), ("embed_reference", 4), ("process_observation", 1)]
+        ("embed_references", [2, 3, 4]), ("process_observation", 1)]
+    assert [c.kwargs["timeout"] for c in api.queue.prepare_data.call_args_list] == [390, jobs.OBSERVATION_JOB_TIMEOUT]
 
 
 @pytest.mark.parametrize("target", [
@@ -829,9 +834,13 @@ def test_postgres_barrier_precedes_enqueue_and_both_worker_reads(api, monkeypatc
     session = Mock()
     session.get_bind.return_value.dialect.name = "postgresql"
 
-    def execute(statement, params):
-        assert "pg_advisory_xact_lock" in str(statement)
-        events.append(("wait", params["key"]))
+    def execute(statement, params=None):
+        if "pg_advisory_xact_lock" in str(statement):
+            events.append(("wait", params["key"]))
+            return []
+        assert "FROM item_references" in str(statement)
+        events.append(("get", ItemReference))
+        return []
 
     session.execute.side_effect = execute
     session.get.side_effect = lambda model, _: events.append(("get", model))
@@ -839,9 +848,14 @@ def test_postgres_barrier_precedes_enqueue_and_both_worker_reads(api, monkeypatc
     monkeypatch.setattr(pipeline, "vision", Mock())
     monkeypatch.setattr(pipeline, "SessionLocal", lambda: nullcontext(session))
     # Geri alınmış onaydan kalan işler kilidi geçtikten sonra satır bulamaz.
+    pipeline.embed_references([1, 2], key)
     pipeline.embed_reference(1, key)
     pipeline.process_observation(1, key)
-    assert events[2:] == [("wait", key), ("get", ItemReference), ("wait", key), ("get", Observation)]
+    assert events[2:] == [
+        ("wait", key), ("get", ItemReference),
+        ("wait", key), ("get", ItemReference),
+        ("wait", key), ("get", Observation),
+    ]
 
 
 def test_anchor_added_while_reviewing_existing_room(api):

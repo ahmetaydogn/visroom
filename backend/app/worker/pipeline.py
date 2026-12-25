@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 from PIL import ExifTags, Image
-from sqlalchemy import select, union_all
+from sqlalchemy import select, union_all, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
@@ -49,6 +49,7 @@ log = logging.getLogger("visroom.worker")
 _vision: Vision | None = None
 
 VIDEO_VLM_FRAMES = 2  # konumu belirsiz eşya başına VLM'e sorulan en net kare sayısı
+REFERENCE_BATCH_SIZE = 16
 REFERENCE_WORKERS = 6
 MOVE_ROOM_CONFIDENCE = 0.50  # referanssız eşyayı başka odaya taşımak için gereken tespit güveni
 CLOCK_TOLERANCE = timedelta(minutes=5)  # kamera ile sunucu saati arasındaki kabul edilen fark
@@ -78,30 +79,98 @@ def reference_target(v: Vision, image: Image.Image, prompts: list[str], s: Setti
     return image, Box(0, 0, image.width, image.height)
 
 
-def embed_reference(reference_id: int, setup_key: int | None = None) -> None:
-    """Referans fotoğraftaki eşyayı kırp ve gömmesini kaydet."""
+def _reference_exists(session: Session, ref_id: int) -> bool:
+    try:
+        return session.scalar(select(ItemReference.id).where(ItemReference.id == ref_id)) is not None
+    except JobTimeoutException:
+        raise
+    except Exception:
+        return True
+
+
+def embed_references(reference_ids: list[int], setup_key: int | None = None) -> None:
+    """Referans fotoğraflardaki eşyaları en çok 16'lık gruplarla kırp ve gömmelerini kaydet."""
+    if not reference_ids:
+        return
     s = get_settings()
+    failed = 0
     with gpu_lock():
         try:
             with SessionLocal() as session:
                 setup_barrier(session, setup_key)
-                ref = session.get(ItemReference, reference_id)
-                if ref is None:  # iş kuyruktayken kayıt silinmiş olabilir
-                    log.warning("referans %s bulunamadı, gömme atlandı", reference_id)
+                rows = {
+                    ref_id: (image_path, detector_prompt)
+                    for ref_id, image_path, detector_prompt in session.execute(
+                        select(ItemReference.id, ItemReference.image_path, Item.detector_prompt)
+                        .join(Item, Item.id == ItemReference.item_id)
+                        .where(ItemReference.id.in_(reference_ids))
+                    )
+                }
+                # Aynı istem kümesini arka arkaya tespit et ki YOLOE metin gömmesi önbellekten gelsin.
+                by_classes: dict[tuple[str, ...], list[tuple[int, str, list[str]]]] = defaultdict(list)
+                for ref_id in dict.fromkeys(reference_ids):
+                    row = rows.get(ref_id)
+                    if row is None:  # iş kuyruktayken kayıt silinmiş olabilir
+                        log.warning("referans %s bulunamadı, gömme atlandı", ref_id)
+                        continue
+                    image_path, detector_prompt = row
+                    prompts = prompt_list(detector_prompt)
+                    by_classes[tuple(sorted(set(prompts)))].append((ref_id, image_path, prompts))
+                ordered = [entry for group in by_classes.values() for entry in group]
+                if not ordered:
                     return
-                image = open_image(ref.image_path)
+                v = vision()
                 unload_ollama_if_loaded(s.ollama_url)
-                target, box = reference_target(vision(), image, prompt_list(ref.item.detector_prompt), s)
-                vision().unload_detector()
-                ref.embedding = vision().embed([target])[0]
-                ref.bbox = [box.x1, box.y1, box.x2, box.y2]
-                session.commit()
-        except Exception:
-            log.exception("referans %s gömmesi başarısız", reference_id)
-            raise
+                for start in range(0, len(ordered), REFERENCE_BATCH_SIZE):
+                    batch = ordered[start:start + REFERENCE_BATCH_SIZE]
+                    crops: deque[tuple[int, Image.Image, list[float]]] = deque()
+                    for ref_id, image_path, prompts in batch:
+                        try:
+                            image = open_image(image_path)
+                            target, box = reference_target(v, image, prompts, s)
+                            del image  # tam boy görüntüyü hemen bırak, grupta yalnız kesit kalsın
+                            crops.append((ref_id, target, [box.x1, box.y1, box.x2, box.y2]))
+                        except JobTimeoutException:
+                            raise
+                        except Exception:
+                            if not _reference_exists(session, ref_id):
+                                continue
+                            failed += 1
+                            log.exception("referans %s gömmesi başarısız", ref_id)
+                    v.unload_detector()
+                    had_crops = bool(crops)
+                    while crops:
+                        ref_id, target, bbox = crops.popleft()
+                        try:
+                            # Tekil çağrı: toplu tensör yuvarlaması sonucu değiştirmesin.
+                            embedding = v.embed([target])[0]
+                            session.execute(
+                                update(ItemReference)
+                                .where(ItemReference.id == ref_id)
+                                .values(embedding=embedding, bbox=bbox)
+                            )
+                            session.commit()
+                        except JobTimeoutException:
+                            session.rollback()
+                            raise
+                        except Exception:
+                            session.rollback()
+                            failed += 1
+                            log.exception("referans %s gömmesi başarısız", ref_id)
+                        finally:
+                            del target
+                    if had_crops and start + REFERENCE_BATCH_SIZE < len(ordered):
+                        v.unload_embedder()
+            if failed:
+                raise RuntimeError(f"{failed} referans gömmesi başarısız")
         finally:
             if s.unload_models_after_job:
                 vision().unload()
+
+
+def embed_reference(reference_id: int, setup_key: int | None = None) -> None:
+    """Referans fotoğraftaki eşyayı kırp ve gömmesini kaydet."""
+    embed_references([reference_id], setup_key)
 
 
 def process_observation(observation_id: int, setup_key: int | None = None) -> None:

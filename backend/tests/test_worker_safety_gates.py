@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 from PIL import Image
 from rq.timeouts import JobTimeoutException
-from sqlalchemy import event
+from sqlalchemy import delete, event
 
 from app import config, degerlendir_esya, degerlendir_kitaplik, gpulock, kesfet, spatial
 from app.config import Settings
@@ -522,7 +522,122 @@ def test_reference_with_box_outside_image_uses_whole_photo(scene, monkeypatch):
     monkeypatch.setattr(pipeline, "select_reference_box", lambda dets, size: Box(300, 300, 320, 320))
     scene.v.embed.side_effect = lambda crops: [unit(int(crops[0].size == (W, H)))]
     pipeline.embed_reference(ref.id)
-    assert list(ref.embedding) == unit(1)
+    scene.session.expire_all()
+    assert list(scene.session.get(ItemReference, ref.id).embedding) == unit(1)
+
+
+def _add_ref_files(scene, tmp_path, prompts):
+    refs = []
+    for idx, prompt in enumerate(prompts):
+        path = tmp_path / f"ref_{idx}.png"
+        Image.new("RGB", (60, 40)).save(path)
+        item = Item(name=f"eşya-{idx}", detector_prompt=prompt)
+        ref = ItemReference(item=item, image_path=str(path))
+        scene.session.add(ref)
+        scene.session.flush()
+        refs.append((ref.id, path))
+    scene.session.commit()
+    return refs
+
+
+def test_embed_references_broken_middle_photo_does_not_block_others_and_fails(scene, tmp_path, caplog):
+    ((id1, _), (id2, broken), (id3, _)) = _add_ref_files(scene, tmp_path, ("thermos", "wallet", "cup"))
+    broken.write_bytes(b"resim degil")
+    calls = 0
+
+    def embed(crops):
+        nonlocal calls
+        assert len(crops) == 1
+        calls += 1
+        return [unit(calls)]
+
+    scene.v.embed.side_effect = embed
+    with pytest.raises(RuntimeError, match="1 referans gömmesi başarısız"):
+        pipeline.embed_references([id1, id2, id3])
+    scene.session.expire_all()
+    r1, r2, r3 = (scene.session.get(ItemReference, rid) for rid in (id1, id2, id3))
+    assert list(r1.embedding) == unit(1) and r1.bbox == [0, 0, 60, 40]
+    assert r2.embedding is None and r2.bbox is None
+    assert list(r3.embedding) == unit(2) and r3.bbox == [0, 0, 60, 40]
+    assert f"referans {id2} gömmesi başarısız" in caplog.text
+    scene.v.unload.assert_called_once()
+
+
+@pytest.mark.parametrize("stage", ["detect", "embed"])
+def test_embed_references_silently_skips_reference_deleted_mid_job(scene, tmp_path, stage):
+    ((id1, _), (id2, path2), (id3, _)) = _add_ref_files(scene, tmp_path, ("thermos", "wallet", "cup"))
+    deleted = False
+
+    def delete_second():
+        nonlocal deleted
+        if not deleted:
+            deleted = True
+            scene.session.execute(delete(ItemReference).where(ItemReference.id == id2))
+            scene.session.commit()
+            if stage == "detect":
+                path2.unlink()
+
+    if stage == "detect":
+        scene.v.detect.side_effect = lambda image, prompts, **kw: (delete_second(), [])[1]
+        scene.v.embed.side_effect = lambda crops: [unit(0)]
+    else:
+        def embed(crops):
+            delete_second()
+            return [unit(0)]
+
+        scene.v.embed.side_effect = embed
+
+    pipeline.embed_references([id1, id2, id3])
+    scene.session.expire_all()
+    assert scene.session.get(ItemReference, id2) is None
+    assert scene.session.query(ItemReference).count() == 2
+    for rid in (id1, id3):
+        saved = scene.session.get(ItemReference, rid)
+        assert list(saved.embedding) == unit(0) and saved.bbox == [0, 0, 60, 40]
+
+
+@pytest.mark.parametrize("stage", ["embed", "second_batch_detect"])
+def test_embed_references_propagates_job_timeout_and_keeps_committed_rows(scene, tmp_path, stage):
+    count = 3 if stage == "embed" else 17
+    refs = _add_ref_files(scene, tmp_path, [f"item{i}" for i in range(count)])
+    ids = [rid for rid, _ in refs]
+
+    if stage == "embed":
+        calls = 0
+
+        def embed(crops):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise JobTimeoutException("süre doldu")
+            return [unit(0)]
+
+        scene.v.embed.side_effect = embed
+        committed, untouched = ids[:1], ids[1:]
+    else:
+        detect_calls = 0
+
+        def detect(image, prompts, **kw):
+            nonlocal detect_calls
+            detect_calls += 1
+            if detect_calls == 17:
+                raise JobTimeoutException("süre doldu")
+            return [Detection(prompts[0], Box(0, 0, 60, 40), 0.9)]  # boş liste ikinci bir tespit denemesi başlatır
+
+        scene.v.detect.side_effect = detect
+        scene.v.embed.side_effect = lambda crops: [unit(0)]
+        committed, untouched = ids[:16], ids[16:]
+
+    with pytest.raises(JobTimeoutException, match="süre doldu"):
+        pipeline.embed_references(ids)
+    scene.session.expire_all()
+    for rid in committed:
+        saved = scene.session.get(ItemReference, rid)
+        assert list(saved.embedding) == unit(0) and saved.bbox == [0, 0, 60, 40]
+    for rid in untouched:
+        saved = scene.session.get(ItemReference, rid)
+        assert saved.embedding is None and saved.bbox is None
+    scene.v.unload.assert_called_once()
 
 
 # --------------------------------------------------------------------------- yineleme, zaman aşımı ve H2+ yalıtımı

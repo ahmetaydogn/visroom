@@ -67,7 +67,7 @@ def test_agent_docs_map_is_current():
     files = [name for cell, _ in rows for name in re.findall(r"`([^`]+)`", cell)]
     assert files
     bases = (REPO / "backend" / "app", REPO / "backend", REPO)
-    assert [name for name in files if not any(any(base.glob(name)) for base in bases)] == []
+    assert [name for name in files if not any(list(base.glob(name)) for base in bases)] == []
 
 
 def test_devir_has_archive_warning():

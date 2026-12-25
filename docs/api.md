@@ -25,9 +25,9 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
 - `PATCH /rooms/{id}` adı değiştirir. Ad çakışması 409 döner. `PATCH /anchors/{id}` ad, istem ve
   `shelf_levels` alır. Yalnızca raf sayısı `null` ile kaldırılabilir. `PATCH /items/{id}` ad, istem ve
   `aliases` metin listesi alır. Takma adlar `name_key` ile tekilleştirilir. Boş gövde 422 döner.
-  Yalnızca gönderilen alanları yaz. Eşya istemi değiştiğinde referansları commit sonrası yeniden
-  gömme kuyruğuna ekle. Eski gömmeleri koru. İlk RedisError veya OSError sonrasında döngüyü durdur,
-  kuyruğa girmeyen referans sayısını tek uyarıda yaz. Düzenlemeyi geri alma.
+  Yalnızca gönderilen alanları yaz. Eşya istemi değiştiğinde referansları commit sonrası
+  `enqueue_references` ile tek işte yeniden gömme kuyruğuna ekle. Eski gömmeleri koru.
+  RedisError veya OSError durumunda düzenlemeyi geri alma, kuyruğa girmeyen referans sayısını tek uyarıda yaz.
 - Tarama durumları `queued` → `processing` → `done` veya `failed`. İlk kayıtta ve her geçişte `status_at` yazılır.
   Worker ağır işten önce `processing` durumunu kaydeder. `models.is_stalled` son durumdan itibaren
   kuyrukta 6 saati, işlemde 20 dakikayı (900 saniyelik RQ sınırı ve 5 dakika pay) aşan gözlemleri belirler.
@@ -76,6 +76,9 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   `rq` her işi ayrı süreçte (fork) çalıştırır: `pipeline._vision` dahil modeller işler arasında bellekte kalmaz,
   her fotoğrafta yeniden yüklenir (ilk ölçümde ~8–12 sn/foto). Modül düzeyindeki önbellek sonraki işe taşınmaz.
   Toplu hız gerekiyorsa işi video akışındaki gibi tek iş içinde birleştir.
+  `enqueue_references(ids)` boş listede iş açmaz; dolu listede kimlikleri `300 + 30 * len(ids)` saniyelik süre sınırıyla
+  tek `embed_references` işinde sıraya ekler. `enqueue_reference(id)` tek referans için kalır.
+  `enqueue_setup` referansları tek iş olarak ilk sıraya, gözlemleri arkasına koyar.
 
 ## Metin, konum ve yanıtlar
 - `backend/app/textmatch.py`: Türkçe ad eşleştirme (ekler, ünsüz yumuşaması) ve "üstünde / en alt rafta" ayrıştırma.

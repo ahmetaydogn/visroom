@@ -190,7 +190,7 @@ Onayda her eşya satırında `key` ile birlikte yeni eşya için `name` veya kay
 
 Kimlik o önerinin `similar_items` listesinde bulunmalı ve eşya hâlâ kayıtlı olmalıdır. Aynı kimliği farklı önerilerde kullanabilirsin. Listede olmayan kimlik için 422, inceleme sırasında silinen eşya için 409 döner. Yanıtta `item_ids` yalnızca yeni eşyaları, `reference_ids` yeni ve kayıtlı eşyalara eklenen tüm kesitleri içerir.
 
-Öneriler veritabanı dışında tutulur. Tespit kelimesi ve kutu yalnızca taslaktan okunur. Onayda eşya referansları her yanda %12 payla kesilir. `scan` varsayılan olarak açıktır. Özgün dosyalar yeniden kodlanmadan kopyalanır. Fotoğrafların EXIF çekim zamanı korunur. Video için tek bir `video` gözlemi oluşturulur. Çekim zamanı ve kare oylaması normal video taramasından gelir. Önce referansların gömme işleri, ardından taramalar kuyruğa girer. Kayıt veya kuyruk hatasında yeni dosyalar ve satırlar geri alınır. Taslağı yeniden onaylayabilirsin.
+Öneriler veritabanı dışında tutulur. Tespit kelimesi ve kutu yalnızca taslaktan okunur. Onayda eşya referansları her yanda %12 payla kesilir. `scan` varsayılan olarak açıktır. Özgün dosyalar yeniden kodlanmadan kopyalanır. Fotoğrafların EXIF çekim zamanı korunur. Video için tek bir `video` gözlemi oluşturulur. Çekim zamanı ve kare oylaması normal video taramasından gelir. Önce referansların toplu gömme işi, ardından taramalar kuyruğa girer. Kayıt veya kuyruk hatasında yeni dosyalar ve satırlar geri alınır. Taslağı yeniden onaylayabilirsin.
 
 Geliştirme fotoğraflarında `python -m app.oda_kur_dene <klasör> [--limit N]` her kareyi ayrı bir oda gibi değerlendirir. Çizimler `oda_kur_gorsel/` altında, öneriler ve tür sayıları `oda_kur_ozet.json` dosyasındadır. Araç veritabanına veya taslaklara yazmaz. Klasörde ya da üst dizinlerde `_DOKUNMA.txt` varsa çalışmaz.
 
@@ -237,7 +237,7 @@ Tarama geçmişinde veya sonuç ekranında **Yeniden dene** düğmesini kullanab
 | `PATCH /anchors/{id}` | `name`, `detector_prompt`, `shelf_levels`. Raf sayısı en az 1'dir. `{"shelf_levels":null}` raf sayısını kaldırır. |
 | `PATCH /items/{id}` | `name`, `detector_prompt`, `aliases`. Takma adları metin listesi olarak gönderin. Boş ve yinelenen adlar elenir. `{"aliases":[]}` listeyi temizler. |
 
-Eşyanın tespit istemi değişince kayıt işleminden sonra referanslar yeniden gömme kuyruğuna alınır. Yeni gömmeler yazılana kadar eskileri kullanılır. İlk Redis bağlantı hatasında döngü durur. Düzenleme korunur ve kuyruğa girmeyen referans sayısı günlüğe yazılır.
+Eşyanın tespit istemi değişince kayıt işleminden sonra referanslar tek işte yeniden gömme kuyruğuna alınır. Yeni gömmeler yazılana kadar eskileri kullanılır. Redis bağlantı hatasında düzenleme korunur ve kuyruğa girmeyen referans sayısı günlüğe yazılır.
 
 ### Silme
 
@@ -502,7 +502,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2194 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2203 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### Oda kurma önerilerinin denetimi
 
@@ -715,4 +715,5 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev A20** — Fotoğraf veya video notundan ad, sahiplik ve seçim önerme, kaçan nesneleri bulma ve onaydan sonra tarama.
 - [x] **Görev A21** — Videodaki konuşmayı yerelde yazıya dökme ve her nesneyi söylendiği andaki karelerde bulma.
 - [x] **Görev A22** — Odasız konum cümlesini `room_required` ile reddetme ve yığın konumlarını tek gözlemde toplama.
+- [x] **Görev A23** — Kurulum, istem değişikliği ve kutu tamamlamada referans fotoğraflarını tek işte toplu gömme.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

@@ -1,7 +1,7 @@
 """Eski referansların kuyruğa alınması ve geliştirme seti ölçümü."""
 
 from contextlib import nullcontext
-from unittest.mock import Mock, call
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -26,7 +26,7 @@ def queue(db_session, monkeypatch):
     db_session.commit()
     monkeypatch.setattr(backfill, "SessionLocal", lambda: nullcontext(db_session))
     enqueue = Mock()
-    monkeypatch.setattr(backfill, "enqueue_reference", enqueue)
+    monkeypatch.setattr(backfill, "enqueue_references", enqueue)
     return enqueue
 
 
@@ -35,17 +35,25 @@ def test_only_null_boxes_and_dry_run(queue, db_session, capsys):
     assert "Kutusu boş referans sayısı 2" in capsys.readouterr().out
     queue.assert_not_called()
     backfill.main([])
-    assert queue.call_args_list == [call(2), call(8)]
+    queue.assert_called_once_with([2, 8])
     assert "2 referans eklendi" in capsys.readouterr().out
     assert db_session.get(ItemReference, 8).embedding[0] == 1
     assert not db_session.dirty
 
+    for ref_id in (2, 8):
+        db_session.get(ItemReference, ref_id).bbox = [0, 0, 10, 10]
+    db_session.commit()
+    backfill.main([])
+    assert "Kutusu boş referans sayısı 0" in capsys.readouterr().out
+    assert queue.call_count == 1
 
-def test_queue_error_counts_remaining(queue):
-    queue.side_effect = RedisError("bağlantı kesildi")
+
+@pytest.mark.parametrize("error", [RedisError, OSError])
+def test_queue_error_counts_remaining(queue, error):
+    queue.side_effect = error("bağlantı kesildi")
     with pytest.raises(SystemExit, match="0 referans eklendi, 2 kaldı"):
         backfill.main([])
-    queue.assert_called_once_with(2)
+    queue.assert_called_once_with([2, 8])
 
 
 @pytest.fixture

@@ -3,7 +3,7 @@
 import warnings
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import Mock, call
+from unittest.mock import Mock
 
 import pytest
 from redis.exceptions import RedisError
@@ -26,7 +26,8 @@ from app.models import (
 @pytest.fixture
 def enqueue(monkeypatch):
     queue = Mock()
-    monkeypatch.setattr(main.jobs, "enqueue_reference", queue)
+    monkeypatch.setattr(main.jobs, "enqueue_references", queue)
+    monkeypatch.setattr(main.jobs, "enqueue_reference", Mock(side_effect=AssertionError("tekil gömme işi açılmamalı")))
     return queue
 
 
@@ -154,22 +155,26 @@ def test_patch_schema_only_allows_null_for_shelf_levels(client):
     assert {"type": "null"} in levels["anyOf"]
 
 
-@pytest.mark.parametrize("failure,failed_at", [(None, None), (RedisError, 1), (OSError, 1), (RedisError, 2)])
+@pytest.mark.parametrize("failure", [None, RedisError, OSError])
 def test_prompt_change_enqueues_after_commit_and_keeps_old_embedding(
-    client, catalog, db_session, enqueue, failure, failed_at, caplog,
+    client, catalog, db_session, enqueue, failure, caplog,
 ):
     db_session.get(ItemReference, 1).embedding = [0.5] * EMBED_DIM
     db_session.commit()
 
-    def enqueue_after_commit(ref_id):
+    def enqueue_after_commit(ref_ids):
         assert not db_session.in_transaction()
-        if ref_id == failed_at:
+        assert ref_ids == [1, 2]
+        if failure:
             raise failure("gizli bağlantı ayrıntısı")
 
     enqueue.side_effect = enqueue_after_commit
+    assert client.patch("/items/3", json={"detector_prompt": "novel"}).status_code == 200
+    enqueue.assert_not_called()
+
     response = client.patch("/items/1", json={"detector_prompt": " open book "})
     assert response.status_code == 200 and response.json()["detector_prompt"] == "open book"
-    assert enqueue.call_args_list == [call(1), call(2)][:failed_at]
+    enqueue.assert_called_once_with([1, 2])
     db_session.expire_all()
     assert db_session.get(Item, 1).detector_prompt == "open book"
     assert list(db_session.get(ItemReference, 1).embedding) == [0.5] * EMBED_DIM
@@ -177,7 +182,7 @@ def test_prompt_change_enqueues_after_commit_and_keeps_old_embedding(
     if failure:
         assert failure.__name__ in caplog.text and "gizli" not in caplog.text
         assert caplog.text.count("yeniden gömme kuyruğuna eklenemedi") == 1
-        assert f"{3 - failed_at} referans" in caplog.text
+        assert "2 referans" in caplog.text
 
 
 @pytest.mark.parametrize("resource,counts", [

@@ -84,6 +84,6 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   Eşya kesitlerini fotoğraf veya kareden her yanda %12 payla al. Tarama açıksa özgün
   dosyaları `observations/` altına kopyala. Video için tek `ObservationSource.video` gözlemi oluştur.
   Çekim zamanı ve kare oylaması normal video akışından gelir. Onay ve silme aynı taslağı aynı anda
-  kullanamaz. Referans ve tarama işleri bu sırayla
+  kullanamaz. Referanslar tek toplu gömme işi olarak ilk sıraya, tarama işleri arkasına gelecek biçimde
   tek RQ grubunda kuyruğa yazılır. PostgreSQL işlem kilidi sayesinde worker yalnızca commit veya
-  rollback sonrasında satırları okur. Hata durumunda yeni dosyaları kaldır ve taslağı koru.
+  rollback sonrasında satırları okur. Hata durumunda yeni dosyaları kaldır, kuyruk işlerini iptal et ve taslağı koru.
