@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     vlm_reference_search_enabled: bool = False
     setup_check_enabled: bool = False
     setup_note_enabled: bool = False
+    twin_anchors_enabled: bool = False
     # Bir gözlemdeki tüm VLM çağrılarının (konum, kitap sırtı ve iki eşya araması) ortak süresi (sn). Dolunca kalan
     # çağrılar atlanır: iş süresi sınırı (900 sn) aşılıp hazır sonuçlar kaybolmasın. 0 bütün VLM çağrılarını atlar.
     vlm_budget_seconds: float = Field(default=300.0, ge=0.0)
@@ -106,6 +107,10 @@ class Settings(BaseSettings):
     @property
     def setup_note_active(self) -> bool:
         return self.setup_note_enabled and self.vlm_provider == "openai_compat"
+
+    @property
+    def twin_anchors_active(self) -> bool:
+        return self.twin_anchors_enabled and self.vlm_provider == "openai_compat"
 
     @property
     def item_vlm_enabled(self) -> bool:

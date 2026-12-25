@@ -71,6 +71,8 @@ class Anchor(Base):
     detector_prompt: Mapped[str] = mapped_column(String(80))  # "desk"
     shelf_levels: Mapped[int | None] = mapped_column(Integer)  # kitaplıksa raf sayısı
     embedding = mapped_column(Vector(EMBED_DIM), nullable=True)  # aynı sınıftan iki eşya varsa ayırt etmek için
+    image_path: Mapped[str | None] = mapped_column(String(500))
+    bbox: Mapped[list[float] | None] = mapped_column(JSON(none_as_null=True))
     room: Mapped[Room] = relationship(back_populates="anchors")
 
 

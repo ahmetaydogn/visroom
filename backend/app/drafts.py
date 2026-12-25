@@ -20,7 +20,7 @@ LIFETIME = timedelta(hours=24)
 STALL_AFTER = timedelta(minutes=30)
 DRAFT_ID = re.compile(r"[0-9a-f]{32}")
 MAX_VIDEO_FRAMES = 10
-MAX_NOTE_OBJECTS = 12
+MAX_NOTE_OBJECTS = 24  # 12 iken gerçek bir videoda ikinci masa ve komodin sessizce kesildi
 MAX_SENTENCES = 60
 MAX_SENTENCE_LENGTH = 300
 

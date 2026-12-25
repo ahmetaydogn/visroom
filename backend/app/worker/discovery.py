@@ -17,7 +17,9 @@ from ..db import SessionLocal
 from ..drafts import MAX_VIDEO_FRAMES, Draft, DraftFiles, Suggestion, similar_items
 from ..gpulock import gpu_lock, unload_ollama_if_loaded
 from ..kesfet import dedupe_room_anchors
-from ..kinds import ANCHOR_KINDS, CHECK_LABELS, CHECK_SELECTS, DEFAULT_MIN_CONFIDENCE, ITEM_KINDS, Kind, renamed_kind
+from ..kinds import (
+    ANCHOR_KINDS, CHECK_LABELS, CHECK_SELECTS, DEFAULT_MIN_CONFIDENCE, ITEM_KINDS, Kind, anchor_entries, renamed_kind,
+)
 from ..media import mask_local_paths, open_media_image
 from ..models import Anchor, Item, ItemReference
 from ..spatial import SAME_OBJECT_IOU, Box, is_edge_clipped
@@ -93,7 +95,7 @@ def _preselect(d: Detection, photo: PhotoDetections, kind: Kind) -> bool:
 
 
 def select_suggestions(
-    photos: list[PhotoDetections], existing_anchors: tuple[str, ...] = (),
+    photos: list[PhotoDetections], existing_anchors: tuple[str | tuple[str, bool], ...] = (),
     existing_items: tuple[tuple[int, str, str, int], ...] = (),
 ) -> list[Suggestion]:
     """Mobilyada en güvenli kutuyu, eşyada en çok kullanılabilir kesiti veren kareyi seç."""
@@ -104,7 +106,7 @@ def select_suggestions(
             if kind:
                 groups[kind][index].append(detection)
 
-    occupied = {word for prompt in existing_anchors for word in prompt_list(prompt)}
+    occupied = {word for words, _ in anchor_entries(existing_anchors) for word in words}
     result = []
     for kind in (*ANCHOR_KINDS, *ITEM_KINDS):
         if kind not in groups:
@@ -255,10 +257,10 @@ def _check_suggestions(files: DraftFiles, draft: Draft) -> None:
                     suggestion.selected = True
 
 
-def use_checked_names(suggestions: list[Suggestion], existing_anchors: tuple[str, ...]) -> None:
+def use_checked_names(suggestions: list[Suggestion], existing_anchors: tuple[str | tuple[str, bool], ...]) -> None:
     """Denetim "koltuk değil, yatak" dediyse ve yatak henüz yoksa öneriyi yatak olarak sun. Tarama istemi değişmez:
     sandalyeyi "stool" ile de aramak gerçek videoda üstündeki çantayı kaybettirdi."""
-    occupied = {word for prompt in existing_anchors for word in prompt_list(prompt)}
+    occupied = {word for words, _ in anchor_entries(existing_anchors) for word in words}
     present = {s.type for s in suggestions if s.check != "doubt"}
     for s in sorted(suggestions, key=lambda s: -s.confidence):
         kind = renamed_kind(s.type, s.check_object or "") if s.check == "doubt" else None
@@ -299,8 +301,12 @@ def discover_room(draft_id: str) -> None:
         with local_detector() as vision:
             photos = [detect_photo(vision, files.file(p.filename)) for p in draft.photos]
         with SessionLocal() as session:
-            anchors = tuple(session.scalars(select(Anchor.detector_prompt).where(
-                Anchor.room_id == draft.room_id))) if draft.room_id is not None else ()
+            anchors = tuple(
+                (prompt, bool(image_path and image_path.strip()))
+                for prompt, image_path in session.execute(
+                    select(Anchor.detector_prompt, Anchor.image_path).where(Anchor.room_id == draft.room_id)
+                )
+            ) if draft.room_id is not None else ()
             items = tuple(session.execute(
                 select(Item.id, Item.name, Item.detector_prompt, func.count(ItemReference.id))
                 .outerjoin(ItemReference).group_by(Item.id).order_by(Item.id)

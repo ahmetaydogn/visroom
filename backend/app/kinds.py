@@ -3,7 +3,7 @@
 import re
 from typing import NamedTuple
 
-from .textmatch import normalize
+from .textmatch import normalize, prompt_list
 
 DEFAULT_MIN_CONFIDENCE = 0.35
 
@@ -58,6 +58,33 @@ ANCHOR_KINDS = (
     Kind("TV ünitesi", "tv stand, tv cabinet", "tvstand", 0.30, None),
     Kind("Dolap", "closet, wardrobe", "wardrobe", 0.40, None),
 )
+
+# Taramada görsel olarak ayırt edilebilen ikiz mobilya türleri (kitaplık ve TV ünitesi hariç).
+TWIN_KINDS = frozenset({"bed", "desk", "chair", "sofa", "stool", "coffeetable", "nightstand", "wardrobe"})
+
+
+def anchor_entries(
+    existing_anchors: tuple[str | tuple[str, bool], ...],
+) -> list[tuple[frozenset[str], bool]]:
+    """Kayıtlı çapaları (istem kelimeleri, fotoğrafı var mı) çiftlerine dönüştür."""
+    entries = []
+    for item in existing_anchors:
+        prompt, has_photo = (item, False) if isinstance(item, str) else (item[0], bool(item[1]))
+        entries.append((frozenset(prompt_list(prompt)), has_photo))
+    return entries
+
+
+def can_add_anchor(
+    kind_type: str, prompt: str, existing: list[tuple[frozenset[str], bool]], *, twin_anchors_active: bool,
+) -> bool:
+    """Aynı türden ikinci mobilyaya yalnızca ayar açıkken, izinli türde ve ilkinin fotoğrafı varken izin ver."""
+    words = frozenset(prompt_list(prompt))
+    if not words:
+        return False
+    matches = [has_photo for occupied, has_photo in existing if occupied & words]
+    if not matches:
+        return True
+    return twin_anchors_active and kind_type in TWIN_KINDS and len(matches) == 1 and matches[0]
 
 # Denetimdeki açıklama, yerel dedektörün eşanlamlı istemlerinden bağımsızdır.
 # Denetim doğrularsa hazır seçim eşiğinin altında kalsa da işaretli gelir. Eşik altındaki 10 onaylı sandalyenin 10'u da

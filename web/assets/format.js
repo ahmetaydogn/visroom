@@ -88,7 +88,7 @@ export const relations = { on: "Üstünde", under: "Altında", next_to: "Yanınd
 export function imageAllowed(url) {
   return typeof url === "string" && (
     /^\/(?:items\/\d+\/references\/\d+\/image|sightings\/\d+\/evidence|observations\/\d+\/image)$/.test(url) ||
-    /^\/room-drafts\/[a-f0-9]{32}\/(?:photos\/(?:[0-9]|1[0-9]|2[01])|suggestions\/(?:[a-z]+-[1-3]|note-(?:[1-9]|1[0-2]))\/image)$/.test(url));
+    /^\/room-drafts\/[a-f0-9]{32}\/(?:photos\/(?:[0-9]|[12][0-9]|3[0-3])|suggestions\/(?:[a-z]+-[1-3]|note-(?:[1-9]|1[0-9]|2[0-4]))\/image)$/.test(url));
 }
 
 export function visualProvider(status) {

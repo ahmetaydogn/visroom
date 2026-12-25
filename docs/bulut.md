@@ -90,7 +90,7 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   küçültülmüş tam fotoğraflar veya seçilen video kareleri ve kutuyu daraltmak için kesitler gider.
   Video dosyası yerelde kalır. Not boşsa bu isteklerin hiçbiri yapılmaz.
 - `worker/notes.py` içindeki ölçülmüş PARSE, FIND ve TIGHT istemlerini koru. Üçü de ana
-  `cloud_vlm_model` modeline, sıcaklık 0 ve sırasıyla 900, 300, 150 yanıt token sınırıyla gider.
+  `cloud_vlm_model` modeline, sıcaklık 0 ve sırasıyla 2000, 300, 150 yanıt token sınırıyla gider.
   `SETUP_CHECK_ENABLED` de açıksa bulunan nesnelerin türü ve kırmızı kutulu kesiti `check_suggestion`
   ile eşya hizmetine gider. Ayrı hizmet yoksa veya yanıt alınamazsa ana hizmet kullanılır.
   Notun tüm aşamaları ve kesit denetimleri kendilerine ayrılan 60 saniyeyi paylaşır. Aynı anda
@@ -98,4 +98,24 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
 - “Videodaki konuşmamı kullan” kutusu her ziyarette kapalı gelir. Açılırsa ses yerelde yazıya dökülür, ses kaydı ve
   video dosyası buluta gitmez. Ana hizmete cümlelerin tamamı, söylendikleri andaki küçültülmüş kareler ve yakın kesitler
   gider. Arkadaki konuşmalar da yazıya dökülebilir, bu uyarıyı arayüzden kaldırma.
-  SPEECH_PARSE en çok 1500, SPEECH_FIND 300 yanıt token kullanır ve aynı 60 saniyeyi paylaşır. İstemler ölçülmüştür.
+  SPEECH_PARSE en çok 3500, SPEECH_FIND 300 yanıt token kullanır ve aynı 60 saniyeyi paylaşır. İstemler ölçülmüştür.
+
+## Aynı türden ikinci mobilya
+- `TWIN_ANCHORS_ENABLED=false` varsayılandır. Yalnızca `true` ve `VLM_PROVIDER=openai_compat` birlikteyken
+  `twin_anchors_active` ve `/status` içindeki `twin_anchors_enabled` değeri `true` olur.
+- Açıkken aynı türden iki mobilyası olan odanın taramasında mobilyaların saklanan kareleri ve taranan kareler
+  küçültülmüş olarak ana bulut hizmetine gider.
+
+## Maliyet ölçümü (25.12.2026)
+Konuşmalı 108 MB'lık bir oda videosu, 10 bilinen eşya, sakin saat tarifesi, 1 $ = 51,51 TL. Öneri + referans + tarama toplamı.
+
+| Düzen | Ücret | Süre | Doğru eşya |
+| --- | --- | --- | --- |
+| Tamamen yerel (konuşma ve kurulum denetimi yok) | 0 | 98 sn | 7/10 |
+| Hibrit (ikinci mobilya açık) | 31 kuruş, 93 bin token | 159 sn | 9/10 |
+| Yalnızca DeepSeek (yerel model ve Qwen yok) | 60 kuruş ölçüldü, konuşma ve sesle ~85 | 44 sn, konuşma hariç | 10/10 |
+
+- Hibrit dört denemede 25-35 kuruş arasında kaldı. Önbelleğe düşen istem oranı ücreti değiştirir.
+- Son satırda konuşma payı hibritin ölçümünden, sesin yazıya dökülmesi tarifeden hesaplandı. Ses hiçbir yere gönderilmedi.
+- Tek videodur ve referansların çoğu aynı videodan kesildi. Doğruluk sütunu genellemeyi ölçmez.
+- Bağlantı ölçümün ortasında kopunca iş çökmedi: sorulamayan mobilya ve eşya boş bırakıldı, yanlış konum yazılmadı.

@@ -5,7 +5,7 @@ import json
 import logging
 import math
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import ExitStack
 from io import BytesIO
 from pathlib import Path
@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw, ImageFont
 from .. import cloud_ai
 from ..config import get_settings
 from ..drafts import MAX_NOTE_OBJECTS, Draft, DraftFiles, Sentence, Suggestion, similar_items
-from ..kinds import ANCHOR_KINDS, CHECK_LABELS, ITEM_KINDS
+from ..kinds import ANCHOR_KINDS, CHECK_LABELS, ITEM_KINDS, anchor_entries, can_add_anchor
 from ..media import open_media_image
 from ..spatial import SAME_OBJECT_IOU, Box, box_iou
 from ..textmatch import name_key, prompt_list
@@ -161,18 +161,22 @@ def tight_region(box: Box, width: int, height: int) -> tuple[int, int, int, int]
             min(width, math.ceil(box.x2 + pad)), min(height, math.ceil(box.y2 + pad)))
 
 
-def _match(s: Suggestion, number: int, found: Found) -> tuple[bool, float] | None:
+def _match(s: Suggestion, number: int, found: Found) -> tuple[bool, bool, float, bool] | None:
     obj = found.obj
     same = s.type == obj.type
     if s.category != obj.category or (not same and s.check == "ok"):
         return None
-    overlap = box_iou(Box(*s.bbox), Box(*found.bbox)) if s.photo_index == found.photo_index else 0
-    if (same and s.category == "anchor") or overlap >= SAME_OBJECT_IOU or number in found.boxes:
-        return same, overlap
+    overlap = box_iou(Box(*s.bbox), Box(*found.bbox)) if s.photo_index == found.photo_index else 0.0
+    in_boxes = number in found.boxes
+    direct = overlap >= SAME_OBJECT_IOU or in_boxes
+    if direct or (same and s.category == "anchor"):
+        return same, direct, overlap if direct else 0.0, in_boxes
     return None
 
 
-def _suggestion(found: Found, old: Suggestion | None, key: str, existing_items) -> Suggestion:
+def _suggestion(
+    found: Found, old: Suggestion | None, key: str, existing_items, *, twin: bool = False, direct: bool = False,
+) -> Suggestion:
     obj = found.obj
     anchor = obj.category == "anchor"
     similar = [] if anchor else similar_items(obj.prompt, existing_items)
@@ -186,36 +190,51 @@ def _suggestion(found: Found, old: Suggestion | None, key: str, existing_items) 
         check_object=found.check[1] if found.check else None,
     )
     if anchor and old and old.type == obj.type:
-        row.seen_count, row.seen_photo_index = old.seen_count, old.seen_photo_index
-        if check != "ok":
+        if not twin:
+            row.seen_count, row.seen_photo_index = old.seen_count, old.seen_photo_index
+        if (not twin or direct) and check != "ok":
             row.photo_index, row.bbox = old.photo_index, old.bbox
-        elif old.seen_count > 1 and old.seen_photo_index is None and old.photo_index != row.photo_index:
+        elif row.seen_count > 1 and row.seen_photo_index is None and old.photo_index != row.photo_index:
             row.seen_photo_index = old.photo_index
     return row
 
 
 def apply_objects(
-    suggestions: list[Suggestion], found: list[Found], existing_anchors: tuple[str, ...] = (), existing_items=(),
+    suggestions: list[Suggestion], found: list[Found],
+    existing_anchors: tuple[str | tuple[str, bool], ...] = (), existing_items=(),
 ) -> tuple[list[Suggestion], list[str]]:
     """Önce özgün numaraları paylaştır. Birleşen veya yeni kutular başka bir nesneye aday olmasın."""
-    occupied = {word for prompt in existing_anchors for word in prompt_list(prompt)}
+    occupied = anchor_entries(existing_anchors)
+    twin_active = get_settings().twin_anchors_active
     accepted, missing = [], []
-    for hit in sorted(found, key=lambda f: (f.obj.owner != "user", f[:-1], f.check or ())):
+    # Aynı türde önce denetimin reddetmediği, sonra kullanıcının açıkça sahiplendiği nesne yer alır.
+    for hit in sorted(found, key=lambda f: (
+        f.obj.owner == "other", f.check is not None and not f.check[0], f.obj.owner != "user", f[:-1], f.check or (),
+    )):
         obj = hit.obj
         if not obj.supported:
             missing.append(obj.name)
             continue
         if obj.category == "anchor":
-            words = prompt_list(obj.prompt)
-            if occupied.intersection(words):
+            # Model aynı masaya bir yerde "Masa", bir yerde "Masam" diyor. Aynı sahibin aynı türü tek mobilyadır.
+            if twin_active and any(
+                prev.obj.type == obj.type and (prev.obj.owner == "other") == (obj.owner == "other") for prev in accepted
+            ):
+                continue
+            same_box = any(
+                prev.obj.type == obj.type and prev.photo_index == hit.photo_index
+                and box_iou(Box(*prev.bbox), Box(*hit.bbox)) >= SAME_OBJECT_IOU
+                for prev in accepted
+            )
+            if same_box or not can_add_anchor(obj.type, obj.prompt, occupied, twin_anchors_active=twin_active):
                 missing.append(obj.name)
                 continue
-            occupied.update(words)
+            occupied.append((frozenset(prompt_list(obj.prompt)), True))
         accepted.append(hit)
 
     matches = defaultdict(list)
     remaining = []
-    # Çakışmada önce aynı türü, sonra en yüksek örtüşmeyi seç. Eşitliği yukarıdaki sabit sıra bozar.
+    # Çakışmada önce aynı türü, sonra doğrudan eşleşmeyi ve en yüksek örtüşmeyi seç. Eşitliği yukarıdaki sıra bozar.
     for number, s in enumerate(suggestions, 1):
         candidates = [(score, i) for i, hit in enumerate(accepted) if (score := _match(s, number, hit))]
         if candidates:
@@ -226,11 +245,15 @@ def apply_objects(
 
     result = []
     added_types = set()
+    anchor_counts = Counter(hit.obj.type for hit in accepted if hit.obj.category == "anchor")
     for i, hit in enumerate(accepted):
-        old = max(matches[i], key=lambda pair: pair[0])[1] if matches[i] else None
+        best, old = max(matches[i], key=lambda pair: pair[0]) if matches[i] else (None, None)
         if old is None and hit.obj.category == "item":
             added_types.add(hit.obj.type)
-        result.append(_suggestion(hit, old, f"note-{i + 1}", existing_items))
+        result.append(_suggestion(
+            hit, old, f"note-{i + 1}", existing_items,
+            twin=anchor_counts[hit.obj.type] > 1, direct=bool(best and best[1]),
+        ))
     for s in remaining:
         if s.note is None and s.category == "item" and s.type in added_types:
             s.selected = False
@@ -382,14 +405,44 @@ def _locate(obj: NoteObject, draft: Draft, frames: list[Frame], images, active, 
     return Found(obj, photo.index, bbox, boxes, check)
 
 
+def group_mentions(objects: list[NoteObject]) -> list[list[NoteObject]]:
+    """Aynı adla yeniden söylenen nesne tektir. Gerçek videoda "Masam" iki kez geçince ikinci masa yerini kapmıştı."""
+    groups = defaultdict(list)
+    for obj in objects:
+        groups[obj.type, name_key(obj.name)].append(obj)
+    return list(groups.values())
+
+
+def _locate_mentions(mentions: list[NoteObject], draft: Draft, timed, photos, *args) -> Found | None:
+    """Denetimin onayladığı ilk sözü kullan. Yoksa reddedilen ilk sonucu, o da yoksa hatayı ver."""
+    # Ad ilk sözden gelir. Sahiplik herhangi birinde söylenmiş olabilir ("masam", sonra "masada").
+    known = dict(name=mentions[0].name, track=all(m.track for m in mentions),
+                 owner=next((m.owner for m in mentions if m.owner != "unknown"), "unknown"))
+    doubtful, error = None, None
+    for obj in (m._replace(**known) for m in mentions):
+        try:
+            hit = _locate(obj, draft, timed if obj.sentence else photos, *args)
+        except JobTimeoutException:
+            raise
+        except Exception as exc:
+            error = exc
+            continue
+        if hit and (hit.check is None or hit.check[0]):
+            return hit
+        doubtful = doubtful or hit
+    if doubtful is None and error:
+        raise error
+    return doubtful
+
+
 def _parse_sources(draft: Draft, active) -> list[NoteObject]:
     labels = "; ".join(f"{kind} = {label}" for kind, label in CHECK_LABELS.items())
     sources = []
     if draft.note:
-        sources.append((PARSE % (json.dumps(draft.note, ensure_ascii=False), labels), 900, 0))
+        sources.append((PARSE % (json.dumps(draft.note, ensure_ascii=False), labels), 2000, 0))
     if draft.use_speech and draft.speech:
         lines = "\n".join(f"{i}. {s.text}" for i, s in enumerate(draft.speech, 1))
-        sources.append((SPEECH_PARSE % (lines, labels), 1500, len(draft.speech)))
+        sources.append((SPEECH_PARSE % (lines, labels), 3500, len(draft.speech)))
     objects, error = [], None
     for prompt, tokens, count in sources:
         if len(objects) == MAX_NOTE_OBJECTS:
@@ -457,9 +510,9 @@ def process_note(files: DraftFiles, draft: Draft, anchors, items, check_crop, ke
                     files.file(draft.video), SPEECH_FPS, math.ceil(duration * SPEECH_FPS)))
                 timed = _speech_frames(paths, photos, key_times)
             image_lock = Lock()
-            pending = [(obj, pool.submit(_locate, obj, draft, timed if obj.sentence else photos, images,
-                                         active, image_lock, check_crop))
-                       for obj in candidates if active()]
+            pending = [(group[0], pool.submit(_locate_mentions, group, draft, timed, photos, images,
+                                              active, image_lock, check_crop))
+                       for group in group_mentions(candidates) if active()]
             found, errors = [], 0
             for obj, future in pending:
                 try:

@@ -19,7 +19,7 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   Dolu notta dosyayı `images` veya `video` alanıyla, `room_id` ve `note` ile `POST /room-drafts` ucuna gönderir.
   `#/odalar/kur/{taslak}` ekranında tarama seçili gelir. Hiç öneri yoksa da mevcut odayı taramaya izin ver.
   Kullanıcının notunu, eklenemeyen adları veya işlem hatasını liste üstünde göster. Notlu önerileri grubun
-  başına al. Yeni kesit adreslerinde yalnızca `note-1` ile `note-12` arasındaki anahtarları da kabul et.
+  başına al. Yeni kesit adreslerinde yalnızca `note-1` ile `note-24` arasındaki anahtarları da kabul et.
   Tarama geçmişi ve sonuç ekranı `retryable=true` olduğunda “Yeniden dene” düğmesini gösterir.
   `scans.js` içindeki ortak düğme `POST /observations/{id}/retry` sürerken kapalı kalır. Başarıda
   aynı taramanın takibi açılır. `file_missing` hatasında `api.js` dosyanın yeniden yüklenmesini ister.

@@ -25,7 +25,7 @@ with warnings.catch_warnings():
 from app import cloud_ai, drafts, jobs, main, oda_kur_dene, room_setup
 from app.config import get_settings
 from app.db import get_session
-from app.kinds import ANCHOR_KINDS, ITEM_KINDS, Kind
+from app.kinds import ANCHOR_KINDS, ITEM_KINDS, TWIN_KINDS, Kind, anchor_entries, can_add_anchor
 from app.medya_temizle import cleanup_media
 from app.models import Anchor, Item, ItemReference, Observation, ObservationSource, Room
 from app.spatial import Box
@@ -355,9 +355,9 @@ def test_draft_photo_limits_and_video_filenames():
         assert len(drafts.Draft(video=name, photos=[photo] * 10, status="done").photos) == 10
     name = "b" * 32 + ".mp4"
     sentence = dict(start=0, end=1, text="a" * 300)
-    assert len(drafts.Draft(video=name, use_speech=True, speech=[sentence] * 60, photos=[photo] * 22).photos) == 22
+    assert len(drafts.Draft(video=name, use_speech=True, speech=[sentence] * 60, photos=[photo] * 34).photos) == 34
     for fields in [
-        {"video": name, "use_speech": True, "photos": [photo] * 23},
+        {"video": name, "use_speech": True, "photos": [photo] * 35},
         {"video": name, "use_speech": True, "speech": [sentence] * 61},
         {"video": name, "use_speech": True, "speech": [dict(sentence, text="a" * 301)]},
         {"photos": []}, {"photos": [photo] * 4}, {"video": name, "photos": [photo] * 11},
@@ -502,6 +502,11 @@ def test_lifecycle_local_only_original_scale_and_exif(api):
     assert response.json() == {"room_id": 1, "anchor_ids": [1], "item_ids": [1, 2],
                                "reference_ids": [1, 2], "observation_ids": [1, 2]}
     assert api.db.get(Anchor, 1).shelf_levels == 4
+    anchor = api.db.get(Anchor, 1)
+    assert Path(anchor.image_path).parent == api.root / "anchors"
+    assert anchor.bbox == [480.0, 160.0, 800.0, 480.0]
+    with Image.open(anchor.image_path) as frame_img:
+        assert frame_img.size == (1280, 960) and frame_img.format == "JPEG"
     assert api.db.get(Item, 1).detector_prompt == "thermos, bottle, water bottle"
     with Image.open(api.db.get(ItemReference, 1).image_path) as image:
         assert image.size == (248, 248) and image.format == "JPEG"
@@ -1060,3 +1065,167 @@ def test_setup_photo_ignores_the_headboard(tmp_path):
     vision.detect.side_effect = lambda image, prompts, imgsz=None: [bed, headboard] if "chair" in prompts else []
     found = discovery.detect_photo(vision, tmp_path / "oda.png")
     assert {d.prompt for d in found.detections} == {"bed"}
+
+
+def test_can_add_anchor_pure_rule():
+    assert TWIN_KINDS == {k.type for k in ANCHOR_KINDS} - {"shelf", "tvstand"}
+    for kind in ANCHOR_KINDS:
+        assert can_add_anchor(kind.type, kind.detector_prompt, [], twin_anchors_active=False)
+        existing = anchor_entries(((kind.detector_prompt, True),))
+        assert can_add_anchor(kind.type, kind.detector_prompt, existing, twin_anchors_active=False) is False
+        assert can_add_anchor(kind.type, kind.detector_prompt, existing, twin_anchors_active=True) is (
+            kind.type in TWIN_KINDS
+        )
+    assert not can_add_anchor("bed", "bed", anchor_entries(("bed",)), twin_anchors_active=True)
+    assert not can_add_anchor("bed", "bed", anchor_entries((("bed", False),)), twin_anchors_active=True)
+    assert not can_add_anchor("bed", "bed", anchor_entries((("bed", True), ("bed", True))), twin_anchors_active=True)
+    assert not can_add_anchor("bed", "   ", [], twin_anchors_active=True)
+
+
+def test_anchor_frames_stay_unmarked_unupscaled_separate_and_decode_once(api, monkeypatch):
+    get_settings().twin_anchors_enabled = False
+    buf = BytesIO()
+    Image.new("RGB", (600, 400), (40, 120, 200)).save(buf, "PNG")
+    api.vision.detect.return_value = [
+        det("desk", x=60, y=50, size=120), det("chair", x=260, y=80, size=100), det("bottle", x=420, y=90, size=60),
+    ]
+    res = api.client.post("/room-drafts", files=[("images", ("oda.png", buf.getvalue(), "image/png"))])
+    draft_id = res.json()["id"]
+    discovery.discover_room(draft_id)
+
+    opened = []
+    real_open = room_setup.open_media_image
+
+    def spy_open(path):
+        opened.append(Path(path).name)
+        return real_open(path)
+
+    monkeypatch.setattr(room_setup, "open_media_image", spy_open)
+    confirm = api.client.post(f"/room-drafts/{draft_id}/confirm", json={
+        "room_name": "Çalışma odası",
+        "anchors": [{"key": "desk-1", "name": "Masam"}, {"key": "chair-1", "name": "Sandalyem"}],
+        "items": [{"key": "bottle-1", "name": "Matara"}],
+        "scan": False,
+    })
+    assert confirm.status_code == 200, confirm.text
+    assert len(opened) == 1
+    desk, chair = api.db.scalars(select(Anchor).order_by(Anchor.id)).all()
+    assert desk.image_path != chair.image_path
+    assert desk.bbox == [60.0, 50.0, 180.0, 170.0] and chair.bbox == [260.0, 80.0, 360.0, 180.0]
+    for anchor in (desk, chair):
+        path = Path(anchor.image_path)
+        assert path.parent == api.root / "anchors" and path.suffix == ".jpg"
+        with Image.open(path) as saved:
+            assert saved.size == (600, 400) and saved.format == "JPEG"
+            r, g, b = saved.getpixel((60, 50))
+            assert abs(r - 40) < 10 and abs(g - 120) < 10 and abs(b - 200) < 10
+
+
+def test_twin_anchor_confirmation_limits_and_name_conflict(api):
+    settings = get_settings()
+
+    def make_draft(room_id=None, suggestions=None):
+        response = upload(api, data={"room_id": room_id} if room_id else None)
+        draft_id = response.json()["id"]
+        files = drafts.DraftFiles(api.root, draft_id)
+        draft = files.load()
+        draft.status = "done"
+        draft.suggestions = suggestions or [
+            drafts.Suggestion(key="bed-1", category="anchor", type="bed", name="Yatağım",
+                              detector_prompt="bed", photo_index=0, bbox=(100, 100, 500, 400), confidence=.9, selected=True),
+            drafts.Suggestion(key="note-2", category="anchor", type="bed", name="Arkadaşımın yatağı",
+                              detector_prompt="bed", photo_index=0, bbox=(700, 100, 1100, 400), confidence=.8,
+                              selected=True, note="other"),
+        ]
+        files.save(draft, update=True)
+        return f"/room-drafts/{draft_id}/confirm"
+
+    two_beds = {
+        "room_name": "Yurt odası",
+        "anchors": [{"key": "bed-1", "name": "Yatağım"}, {"key": "note-2", "name": "Arkadaşımın yatağı"}],
+        "scan": False,
+    }
+    url = make_draft()
+    # Ayar kapalıyken ikinci yatak 409 döner ve dosya kalmaz.
+    assert api.client.post(url, json=two_beds).status_code == 409
+    settings.twin_anchors_enabled = True
+    settings.vlm_provider = "ollama"
+    assert api.client.post(url, json=two_beds).status_code == 409
+    assert not (api.root / "anchors").exists() or not list((api.root / "anchors").iterdir())
+
+    settings.vlm_provider = "openai_compat"
+    # Aynı onayda aynı ad (name_key) 409 ve alan bilgisi döndürür.
+    same_name = {
+        **two_beds,
+        "anchors": [{"key": "bed-1", "name": "Yatağım"}, {"key": "note-2", "name": " yatağım "}],
+    }
+    dup = api.client.post(url, json=same_name)
+    assert dup.status_code == 409 and dup.json()["detail"] == {
+        "field": "anchors.1.name", "message": "Bu odada aynı adlı bir mobilya var. Farklı bir ad yaz.",
+    }
+    assert api.db.scalar(select(Room)) is None
+
+    # Açıkken iki yatak farklı adlarla eklenir.
+    ok = api.client.post(url, json=two_beds)
+    assert ok.status_code == 200 and len(ok.json()["anchor_ids"]) == 2
+    room_id = ok.json()["room_id"]
+    saved_anchors = api.db.scalars(select(Anchor).where(Anchor.room_id == room_id).order_by(Anchor.id)).all()
+    assert len({a.image_path for a in saved_anchors}) == 2
+    assert [a.bbox for a in saved_anchors] == [[80.0, 80.0, 400.0, 320.0], [560.0, 80.0, 880.0, 320.0]]
+
+    # Üçüncü yatak 409 döner.
+    third_url = make_draft(room_id=room_id, suggestions=[
+        drafts.Suggestion(key="bed-1", category="anchor", type="bed", name="Misafir yatağı",
+                          detector_prompt="bed", photo_index=0, bbox=(100, 100, 300, 300), confidence=.9, selected=True),
+    ])
+    third = api.client.post(third_url, json={
+        "room_id": room_id, "anchors": [{"key": "bed-1", "name": "Misafir yatağı"}], "scan": False,
+    })
+    assert third.status_code == 409 and third.json()["detail"]["field"] == "anchors"
+
+    # Kitaplıkta ikinci mobilya açıkken de 409 döner.
+    shelves_url = make_draft(suggestions=[
+        drafts.Suggestion(key="shelf-1", category="anchor", type="shelf", name="Sol kitaplık",
+                          detector_prompt="bookshelf, shelving unit", photo_index=0, bbox=(10, 10, 200, 400),
+                          confidence=.9, selected=True),
+        drafts.Suggestion(key="note-2", category="anchor", type="shelf", name="Sağ kitaplık",
+                          detector_prompt="bookshelf, shelving unit", photo_index=0, bbox=(300, 10, 500, 400),
+                          confidence=.8, selected=True),
+    ])
+    shelf_res = api.client.post(shelves_url, json={
+        "room_name": "Kütüphane",
+        "anchors": [{"key": "shelf-1", "name": "Sol kitaplık"}, {"key": "note-2", "name": "Sağ kitaplık"}],
+        "scan": False,
+    })
+    assert shelf_res.status_code == 409 and shelf_res.json()["detail"]["field"] == "anchors"
+
+    # Fotoğrafsız kayıtlı yatak bulunan odada ikinci yatak 409 döner; fotoğraf eklendikten sonra aynı ad 409,
+    # farklı ad 200 döner.
+    other_room = Room(name="Misafir odası")
+    api.db.add(other_room)
+    api.db.flush()
+    legacy_bed = Anchor(room_id=other_room.id, name="Eski Yatak", detector_prompt="bed", image_path=None)
+    api.db.add(legacy_bed)
+    api.db.commit()
+
+    add_url = make_draft(room_id=other_room.id, suggestions=[
+        drafts.Suggestion(key="note-1", category="anchor", type="bed", name="Yeni yatak",
+                          detector_prompt="bed", photo_index=0, bbox=(100, 100, 400, 300), confidence=.8, selected=True),
+    ])
+    no_photo = api.client.post(add_url, json={
+        "room_id": other_room.id, "anchors": [{"key": "note-1", "name": "Yeni yatak"}], "scan": False,
+    })
+    assert no_photo.status_code == 409 and no_photo.json()["detail"]["field"] == "anchors"
+
+    legacy_bed.image_path = saved_anchors[0].image_path
+    api.db.commit()
+    clash = api.client.post(add_url, json={
+        "room_id": other_room.id, "anchors": [{"key": "note-1", "name": " eski  yatak "}], "scan": False,
+    })
+    assert clash.status_code == 409 and clash.json()["detail"] == {
+        "field": "anchors.0.name", "message": "Bu odada aynı adlı bir mobilya var. Farklı bir ad yaz.",
+    }
+    added = api.client.post(add_url, json={
+        "room_id": other_room.id, "anchors": [{"key": "note-1", "name": "Yeni yatak"}], "scan": False,
+    })
+    assert added.status_code == 200 and len(added.json()["anchor_ids"]) == 1

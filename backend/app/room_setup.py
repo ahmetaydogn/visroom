@@ -15,7 +15,9 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from . import jobs
+from .config import get_settings
 from .drafts import Draft, DraftFiles, Suggestion
+from .kinds import anchor_entries, can_add_anchor
 from .media import open_media_image
 from .models import Anchor, Item, ItemReference, Observation, ObservationSource, Room
 from .reference_files import reference_groups
@@ -24,6 +26,7 @@ from .textmatch import name_key, prompt_list
 
 log = logging.getLogger(__name__)
 PADDING = 0.12
+ANCHOR_MAX_SIDE = 1280
 
 
 def padded_crop(image: Image.Image, suggestion: Suggestion) -> Image.Image:
@@ -57,7 +60,7 @@ def _validate(draft: Draft, body: SetupConfirmation) -> dict[str, Suggestion]:
     if body.room_id is None and not body.anchors:
         _invalid("anchors", "Yeni oda için en az bir mobilya seç.")
     by_key = {s.key: s for s in draft.suggestions}
-    keys, names = set(), set()
+    keys, anchor_names, item_names = set(), set(), set()
     for group, selections in (("anchors", body.anchors), ("items", body.items)):
         for index, selection in enumerate(selections):
             row = f"{group}.{index}"
@@ -70,9 +73,9 @@ def _validate(draft: Draft, body: SetupConfirmation) -> dict[str, Suggestion]:
                     _invalid(f"{row}.item_id", "Bu önerinin benzerleri arasından bir eşya seç.")
                 continue
             name = name_key(selection.name)
-            if not name or name in names:
+            if not name or (group == "items" and name in (anchor_names | item_names)):
                 _invalid(f"{row}.name", "Seçtiklerine farklı adlar ver.")
-            names.add(name)
+            (anchor_names if group == "anchors" else item_names).add(name)
     return by_key
 
 
@@ -102,17 +105,50 @@ def _new_file(root: Path, folder: str, suffix: str, created: list[Path]):
     return out
 
 
+def _anchor_jpeg(image: Image.Image) -> tuple[bytes, float, tuple[int, int]]:
+    side = max(image.size)
+    scale = min(1.0, ANCHOR_MAX_SIDE / side)
+    frame = (
+        image if scale == 1.0 else
+        image.resize((max(1, round(image.width * scale)), max(1, round(image.height * scale))),
+                     Image.Resampling.LANCZOS)
+    )
+    try:
+        stream = BytesIO()
+        frame.save(stream, "JPEG", quality=90)
+        return stream.getvalue(), scale, frame.size
+    finally:
+        if frame is not image:
+            frame.close()
+
+
 def _prepare(db: Session, files: DraftFiles, draft: Draft, body: SetupConfirmation, created: list[Path]):
     suggestions = _validate(draft, body)
     room = _room(db, body)
     anchors, items, references, observations = [], [], [], []
-    occupied = {word for prompt in db.scalars(select(Anchor.detector_prompt).where(Anchor.room_id == room.id))
-                for word in prompt_list(prompt)}
-    for row in body.anchors:
-        prompt = suggestions[row.key].detector_prompt
-        if occupied.intersection(prompt_list(prompt)):
+    existing_rows = db.execute(
+        select(Anchor.name, Anchor.detector_prompt, Anchor.image_path).where(Anchor.room_id == room.id)
+    ).all()
+    occupied = anchor_entries(tuple((prompt, bool(path and path.strip())) for _, prompt, path in existing_rows))
+    anchor_names = {name_key(name) for name, _, _ in existing_rows}
+    twin_active = get_settings().twin_anchors_active
+    anchor_targets = []
+    for index, row in enumerate(body.anchors):
+        suggestion = suggestions[row.key]
+        prompt = suggestion.detector_prompt
+        if not can_add_anchor(suggestion.type, prompt, occupied, twin_anchors_active=twin_active):
             raise HTTPException(409, {"field": "anchors", "message": "Bu tür bir mobilya odaya zaten eklendi."})
-        anchors.append(Anchor(room_id=room.id, name=row.name, detector_prompt=prompt, shelf_levels=row.shelf_levels))
+        key = name_key(row.name)
+        if key in anchor_names:
+            raise HTTPException(409, {
+                "field": f"anchors.{index}.name",
+                "message": "Bu odada aynı adlı bir mobilya var. Farklı bir ad yaz.",
+            })
+        occupied.append((frozenset(prompt_list(prompt)), True))
+        anchor_names.add(key)
+        anchor = Anchor(room_id=room.id, name=row.name, detector_prompt=prompt, shelf_levels=row.shelf_levels)
+        anchors.append(anchor)
+        anchor_targets.append((row.key, anchor))
     db.add_all(anchors)
     # Aynı eşyaya birden çok kesit gelebilir. Hedefleri bir kez ve sabit sırada
     # kilitle. Onay tamamlanana kadar eşya başka bir işlemde silinemesin.
@@ -139,11 +175,24 @@ def _prepare(db: Session, files: DraftFiles, draft: Draft, body: SetupConfirmati
 
     # Kilit altındaki eski dosyaları ve bu onayda eklenen kesitleri birlikte denetle.
     digests = {item_id: set(reference_groups(db, item_id, files.root)) for item_id in existing}
-    # Kesit gereken her fotoğrafı veya video karesini yalnızca bir kez çöz.
+    # Kesit veya mobilya karesi gereken her fotoğrafı ya da video karesini yalnızca bir kez çöz.
     for index, photo in enumerate(draft.photos):
+        photo_anchors = [(anchor, suggestions[key]) for key, anchor in anchor_targets
+                         if suggestions[key].photo_index == index]
         crops = [(item, suggestions[key]) for key, item in targets.items() if suggestions[key].photo_index == index]
-        if crops:
+        if photo_anchors or crops:
             with open_media_image(files.file(photo.filename)) as image:
+                if photo_anchors:
+                    data, scale, (fw, fh) = _anchor_jpeg(image)
+                    for anchor, suggestion in photo_anchors:
+                        with _new_file(files.root, "anchors", ".jpg", created) as out:
+                            out.write(data)
+                        x1, y1, x2, y2 = suggestion.bbox
+                        anchor.image_path = out.name
+                        anchor.bbox = [
+                            min(fw, max(0.0, x1 * scale)), min(fh, max(0.0, y1 * scale)),
+                            min(fw, max(0.0, x2 * scale)), min(fh, max(0.0, y2 * scale)),
+                        ]
                 for item, suggestion in crops:
                     stream = BytesIO()
                     with padded_crop(image, suggestion) as crop:

@@ -49,8 +49,11 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   Görünmüyorsa bir kez `[start-1.6, end+1.8]` ve 6 kare. Gerçek videoda 11 nesnenin 11'i bulundu, konuşma 1 saniye
   kaysa da sonuç değişmedi. Seçilmiş 10 anahtar karede 7'si doğruydu: iki yatağı ve iki masayı karıştırıyordu.
 - Karenin sol üstündeki numarayı kaldırma. Numarasız denemede model doğru kutuyu yanlış kare numarasıyla verdi.
-- Yazılı not ve konuşma toplam 12 nesneyi paylaşır, önce yazılı not. Bulunan kare anahtar kare değilse
-  `photos` sonuna eklenir (en çok 10 + 12). `photos/{n}` için arayüz 0–21 kabul eder.
+- Yazılı not ve konuşma toplam 24 nesneyi paylaşır, önce yazılı not. Sınır 12 iken gerçek
+  bir videoda ikinci masa ve komodin sessizce kesilmişti.
+  Aynı türde ve aynı adla (`name_key`) yeniden söylenen nesne tektir: sözleri sırayla dene, denetimin onayladığı
+  ilk sonucu kullan (`group_mentions`). Bulunan kare anahtar kare değilse
+  `photos` sonuna eklenir (en çok 10 + 24). `photos/{n}` için arayüz 0–33 kabul eder.
 - Nottan gelen eşya hiçbir öneriyle eşleşmediyse aynı türdeki diğer önerilerin hazır seçimi kalkar.
 - Konuşmada nesne yoksa bu hata değildir: videoda yalnızca arkadaki sohbet olabilir.
 
@@ -60,7 +63,7 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   Not, `note_missing` ad listesi ve `note_failed` bayrağı yalnızca geçici taslakta tutulur. Eski taslaklarda
   bunlar sırasıyla `None`, `[]` ve `False` olur. Paylaşım ayrıntıları `docs/bulut.md` içindedir.
 - `discover_room` GPU kilidini bıraktıktan, öneri denetimi ve ad düzeltmesi bittikten sonra `worker/notes.py`
-  çalışır. Yerel öneri olmasa da notu işle. En fazla 12 geçerli nesne al. Oda, duvar ve köşe gibi
+  çalışır. Yerel öneri olmasa da notu işle. En fazla 24 geçerli nesne al. Oda, duvar ve köşe gibi
   yerleri (`NoteObject.is_place`) sessizce atla: “burası odamız” sözü eşya olarak kaydolmuştu. Kitap, bilinmeyen mobilya ve
   80 karaktere sığmayan eşya istemlerini eksiklere yaz. Geçerli nesne yoksa veya aramaların
   hepsi hata verirse `note_failed=true` ile özgün önerileri koru. Tek nesnedeki hatayı eksiklere yaz, diğerlerini
@@ -71,9 +74,16 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   Görülmeyen nesneyi, bozuk veya boş son kutuyu ve özgün karede 8×8 pikselden küçük kutuyu eksiklere yaz.
 - Eşleşmeleri özgün öneriler üzerinden yap. Aynı kategoride aynı karede IoU ≥ 0,50 veya bildirilen kutu
   numarası yeterlidir. Denetimin onayladığı farklı türe dokunma. Bir kutuyu yalnızca bir nesneye ver.
-  Eşyada yeni istemle benzerleri baştan bul. Mobilyada tür başına tek öneri kalır, kullanıcınınki önceliklidir.
-  Aynı türün eski kutusunu yalnızca yeni kesit onaylandıysa değiştir. Kayıtlı veya ikinci mobilyayı eksiklere yaz.
-  `skip`, başkasının eşyası ve denetimin reddettiği öneri işaretsizdir. Başkasının mobilyası konum tarifine
+  Eşyada yeni istemle benzerleri baştan bul. `kinds.can_add_anchor` kuralı yalnızca `twin_anchors_active` açıkken,
+  tür `kinds.TWIN_KINDS` içindeyken (kitaplık ve TV ünitesi hariç), odada o türden toplam en çok iki mobilya
+  olacaksa ve kayıtlı olanın `image_path` alanı doluysa ikinci mobilyaya izin verir. Nottan gelmeyen önerilerde
+  tür başına tek mobilya kalır. Notta kurala uyan ikinci mobilya kendi karesi, kutusu ve adıyla ayrı öneri olur.
+  Biri kullanıcının, öbürü başkasının olmalıdır: model aynı masaya bir yerde "Masa", bir yerde "Masam" dediği için
+  aynı sahibin aynı türü tek mobilya sayılır ve eksiklere yazılmaz.
+  Dedektörün o türdeki tek önerisi IoU veya kutu numarası tutan nesneye, tutmuyorsa kullanıcınınkine verilir.
+  Aynı karede IoU ≥ 0,50 olan ikinci mobilya nesnesi ve kurala uymayan kayıtlı/fazla mobilyalar eksiklere yazılır.
+  Tek mobilyada aynı türün eski kutusunu yalnızca yeni kesit onaylandıysa değiştir.
+  `skip`, başkasının eşyası ve denetimin reddettiği öneri (ikinci mobilya dahil) işaretsizdir. Başkasının mobilyası konum tarifine
   yarar. `mine` için benzer kayıt yoksa ve denetim reddetmediyse hazır seç. Adları `name_key` ile tekilleştir.
 
 ## Onay
@@ -81,7 +91,11 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   ilgili başlığa bir kez odaklan. Taramaları oda başlığında izle, yenilemede görünür odayı yerinde tut.
 - `POST /room-drafts/{id}/confirm` öncesinde veritabanına yazma. `room_setup.py` istemi ve kutuyu
   taslaktan alır. Mevcut odada `scan=true` iken hiçbir öneri seçmeden de tara. Yeni oda için mobilya gerekir.
-  Eşya kesitlerini fotoğraf veya kareden her yanda %12 payla al. Tarama açıksa özgün
+  Eşya kesitlerini fotoğraf veya kareden her yanda %12 payla al. Eklenen her mobilya için, ikinci mobilya ayarı
+  kapalı olsa da, önerinin karesini EXIF yönü uygulanmış, uzun kenarı en çok 1280 px (büyütmeden), kutusuz JPEG 90
+  olarak `MEDIA_DIR/anchors/` altına ayrı dosyada kaydet ve ölçekli kutuyu `anchors.bbox` alanında sakla.
+  Kurala uymayan ikinci mobilyada veya odadaki başka bir mobilyayla `name_key` çakışmasında (`anchors.{i}.name`)
+  409 döndür. Tarama açıksa özgün
   dosyaları `observations/` altına kopyala. Video için tek `ObservationSource.video` gözlemi oluştur.
   Çekim zamanı ve kare oylaması normal video akışından gelir. Onay ve silme aynı taslağı aynı anda
   kullanamaz. Referanslar tek toplu gömme işi olarak ilk sıraya, tarama işleri arkasına gelecek biçimde

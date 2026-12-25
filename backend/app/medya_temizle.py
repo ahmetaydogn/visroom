@@ -15,7 +15,7 @@ from .config import get_settings
 from .db import SessionLocal
 from .drafts import cleanup_drafts
 from .media import resolve_media_path
-from .models import ACTIVE_STATUSES, ItemReference, Observation, Sighting
+from .models import ACTIVE_STATUSES, Anchor, ItemReference, Observation, Sighting
 
 log = logging.getLogger(__name__)
 
@@ -61,7 +61,7 @@ def _is_missing(raw_path: str | None, media_dir: str | Path) -> bool:
     except (OSError, RuntimeError, ValueError):
         return False
     if (not path.is_relative_to(root) or path.is_relative_to(root / "references")
-            or path.is_relative_to(root / "setup")):
+            or path.is_relative_to(root / "anchors") or path.is_relative_to(root / "setup")):
         return False
     try:
         path.stat()
@@ -77,6 +77,7 @@ def _clean_expired(
 ) -> None:
     """Aynı dosyayı kullanan bütün kayıtları silme işleminden önce değerlendir."""
     references = (Path(media_dir) / "references").resolve()
+    anchors = (Path(media_dir) / "anchors").resolve()
     setup = Path(media_dir).resolve() / "setup"
     protected: set[Path] = set()
     candidates: dict[Path, list[Observation | Sighting]] = defaultdict(list)
@@ -88,7 +89,7 @@ def _clean_expired(
             if row is not None and _is_missing(raw_path, media_dir):
                 missing.append(row)
             return
-        if path.is_relative_to(references) or path.is_relative_to(setup):
+        if path.is_relative_to(references) or path.is_relative_to(anchors) or path.is_relative_to(setup):
             return
         if row is None:
             protected.add(path)
@@ -96,6 +97,8 @@ def _clean_expired(
             candidates[path].append(row)
 
     for raw_path in session.scalars(select(ItemReference.image_path)):
+        collect(raw_path)
+    for raw_path in session.scalars(select(Anchor.image_path).where(Anchor.image_path.is_not(None))):
         collect(raw_path)
 
     active: set[int] = set()
@@ -178,7 +181,7 @@ def _clean_orphans(
     # Yolun tamamı yerine dosya adı karşılaştırılır: kayıtlar konteynerdeki /data/media yolunu taşır, komut başka bir
     # MEDIA_DIR ile çalışırsa bütün kanıtlar sahipsiz görünürdü. Adlar uuid içerdiği için çakışmaz.
     known = set()
-    for column in (Observation.image_path, Sighting.evidence_path, ItemReference.image_path):
+    for column in (Observation.image_path, Sighting.evidence_path, ItemReference.image_path, Anchor.image_path):
         for raw_path in session.scalars(select(column).where(column.is_not(None))):
             known.add(re.split(r"[\\/]", raw_path)[-1].casefold())
             if path := resolve_media_path(raw_path, media_dir):

@@ -301,6 +301,7 @@ class SystemStatusOut(BaseModel):
     vlm_reference_search_enabled: bool
     setup_check_enabled: bool
     setup_note_enabled: bool
+    twin_anchors_enabled: bool
     notebook_specialist_enabled: bool
     video_delete_raw_after_process: bool
     media_bytes: int

@@ -95,6 +95,17 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
 - Referanssız eşyanın son bilinen yeri başka bir odaysa yeni odaya ancak tespit güveni en az 0,50 ise yazılır
   (`MOVE_ROOM_CONFIDENCE`). Aynı odada veya ilk görülüşte eşik değişmez.
 
+- **Aynı türden iki mobilya:** `pipeline._resolve_twins` tespitten sonra, derinlikten önce `worker/twins.py` içindeki
+  `resolve_twins` işlevini çağırır. Aynı istemli tam iki çapa, `twin_anchors_active` ve ikisinde de okunabilen
+  `image_path` ile `bbox` gerekir. Yoksa istek yapılmaz ve grup eskisi gibi uyarıyla atlanır. Ana modele bütün kareler
+  zaman sırasıyla bir kez, ayrıca her kutu A ve B yer değiştirerek bir kez sorulur. Yalnızca iki cevap aynı mobilyayı
+  gösterirse kutu atanır. Aynı karede ayrı duran iki kutu aynı mobilyaya düşerse ikisi de atanmaz.
+  İki oda videosunda, 45 yatak kutusuyla ölçüldü: bu kural 131 kararın 114'ünü verdi, 108'i doğruydu. Referans karesi
+  yatağı iyi gösterdiğinde 98'de 97, yalnızca kenarını gösterdiğinde 16'da 11. **DINOv2 ile ayırmayı yeniden deneme**
+  (%50-65, çevresiyle birlikte de). Tek soru %90, Qwen %79 kaldı.
+- Hangi ikiz olduğu bilinmeyen kutu `_Frame.undecided` içindedir. İçindeki eşyayı öteki mobilyanın "yanında" veya
+  "altında" diye yazma (`_drop_near_undecided`).
+
 ## Video
 - `POST /observations/video` seçili odanın videosunu yerel diske kaydeder (varsayılan 100 MB).
   Seçenek A+ için `worker/video.py` FFmpeg ile saniyede 2 kare örnekler. İlk 60 adaydan netlik ve

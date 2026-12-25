@@ -17,6 +17,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   `SETUP_NOTE_ENABLED=false` varsayılandır. Açık onayla etkinleştirilip not yazılırsa veya videodaki konuşma seçilirse
   öneri onayından önce not metni, konuşmanın yazısı, küçültülmüş tam kareler ve yakın kesitler ana bulut hizmetine gider. Denetim açıksa bulunan
   kesitler eşya hizmetine gider.
+  `TWIN_ANCHORS_ENABLED=false` açıkken aynı türden iki mobilyası olan odanın taramasında mobilyaların saklanan kareleri ve taranan kareler küçültülmüş olarak ana bulut hizmetine gider.
   Eksik eşya taraması açıksa bulut VLM'e küçültülmüş tam görüntü
   ile eşya ve çapa istemleri de gönderilir. Referansla arama açıksa eşya türü, referans fotoğraflarından
   kesitler, küçültülmüş tam görüntü ve aday kesiti gönderilir. Yerel tespitte eşya bulunamazsa kaydedilen
@@ -87,7 +88,7 @@ elenen fikirler ve sessizce bozulan kurallar orada yazar.
 | --- | --- |
 | `main.py`, `schemas.py`, `ui_reads.py`, `removal.py`, `models.py`, `db.py`, `alembic/`, `jobs.py` | `docs/api.md` |
 | `textmatch.py`, `whereabouts.py`, `llm.py`, `media.py`, `medya_temizle.py`, `observation_books.py` | `docs/api.md` |
-| `spatial.py`, `reference_files.py`, `worker/pipeline.py`, `worker/vision.py`, `worker/matching.py` | `docs/gorus.md` |
+| `spatial.py`, `reference_files.py`, `worker/pipeline.py`, `worker/vision.py`, `worker/matching.py`, `worker/twins.py` | `docs/gorus.md` |
 | `worker/video.py`, `worker/speech.py`, `degerlendir*.py`, `kesfet.py` | `docs/gorus.md` |
 | `worker/vlm.py`, `cloud_ai.py`, `book_candidates.py`, bulut ayarları | `docs/bulut.md` |
 | `worker/discovery.py`, `worker/notes.py`, `drafts.py`, `room_setup.py`, `kinds.py`, `web/assets/setup.js` | `docs/kurulum.md` |
@@ -111,7 +112,7 @@ Her işte geçerli olanlar:
 - **Arayüz:** Derleme, CDN, satır içi betik ve `innerHTML` yok. Sunucu metnini `textContent` ile yaz.
 
 ## Komutlar
-GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **2203 passed**.
+GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **2239 passed**.
 Arayüz testlerini proje kökünde `node --test backend/tests/web.test.mjs` ile de çalıştırabilirsin.
 Node bulunmazsa pytest yalnızca bu adımı atlar.
 

@@ -32,6 +32,7 @@ from ..spatial import (
 from ..textmatch import book_prompt, match_spine_titles, prompt_list
 from ..whereabouts import latest_rooms
 from .matching import assign_greedy, compatible_item_costs, cosine_distance, stack_matches_room
+from .twins import resolve_twins
 from .video import (
     confirmed_items, consolidate_video_sightings, extract_keyframes, keyframe_options, read_creation_time, sharpness_score,
     video_twins,
@@ -342,6 +343,8 @@ class _Frame:
     sightings: list[Sighting] = field(default_factory=list)
     uncertain: list[tuple[Sighting, Box, str]] = field(default_factory=list)
     book_boxes: list[tuple[Box, float]] = field(default_factory=list)
+    twin_ids: dict[int, int] = field(default_factory=dict)  # tespit sırası -> aynı istemli iki çapadan hangisi
+    undecided: list[Box] = field(default_factory=list)  # hangi ikiz olduğu bilinmeyen mobilya kutuları
 
     @classmethod
     def prepare(cls, image: Image.Image, max_side: int) -> _Frame:
@@ -456,6 +459,25 @@ def _supplement(v: Vision, frames: list[_Frame], catalog: _Catalog) -> None:
         log.warning("H2+ takviyesi başarısız oldu, taban tespitlerle devam ediliyor (%s)", exc)
 
 
+def _resolve_twins(frames: list[_Frame], catalog: _Catalog, s: Settings) -> None:
+    """Aynı istemli iki mobilyayı saklanan karelerinden ayırt et. İkiz yoksa hiçbir istek yapılmaz."""
+    if any(len(group) == 2 for group in catalog.anchors_by_prompt.values()):
+        decisions = resolve_twins([(f.work_img, f.dets) for f in frames], catalog.anchors_by_prompt, s)
+        for frame, ids in zip(frames, decisions, strict=True):
+            frame.twin_ids = ids
+
+
+def _drop_near_undecided(frame: _Frame) -> None:
+    """Belirsiz yatağın üstündeki eşyayı öteki yatağın "yanında" diye yazma. Konumu belirsiz kalır, kaydedilmez."""
+    for sg in frame.sightings if frame.undecided else ():
+        if sg.bbox is None or sg.relation is None or sg.relation in (Relation.on, Relation.inside):
+            continue
+        box = scale_box(Box(*sg.bbox), 1.0 / frame.to_orig)
+        x, y = (box.x1 + box.x2) / 2, (box.y1 + box.y2) / 2
+        if any(b.x1 <= x <= b.x2 and b.y1 <= y <= b.y2 for b in frame.undecided):
+            sg.relation = sg.anchor_id = None
+
+
 def _embed_boxes(v: Vision, image: Image.Image, boxes: dict[int, Box], to_orig: float) -> dict[int, list[float]]:
     """Kutuları orijinal görüntüden kırpıp tek çağrıda göm. Görüntü dışında kalan boş kutuları atla."""
     crops = {i: crop(image, scale_box(box, to_orig)) for i, box in boxes.items()}
@@ -505,7 +527,13 @@ def _match_frame(v: Vision, frame: _Frame, catalog: _Catalog, obs: Observation, 
                 boxes[main] = with_depth(merged, depth)
                 used.update(taken)
             pairs = {group[0].id: main}
+        elif any(a.embedding is None for a in group) and any(i in frame.twin_ids for i in cand):
+            pairs = {}
+            for i in cand:  # güveni yüksek olan önce
+                if i in frame.twin_ids:
+                    pairs.setdefault(frame.twin_ids[i], i)
         elif any(a.embedding is None for a in group):
+            frame.undecided.extend(boxes[i] for i in cand)
             log.warning(
                 "gözlem %s: %s çapaları aynı istemi (%s) paylaşıyor ve görünümleriyle ayırt edilemiyor, atlandı",
                 obs.id, ", ".join(a.name for a in group), prompt,
@@ -519,6 +547,8 @@ def _match_frame(v: Vision, frame: _Frame, catalog: _Catalog, obs: Observation, 
             anchor_boxes[anchor_id] = boxes[det_idx]
             anchor_conf[anchor_id] = dets[det_idx].conf
             used.add(det_idx)
+        if len(group) > 1 and frame.twin_ids:
+            frame.undecided.extend(boxes[i] for i in cand if i not in frame.twin_ids)
     anchor_by_id = catalog.anchor_by_id
 
     # 1b) Destek zinciri: masanın üstündeki her şey (klavye, kitap, eşyalar) masanın destek bölgesine eklenir.
@@ -791,6 +821,7 @@ def _process_photo(session, obs: Observation, created: list[str] | None = None) 
     v.unload_detector()
     if s.specialists_enabled:
         _supplement(v, [frame], catalog)
+    _resolve_twins([frame], catalog, s)
     dets = frame.dets
     log.warning(
         "gözlem %s: %d tespit: %s", obs.id, len(dets),
@@ -821,6 +852,7 @@ def _process_photo(session, obs: Observation, created: list[str] | None = None) 
                 _find_frame_missing_items(frame, obs, catalog)
             if lines:
                 obs.book_candidates = clean_book_candidates(lines, catalog.seen_at)
+    _drop_near_undecided(frame)
     # Konumu bulunamayan tespitler kaydedilmez: "son görüldü" bilgisini "konumu belirsiz" ile ezerlerdi.
     # (CLAUDE.md: yanlış konum, hiç konum olmamasından kötü; belirsiz kayıt da önceki doğru konumu gölgeler.)
     sightings = frame.sightings
@@ -949,6 +981,7 @@ def _process_video(
         v.unload_detector()
         if s.specialists_enabled:
             _supplement(v, frames, catalog)
+        _resolve_twins(frames, catalog, s)
 
         for frame in frames:
             if frame.dets:
@@ -967,6 +1000,8 @@ def _process_video(
             _video_vlm(frames, obs, catalog)
     # VLM'in sonradan eklediği kutusuz tespitler de kendi karelerini korur.
     source_frames = {id(sg): frame for frame in frames for sg in frame.sightings}
+    for frame in frames:
+        _drop_near_undecided(frame)
     per_frame = [frame.sightings for frame in frames]
     located = consolidate_video_sightings(per_frame)
     twins = video_twins(located, per_frame, catalog.item_prompts, {it.id for it in catalog.books})

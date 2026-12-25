@@ -115,9 +115,9 @@ Elle bildirimde, sesli notta, eşya ve yığın eklerken yalnızca eşyanın şi
 
 1. `#/odalar/kur` ekranında odanın adını yazıp 1–3 fotoğraf veya bir video seç ya da sürükleyip bırak. Mevcut oda için **Fotoğraf veya videodan ekle** seçeneğini kullan. Fotoğrafı biraz geriden çek. Video çekerken odayı yavaşça gez, mobilyalar bütün görünsün. Varsayılan ayarlarla ilk 30 saniye işlenir. Güncel süre ve boyut sınırlarını burada ve **Tara** ekranında görebilirsin.
 2. **Önerileri bul** ile yerel YOLOE çalışır. Videoda en net ve birbirinden farklı kareler otomatik seçilir. İşleyici seçilen karelerin tümünde öneri arar. Varsayılan ayarlarda kurulum yereldir. Öneri denetimini açtıysan her önerinin kesiti **onaydan önce** bulut hizmetine gider. `#/odalar/kur/{taslak}` adresini yenileyerek devam edebilirsin. **İptal et** taslağı ve geçici dosyalarını siler.
-3. İlk önerinin bulunduğu görüntü açılır. Videoda yalnızca öneri içeren karelerin sekmeleri görünür. Camgöbeği kutular mobilyaları, yeşil kutular eşyaları gösterir. Numaraya dokunup ilgili satıra git. Kitaplığın raf sayısını girebilirsin. Yeni oda için en az bir mobilya seç. Her türden bir mobilya ekleyebilirsin. Aynı sandalye iki karede görünürse bir kez sayılır.
+3. İlk önerinin bulunduğu görüntü açılır. Videoda yalnızca öneri içeren karelerin sekmeleri görünür. Camgöbeği kutular mobilyaları, yeşil kutular eşyaları gösterir. Numaraya dokunup ilgili satıra git. Kitaplığın raf sayısını girebilirsin. Yeni oda için en az bir mobilya seç. Not kullanmadığında her türden bir mobilya önerilir. Aynı sandalye iki karede görünürse bir kez sayılır.
 4. Kayıtlı bir eşyayla ortak tespit kelimesi varsa ilk benzer eşya referans hedefi olarak gelir. **Kesiti kontrol et, doğru eşyayı seç ve satırı işaretle.** Aynı eşyaya birden çok kesit ekleyebilirsin. Ayrı bir eşya için **Yeni eşya olarak ekle** seçeneğini seçip adını yaz. Sayfayı yenilediğinde seçimlerin korunur.
-5. **Odan böyle görünecek** çizimini ve düğmedeki sayıları kontrol et. **Kurduktan sonra bu videoyu tara** seçiliyse onaydan sonra aynı video tek taramada işlenir. Fotoğraflarda **Kurduktan sonra bu fotoğrafları tara** her fotoğraf için ayrı tarama başlatır. Bu aşamada etkin görsel sağlayıcının gizlilik ayarları geçerlidir. Taramayı kapatırsan medya dosyalarından yalnızca seçtiğin eşyaların referans kesitleri saklanır.
+5. **Odan böyle görünecek** çizimini ve düğmedeki sayıları kontrol et. **Kurduktan sonra bu videoyu tara** seçiliyse onaydan sonra aynı video tek taramada işlenir. Fotoğraflarda **Kurduktan sonra bu fotoğrafları tara** her fotoğraf için ayrı tarama başlatır. Bu aşamada etkin görsel sağlayıcının gizlilik ayarları geçerlidir. Taramayı kapatırsan medya dosyalarından yalnızca seçtiğin mobilyaların kareleri ve eşyaların referans kesitleri saklanır.
 6. Ana ekran kurduğun odanın başlığına gider. Süren taramaları başlığın yanında izleyebilirsin. Her tarama bittiğinde çizim yenilenir ve o anda baktığın oda yerinde kalır.
 
 #### Fotoğraf veya videoya not ekleme
@@ -309,6 +309,8 @@ python -m app.referans_tekille
 
 `0006_status_at` göçü, son durum değişikliğinin zamanını tutan `observations.status_at` sütununu ekler. Eski kayıtlarda ilk durum değişikliğine kadar süre hesabında `created_at` kullanılır.
 
+`0007_anchor_photo` göçü, kurulumda onaylanan mobilyaların karesini ve ölçekli kutusunu saklamak için `anchors.image_path` ve `anchors.bbox` sütunlarını ekler. Eski kayıtlarda bu iki alan boş kalır.
+
 Geçerli sürümü `docker compose exec api alembic current` ile kontrol edebilirsiniz. Bağlantı adresi uygulamanın `DATABASE_URL` ayarından gelir. `backend/alembic.ini` içindeki `sqlalchemy.url` boş kalır.
 
 Yeni şema değişikliklerinde modelleri güncelledikten sonra bir göç taslağı oluşturun. Çalışan konteynerler kodu salt okunur bağladığı için komut `backend/` klasörünü ayrı bir yola yazılabilir bağlar:
@@ -330,6 +332,7 @@ Uygulamadan önce `backend/alembic/versions/` altındaki dosyanın her iki yön�
 | Ayrıca `VLM_REFERENCE_SEARCH_ENABLED=true` | Eşyanın türü, referans fotoğraflarından en çok dört kesit, küçültülmüş tam oda fotoğrafı veya video karesi ve doğrulama için aday eşyanın kesiti gönderilir. Yerel dedektör referansta kutu bulamadıysa kesit referans fotoğrafının tamamını kapsar. |
 | Ayrıca `SETUP_CHECK_ENABLED=true` | Oda kurarken önerileri onaylamadan önce her önerinin türü ve fotoğraf veya video karesinden alınan kırmızı kutulu kesiti gönderilir. |
 | Ayrıca `SETUP_NOTE_ENABLED=true` | Yalnızca not yazıldığında veya videodaki konuşma seçildiğinde, onaydan önce not metni, konuşmanın yazısı, küçültülmüş tam kareler ve yakın kesitler ana bulut hizmetine gönderilir. Denetim açıksa bulunan kesitler eşya hizmetine gider. |
+| Ayrıca `TWIN_ANCHORS_ENABLED=true` | Aynı türden iki mobilyası olan odanın taramasında mobilyaların saklanan kareleri ve taranan kareler küçültülmüş olarak ana bulut hizmetine gönderilir. |
 
 **Ses kaydı ve video dosyası yerelde kalır.** VLM için görüntü kabul eden bir model seçin. Dış sunucularda HTTPS zorunludur. `CLOUD_API_KEY` ve `OPENROUTER_API_KEY` değerlerini yalnızca `.env` içinde tutun. OpenRouter örneğini [`.env.example`](.env.example) dosyasında bulabilirsiniz. Değişiklikleri `docker compose up -d api worker` ile uygulayın.
 
@@ -422,7 +425,7 @@ docker compose exec api python -m app.medya_temizle --days 30
 docker compose exec api python -m app.medya_temizle --orphans --dry-run   # hiçbir kayda bağlı olmayan dosyalar
 ```
 
-Komut yalnızca `MEDIA_DIR` içindeki dosyaları temizler. Referanslar, `references/` dizini, kuyruktaki dosyalar ve her eşyanın son bilinen konumuna ait kanıt yaşı ne olursa olsun korunur. Aynı dosyayı kullanan tek bir korumalı kayıt bile silmeyi engeller. Gözlem ve konum geçmişi saklandığı için en sık görülen yerlerin sayıları değişmez.
+Komut yalnızca `MEDIA_DIR` içindeki dosyaları temizler. Referanslar, `references/` dizini, mobilya kareleri, kuyruktaki dosyalar ve her eşyanın son bilinen konumuna ait kanıt yaşı ne olursa olsun korunur. Aynı dosyayı kullanan tek bir korumalı kayıt bile silmeyi engeller. Gözlem ve konum geçmişi saklandığı için en sık görülen yerlerin sayıları değişmez.
 
 Süresi dolmuş bir kaydın dosyası diskte zaten yoksa komut yalnızca kayıttaki kırık yolu boşaltır. `--orphans`, yarıda kesilen işlerden `voice/` ve `evidence/` altında kalan, hiçbir kaydın kullanmadığı ve bir saatten eski dosyaları da siler. `--days` olmadan da çalışır.
 
@@ -502,7 +505,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2203 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2239 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### Oda kurma önerilerinin denetimi
 
@@ -716,4 +719,5 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev A21** — Videodaki konuşmayı yerelde yazıya dökme ve her nesneyi söylendiği andaki karelerde bulma.
 - [x] **Görev A22** — Odasız konum cümlesini `room_required` ile reddetme ve yığın konumlarını tek gözlemde toplama.
 - [x] **Görev A23** — Kurulum, istem değişikliği ve kutu tamamlamada referans fotoğraflarını tek işte toplu gömme.
+- [x] **Görev A24** — Aynı türden ikinci mobilyayı ekleme ve taramada ayırt etme.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

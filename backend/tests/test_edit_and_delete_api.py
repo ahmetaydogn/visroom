@@ -416,3 +416,31 @@ def test_cross_site_writes_are_rejected(client, catalog, db_session, headers):
     for resource in ("rooms", "anchors", "items", "stacks", "observations"):
         assert client.delete(f"/{resource}/1?cascade=true", headers=headers).status_code == 403
     assert _snapshot(db_session, catalog) == before
+
+
+def test_deleting_anchor_or_room_removes_only_unshared_anchor_photos(client, db_session, tmp_path):
+    anchors_dir = Path(get_settings().media_dir) / "anchors"
+    anchors_dir.mkdir(parents=True)
+    own, room_photo, shared = [anchors_dir / f"a{i}.jpg" for i in range(3)]
+    for path in (own, room_photo, shared):
+        path.write_bytes(b"jpeg")
+    outside = tmp_path / "disari.jpg"
+    outside.write_bytes(b"jpeg")
+
+    db_session.add_all([Room(id=1, name="oda"), Room(id=2, name="salon")])
+    db_session.flush()
+    db_session.add_all([
+        Anchor(id=1, room_id=1, name="yatak", detector_prompt="bed", image_path=str(own), bbox=[1, 2, 3, 4]),
+        Anchor(id=2, room_id=1, name="masa", detector_prompt="desk", image_path=str(room_photo)),
+        Anchor(id=3, room_id=1, name="koltuk", detector_prompt="sofa", image_path=str(shared)),
+        Anchor(id=4, room_id=2, name="koltuk", detector_prompt="sofa", image_path=str(shared)),
+        Anchor(id=5, room_id=2, name="sehpa", detector_prompt="stool", image_path=str(outside)),
+    ])
+    db_session.commit()
+
+    assert client.delete("/anchors/1").json() == {"deleted": 1}
+    assert not own.exists() and room_photo.exists() and shared.exists()
+    assert client.delete("/rooms/1?cascade=true").json() == {"deleted": 1}
+    assert not room_photo.exists() and shared.exists()
+    assert client.delete("/rooms/2?cascade=true").json() == {"deleted": 2}
+    assert not shared.exists() and outside.exists()

@@ -1,8 +1,9 @@
 """Kanıt karesi, referans önizlemesi ve medya sınırı. GPU ve sunucu gerektirmez."""
 
+import os
 import re
 from contextlib import nullcontext
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock
@@ -17,6 +18,7 @@ from sqlalchemy.exc import OperationalError
 from app import jobs, llm, main, media, models
 from app.config import get_settings
 from app.db import get_session
+from app.medya_temizle import cleanup_media
 from app.models import Anchor, Item, ItemReference, Observation, ObservationSource, Relation, Room, Sighting
 from app.spatial import Box
 from app.worker import pipeline
@@ -412,3 +414,37 @@ def test_web_evidence_uses_safe_dom(web):
     assert "result.evidences" in web("home")
     for screen in ("home", "scan", "item"):
         assert "sighting(ctx, row," in web(screen)
+
+
+def test_media_cleanup_preserves_anchor_photos(db_session, root):
+    now = datetime.now(timezone.utc)
+    old = now - timedelta(days=40)
+    for folder in ("anchors", "observations", "evidence"):
+        (root / folder).mkdir(exist_ok=True)
+    anchor_photo = root / "anchors" / "yatak.jpg"
+    shared_evidence = root / "evidence" / "paylasilan.jpg"
+    expired_photo = root / "observations" / "eski.jpg"
+    orphan_evidence = root / "evidence" / "sahipsiz.jpg"
+    for path in (anchor_photo, shared_evidence, expired_photo, orphan_evidence):
+        path.write_bytes(b"jpeg")
+        os.utime(path, (old.timestamp(), old.timestamp()))
+
+    room = Room(name="Oda")
+    db_session.add(room)
+    db_session.flush()
+    db_session.add_all([
+        Anchor(room_id=room.id, name="Yatağım", detector_prompt="bed", image_path=str(anchor_photo)),
+        Anchor(room_id=room.id, name="Masam", detector_prompt="desk", image_path=str(shared_evidence)),
+        Observation(room_id=room.id, source=ObservationSource.photo, status="done",
+                    image_path=str(expired_photo), created_at=old),
+        Observation(room_id=room.id, source=ObservationSource.photo, status="done",
+                    image_path=str(anchor_photo), created_at=old),
+    ])
+    db_session.commit()
+
+    report = cleanup_media(
+        db_session, media_dir=root, retention_days=7, now=now, clean_orphans=True, orphan_min_age_seconds=0,
+    )
+    assert report.files == 1 and report.orphan_files == 1
+    assert anchor_photo.exists() and shared_evidence.exists()
+    assert not expired_photo.exists() and not orphan_evidence.exists()

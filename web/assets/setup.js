@@ -297,7 +297,7 @@ export function selectionLabel({ room_id, anchors, items }) {
   return counts.length ? action + ": " + counts.join(", ") : action;
 }
 
-function choice(s, number, mark, saved, video) {
+function choice(s, number, mark, saved, video, twinAnchors = false) {
   const check = input("select-" + s.key, "", {
     type: "checkbox", checked: saved?.checked ?? (s.check !== "doubt" && s.selected), autocomplete: "off",
   });
@@ -329,7 +329,10 @@ function choice(s, number, mark, saved, video) {
     const kind = s.name === "TV ünitesi" ? s.name : s.name.toLocaleLowerCase("tr");
     const where = (s.seen_photo_index == null ? "Bu" : `${s.seen_photo_index + 1}.`) +
       (video ? " karede" : " fotoğrafta");
-    fields.append(hint(`${where} ${s.seen_count} ${kind} görünüyor. Şimdilik biri eklenebilir.`));
+    const rule = twinAnchors && s.category === "anchor"
+      ? "İkisini de eklemek için notunda veya konuşmanda ikisini de adıyla söyle."
+      : "Şimdilik biri eklenebilir.";
+    fields.append(hint(`${where} ${s.seen_count} ${kind} görünüyor. ${rule}`));
   }
   const row = el("div", "proposal-row " + s.category, el("label", "pick", check, image), fields);
   const setSelected = mark(s, number, row, check);
@@ -365,7 +368,8 @@ function review(ctx, draft, existing, cancel) {
   const order = s => (s.category === "item" ? 4 : 0) + (s.note ? 0 : 2) + Number(s.check === "doubt");
   draft = { ...draft, suggestions: [...draft.suggestions].sort((a, b) => order(a) - order(b)) };
   const { board, mark } = draft.suggestions.length ? photoBoard(draft, ctx.signal) : {};
-  const rows = draft.suggestions.map((s, i) => choice(s, i + 1, mark, saved?.choices?.[s.key], draft.video));
+  const rows = draft.suggestions.map((s, i) =>
+    choice(s, i + 1, mark, saved?.choices?.[s.key], draft.video, Boolean(ctx.status?.twin_anchors_enabled)));
   const list = el("div", "proposal-list");
   for (const category of ["anchor", "item"]) {
     const subset = rows.filter(row => row.category === category);
@@ -503,8 +507,13 @@ export async function setup(ctx) {
         summary.append(heard);
       }
       if (draft.note_failed) summary.append(hint("Notunu işleyemedim. Önerileri elle düzenleyebilirsin."));
-      if (draft.note_missing?.length) summary.append(hint(`Notunda geçen ama ekleyemediklerim: ${draft.note_missing.join(", ")}. ` +
-        "Görüntüde bulamamış olabilirim. Bir odaya aynı türden ikinci mobilyayı da şimdilik ekleyemiyorum."));
+      if (draft.note_missing?.length) {
+        const limit = ctx.status?.twin_anchors_enabled
+          ? "Aynı türden iki mobilya, biri senin biri başkasınınsa eklenebiliyor."
+          : "Bir odaya aynı türden ikinci mobilyayı da şimdilik ekleyemiyorum.";
+        summary.append(hint(
+          `Notunda geçen ama ekleyemediklerim: ${draft.note_missing.join(", ")}. Görüntüde bulamamış olabilirim. ${limit}`));
+      }
     }
     if (active(draft)) {
       step.textContent = draft.video && !draft.photos.length ? "2 / 3 · Videodan en net kareler seçiliyor…" :

@@ -16,6 +16,7 @@ from PIL import Image
 from app.config import get_settings
 from app.drafts import Draft, DraftFiles, Photo, Sentence, Suggestion
 from app.kinds import CHECK_LABELS
+from app.models import Anchor, Room
 from app.spatial import Box
 from app.worker import discovery, notes, video, vlm
 from app.worker.notes import Found, NoteObject, apply_objects, parse_objects, scaled_box, tight_region
@@ -40,7 +41,7 @@ def test_strict_objects_skip_invalid_rows_and_bound_requests():
     rows = [None, 5, {}, *(row | edit for edit in bad), row]
     assert parse_objects(json.dumps(rows)) == [WATCH]
     other = WATCH._replace(type="other", search=("child's shoe", "shoe-2", "a" * 40), name="a" * 60)
-    assert parse_objects(json.dumps([other._asdict()] * 13)) == [other] * 12
+    assert parse_objects(json.dumps([other._asdict()] * 25)) == [other] * 24
     assert not parse_objects("{}")
 
 
@@ -64,8 +65,10 @@ def test_tight_region_and_box_in_original_photo():
 
 
 def suggestion(kind, category="item", **fields):
-    return Suggestion(key=kind + "-1", category=category, type=kind, name=kind, detector_prompt=kind,
-                      photo_index=0, bbox=(100, 100, 200, 200), confidence=.8, selected=True, **fields)
+    return Suggestion(**{
+        "key": kind + "-1", "category": category, "type": kind, "name": kind, "detector_prompt": kind,
+        "photo_index": 0, "bbox": (100, 100, 200, 200), "confidence": .8, "selected": True, **fields,
+    })
 
 
 def hit(obj=WATCH, **fields):
@@ -170,7 +173,7 @@ def test_note_after_check_and_rename_uses_main_then_item_service(setup, monkeypa
                     '{"object":"kutu","correct":false}'])
 
     def respond(messages, **kwargs):
-        if kwargs["max_tokens"] == 900:
+        if kwargs["max_tokens"] == 2000:
             renamed.assert_called_once()
         budgets.append(vlm._budget.get())
         return next(answers)
@@ -185,7 +188,7 @@ def test_note_after_check_and_rename_uses_main_then_item_service(setup, monkeypa
     assert budgets[0] is not budgets[1] and all(b is budgets[1] for b in budgets[1:])
     calls = setup.chat.call_args_list
     assert [(c.kwargs["model"], c.kwargs["max_tokens"]) for c in calls] == [
-        ("eşya", 200), ("ana", 900), ("ana", 300), ("ana", 300), ("ana", 150), ("eşya", 200)]
+        ("eşya", 200), ("ana", 2000), ("ana", 300), ("ana", 300), ("ana", 150), ("eşya", 200)]
     assert all(c.kwargs["temperature"] == 0 and 0 < c.kwargs["timeout"] <= 60 for c in calls)
     _, parse, find, retry, tight, check = [c.args[0][0]["content"] for c in calls]
     labels = "; ".join(f"{k} = {v}" for k, v in CHECK_LABELS.items())
@@ -250,7 +253,7 @@ def test_one_failed_search_or_check_keeps_other_objects(setup):
 
     def respond(messages, **kwargs):
         prompt = str(messages[0]["content"])
-        if kwargs["max_tokens"] == 900:
+        if kwargs["max_tokens"] == 2000:
             return json.dumps([WATCH._asdict(), cup._asdict()])
         if kwargs["max_tokens"] == 200:
             raise httpx.ConnectTimeout("denetim yanıt vermedi")
@@ -302,7 +305,7 @@ def test_deadline_stops_retry(setup, monkeypatch):
     monkeypatch.setattr(vlm, "time", SimpleNamespace(monotonic=lambda: clock.now))
 
     def respond(messages, **kwargs):
-        if kwargs["max_tokens"] == 900:
+        if kwargs["max_tokens"] == 2000:
             clock.now = 45
             return PARSED
         clock.now = 61
@@ -315,7 +318,7 @@ def test_deadline_stops_retry(setup, monkeypatch):
 
 def test_cancel_stops_retry_and_does_not_restore_draft(setup):
     def respond(messages, **kwargs):
-        if kwargs["max_tokens"] == 900:
+        if kwargs["max_tokens"] == 2000:
             return PARSED
         setup.files.discard()
         return NO
@@ -399,7 +402,7 @@ def test_speech_uses_candidate_time_and_numbered_red_boxes_before_wider_retry(sp
     assert not draft.speech_failed and draft.note_missing == ["Saatim"]
     assert len(spoken.folders) == 2 and not any(p.exists() for p in spoken.folders)
     calls = spoken.chat.call_args_list
-    assert [c.kwargs["max_tokens"] for c in calls] == [1500, 300, 300]
+    assert [c.kwargs["max_tokens"] for c in calls] == [3500, 300, 300]
     parse, find, retry = [c.args[0][0]["content"] for c in calls]
     labels = "; ".join(f"{k} = {v}" for k, v in CHECK_LABELS.items())
     assert parse == notes.SPEECH_PARSE % ("1. Odam.\n2. Bu siyah saat.", labels)
@@ -418,7 +421,7 @@ def test_speech_shares_frame_and_saves_unmarked_jpeg_once(spoken):
     rows = [WATCH._replace(sentence=2)._asdict(), cup._asdict()]
 
     def reply(messages, **kwargs):
-        return {1500: json.dumps(rows), 300: VISIBLE.replace('"photo": 1', '"photo": 2'), 150: TIGHT}[kwargs["max_tokens"]]
+        return {3500: json.dumps(rows), 300: VISIBLE.replace('"photo": 1', '"photo": 2'), 150: TIGHT}[kwargs["max_tokens"]]
 
     spoken.chat.side_effect = reply
     draft = spoken.run()
@@ -442,10 +445,10 @@ def test_written_objects_take_priority_and_share_speech_budget(spoken):
     draft.note = "Saatlerim"
     spoken.files.save(draft)
     speech_rows = [WATCH._replace(name=name, sentence=2)._asdict() for name in ("Bir", "İki")]
-    spoken.chat.side_effect = [json.dumps([WATCH._asdict()] * 11), json.dumps(speech_rows), *([NO] * 24)]
+    spoken.chat.side_effect = [json.dumps([WATCH._replace(name=f"Saat {i:02}")._asdict() for i in range(23)]), json.dumps(speech_rows), *([NO] * 48)]
     draft = spoken.run()
-    assert draft.note_missing == ["Bir"] + ["Saatim"] * 11
-    assert spoken.chat.call_count == 26
+    assert draft.note_missing == ["Bir"] + [f"Saat {i:02}" for i in range(23)]
+    assert spoken.chat.call_count == 50
 
 
 @pytest.mark.parametrize("error", [None, RuntimeError("özel metin")])
@@ -512,3 +515,142 @@ def test_note_with_only_a_place_is_neither_missing_nor_failed(setup):
     draft = setup.run()
     assert not draft.note_failed and not draft.note_missing and not draft.suggestions
     assert setup.chat.call_count == 1
+
+
+def test_twin_beds_in_note_produce_two_suggestions_and_match_detector_box():
+    settings = get_settings()
+    settings.vlm_provider = "openai_compat"
+    settings.twin_anchors_enabled = True
+    old = suggestion("bed", "anchor", photo_index=0, bbox=(500, 100, 800, 400), seen_count=2)
+    mine_obj = WATCH._replace(name="Yatağım", type="bed", search=("bed",), furniture=True, owner="user")
+    other_obj = mine_obj._replace(name="Arkadaşımın yatağı", owner="other")
+
+    # Dedektörün tek kutusu IoU ile arkadaşın yatağını tutuyorsa ona verilir; kullanıcınınki ayrı öneri olur.
+    mine = hit(mine_obj, photo_index=0, bbox=(50, 100, 350, 400))
+    other = hit(other_obj, photo_index=0, bbox=(510, 110, 790, 390))
+    rows, missing = apply_objects([old], [other, mine])
+    assert rows == apply_objects([old], [mine, other])[0] and not missing
+    assert [(r.key, r.name, r.photo_index, r.bbox, r.selected, r.seen_count) for r in rows] == [
+        ("note-1", "Yatağım", 0, (50, 100, 350, 400), True, 1),
+        ("bed-1", "Arkadaşımın yatağı", 0, (500, 100, 800, 400), True, 1),
+    ]
+
+    # Farklı karede yalnızca kutu numarası tutuyorsa yine tutan nesneye verilir.
+    mine_f1 = mine._replace(photo_index=1)
+    other_f1 = other._replace(photo_index=1, boxes=(1,))
+    rows, missing = apply_objects([old], [mine_f1, other_f1])
+    assert not missing and [r.key for r in rows] == ["note-1", "bed-1"]
+    assert (rows[0].photo_index, rows[0].bbox) == (1, (50, 100, 350, 400))
+
+    # İkisinde de IoU veya kutu numarası tutmuyorsa kullanıcınınkine verilir, ikisi de kendi kare ve kutusunu korur.
+    rows, missing = apply_objects([old], [other_f1._replace(boxes=()), mine_f1])
+    assert not missing
+    assert [(r.key, r.name, r.photo_index, r.bbox) for r in rows] == [
+        ("bed-1", "Yatağım", 1, (50, 100, 350, 400)),
+        ("note-2", "Arkadaşımın yatağı", 1, (510, 110, 790, 390)),
+    ]
+
+    # Denetimin reddettiği ikinci mobilya yine önerilir ama seçili gelmez.
+    rows, missing = apply_objects([old], [mine, other._replace(check=(False, "koltuk"))])
+    assert not missing and (rows[1].check, rows[1].selected) == ("doubt", False)
+
+
+def test_twin_anchors_enforce_disabled_same_box_limit_photo_and_kind_rules():
+    settings = get_settings()
+    mine_obj = WATCH._replace(name="Yatağım", type="bed", search=("bed",), furniture=True, owner="user")
+    other_obj = mine_obj._replace(name="Arkadaşımın yatağı", owner="other")
+    third_obj = mine_obj._replace(name="Üçüncü yatak", owner="other")
+    mine = hit(mine_obj, photo_index=0, bbox=(50, 100, 350, 400))
+    other = hit(other_obj, photo_index=0, bbox=(500, 100, 800, 400))
+    third = hit(third_obj, photo_index=1, bbox=(100, 100, 400, 400))
+
+    # Kapalıyken ikinci yatak eksiklere gider.
+    settings.vlm_provider, settings.twin_anchors_enabled = "openai_compat", False
+    rows, missing = apply_objects([], [mine, other])
+    assert [r.name for r in rows] == ["Yatağım"] and missing == ["Arkadaşımın yatağı"]
+
+    settings.vlm_provider, settings.twin_anchors_enabled = "ollama", True
+    rows, missing = apply_objects([], [mine, other])
+    assert [r.name for r in rows] == ["Yatağım"] and missing == ["Arkadaşımın yatağı"]
+
+    # Açıkken aynı karede IoU >= SAME_OBJECT_IOU olan iki nesne tek mobilyadır.
+    settings.vlm_provider, settings.twin_anchors_enabled = "openai_compat", True
+    overlapping = hit(other_obj, photo_index=0, bbox=(60, 110, 340, 390))
+    rows, missing = apply_objects([], [mine, overlapping])
+    assert [r.name for r in rows] == ["Yatağım"] and missing == ["Arkadaşımın yatağı"]
+
+    # Aynı sahibin ikinci yatağı aynı yatak sayılır, eksik diye de yazılmaz.
+    rows, missing = apply_objects([], [mine, other, third])
+    assert [r.name for r in rows] == ["Yatağım", "Arkadaşımın yatağı"] and not missing
+    masa = hit(mine_obj._replace(name="Yatak", owner="unknown"), photo_index=2, bbox=(100, 100, 400, 400), check=(True, "yatak"))
+    rows, missing = apply_objects([], [masa, mine._replace(check=(True, "yatak")), other])
+    assert [r.name for r in rows] == ["Yatağım", "Arkadaşımın yatağı"] and not missing
+    # Kullanıcınınki yanlış yerde bulunduysa aynı türün onaylanan sözü kullanılır.
+    rows, _ = apply_objects([], [mine._replace(check=(False, "su şişesi")), masa, other])
+    assert [(r.name, r.photo_index) for r in rows] == [("Yatak", 2), ("Arkadaşımın yatağı", 0)]
+
+    # Kayıtlı yatak fotoğrafsızsa ikincisi eklenemez; fotoğraflıysa yalnızca bir tane daha eklenir.
+    assert apply_objects([], [mine], (("bed", False),)) == ([], ["Yatağım"])
+    rows, missing = apply_objects([], [mine, other], (("bed", True),))
+    assert [r.name for r in rows] == ["Yatağım"] and missing == ["Arkadaşımın yatağı"]
+
+    # Kitaplık ve TV ünitesinde ikinci öneri açılmaz.
+    for kind, search in (("shelf", "bookshelf"), ("tvstand", "tv stand")):
+        first = hit(mine_obj._replace(name="Bir", type=kind, search=(search,)), photo_index=0, bbox=(10, 10, 200, 200))
+        second = hit(other_obj._replace(name="İki", type=kind, search=(search,)), photo_index=0, bbox=(400, 10, 600, 200))
+        rows, missing = apply_objects([], [first, second])
+        assert [r.name for r in rows] == ["Bir"] and missing == ["İki"]
+
+
+def test_discover_room_uses_existing_anchor_photo_only_for_notes(setup, db_session):
+    setup.s.twin_anchors_enabled = True
+    room = Room(name="Yurt")
+    db_session.add(room)
+    db_session.flush()
+    bed = Anchor(room_id=room.id, name="Yatağım", detector_prompt="bed", image_path=None)
+    db_session.add(bed)
+    db_session.commit()
+
+    setup.detections.append(Detection("bed", Box(100, 100, 400, 400), .9))
+    other = WATCH._replace(name="Arkadaşımın yatağı", type="bed", search=("bed",), furniture=True, owner="other")
+    photo = setup.files.load().photos[0]
+
+    # Kayıtlı yatağın fotoğrafı yokken nottaki ikinci yatak eksiklere gider.
+    setup.files.save(Draft(room_id=room.id, room_name=room.name, photos=[photo], note="Arkadaşımın yatağı"))
+    setup.chat.side_effect = [json.dumps([other._asdict()]), VISIBLE, TIGHT]
+    draft = setup.run()
+    assert not draft.suggestions and draft.note_missing == ["Arkadaşımın yatağı"]
+
+    # Kayıtlı yatağın fotoğrafı varken notsuz kurulumda önerilmez, notlu kurulumda ayrı öneri olur.
+    bed.image_path = "anchors/yatak.jpg"
+    db_session.commit()
+    setup.files.save(Draft(room_id=room.id, room_name=room.name, photos=[photo]))
+    assert not setup.run().suggestions
+
+    setup.files.save(Draft(room_id=room.id, room_name=room.name, photos=[photo], note="Arkadaşımın yatağı"))
+    setup.chat.side_effect = [json.dumps([other._asdict()]), VISIBLE, TIGHT]
+    draft = setup.run()
+    assert not draft.note_missing and [s.name for s in draft.suggestions] == ["Arkadaşımın yatağı"]
+
+
+def test_repeated_mentions_are_one_object_and_use_first_confirmed_moment(spoken):
+    """"Masam" iki kez söylenince iki masa önerilmişti ve arkadaşın masasına yer kalmamıştı."""
+    spoken.s.setup_check_enabled = True
+    rows = [WATCH._replace(name=name, sentence=n)._asdict() for name, n in (("Saatim", 1), ("saatim ", 2))]
+    checks = iter(['{"object":"şişe","correct":false}', '{"object":"saat","correct":true}'])
+
+    def respond(messages, **kwargs):
+        tokens = kwargs["max_tokens"]
+        return json.dumps(rows) if tokens == 3500 else next(checks) if tokens == 200 else VISIBLE if tokens == 300 else TIGHT
+
+    spoken.chat.side_effect = respond
+    draft = spoken.run()
+    row, = [s for s in draft.suggestions if s.note]
+    assert (row.name, row.check, row.selected) == ("Saatim", "ok", True) and not draft.note_missing
+    assert [c.kwargs["max_tokens"] for c in spoken.chat.call_args_list].count(300) == 2
+
+
+def test_same_name_with_different_kind_stays_separate():
+    bed = WATCH._replace(type="bed", name="Eski")
+    assert notes.group_mentions([bed, WATCH, bed._replace(name="ESKİ"), WATCH._replace(name="Kol saatim")]) == [
+        [bed, bed._replace(name="ESKİ")], [WATCH], [WATCH._replace(name="Kol saatim")]]

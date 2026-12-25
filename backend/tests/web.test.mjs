@@ -373,12 +373,12 @@ test("Oda taslağı adresi ve yerel fotoğraf yolları sıkı denetlenir", () =>
     assert.equal(setupRoute("#/odalar/kur" + bad), null);
   }
   for (const suffix of ["/photos/0", "/photos/2", "/photos/3", "/photos/9", "/photos/10", "/photos/19",
-    "/photos/20", "/photos/21", "/suggestions/tvstand-1/image"]) {
+    "/photos/20", "/photos/33", "/suggestions/tvstand-1/image"]) {
     assert.equal(imageAllowed(base + suffix), true);
     assert.equal(imageAllowed("/" + base + suffix), false);
     assert.equal(imageAllowed(base + suffix + "?x"), false);
   }
-  for (const suffix of ["/photos/22", "/photos/100", "/photos/00", "/photos/-1", "/photos/../0", "/suggestions/../image",
+  for (const suffix of ["/photos/34", "/photos/100", "/photos/00", "/photos/-1", "/photos/../0", "/suggestions/../image",
     "/suggestions/book-4/image"]) {
     assert.equal(imageAllowed(base + suffix), false);
   }
@@ -705,8 +705,8 @@ test("Notlu öneriler grup başında görünür, genel eşya çizimi ve eksikler
   assert.match(rows[2].textContent, /Notunda başkasının olduğunu yazdın\./);
   assert.match(rows[3].textContent, /Notunda eklenmesini istemedin\./);
   assert.equal(objectDrawing("other", "ışık").textContent, "I");
-  assert.ok(imageAllowed(base + "/suggestions/note-12/image"));
-  assert.ok(!imageAllowed(base + "/suggestions/note-13/image"));
+  assert.ok(imageAllowed(base + "/suggestions/note-24/image"));
+  assert.ok(!imageAllowed(base + "/suggestions/note-25/image"));
 });
 
 test("Onayda yalnız seçilen anahtarlar, adlar ve kitaplık rafı gönderilir", () => {
@@ -1673,4 +1673,51 @@ test("Birleştirme aynı türü üste alır, sonucu açıklar ve kalan eşyaya g
   await form.onsubmit({ preventDefault() {} });
   assert.deepEqual([sent, went], [[["/items/15/merge", { into: 77 }]], ["#/esya/77"]]);
   assert.equal(mergeForm({}, source, [{ item: source }, catalogRow(5, "Dune", "book")]), null);
+});
+
+test("İkinci mobilya ayarı açıkken eksikler ve çoklu mobilya ipucu güncellenir, kapalıyken eski metin kalır", async t => {
+  const Element = stubDom(t);
+  const controller = new AbortController();
+  const old = { history: globalThis.history, ResizeObserver: globalThis.ResizeObserver };
+  globalThis.history = { replaceState() {} };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  t.after(() => {
+    controller.abort();
+    for (const [key, value] of Object.entries(old)) {
+      if (value === undefined) delete globalThis[key];
+      else globalThis[key] = value;
+    }
+  });
+  const id = "f".repeat(32);
+  const base = "/room-drafts/" + id;
+  const draft = {
+    id, status: "done", room_name: "Yurt odası", note: "Üç yatak var", note_missing: ["Üçüncü yatak"],
+    photos: [{ width: 500, height: 500, preview_url: base + "/photos/0" }],
+    suggestions: [
+      { category: "anchor", type: "bed", name: "Yatak", detector_prompt: "bed", seen_count: 2,
+        similar_items: [], selected: true, key: "bed-1", bbox: [50, 50, 250, 250], photo_index: 0,
+        image_url: base + "/suggestions/bed-1/image" },
+      { category: "item", type: "cup", name: "Bardak", detector_prompt: "cup", seen_count: 2,
+        similar_items: [], selected: true, key: "cup-1", bbox: [280, 50, 350, 150], photo_index: 0,
+        image_url: base + "/suggestions/cup-1/image" },
+    ],
+  };
+
+  for (const status of [undefined, { twin_anchors_enabled: false }]) {
+    const page = new Element("main");
+    await setup({ id: { draftId: id }, page, title: new Element("h1"), signal: controller.signal, status,
+      api: async () => draft, privacy: () => new Element("p") });
+    assert.ok(page.textContent.includes(
+      "Görüntüde bulamamış olabilirim. Bir odaya aynı türden ikinci mobilyayı da şimdilik ekleyemiyorum."));
+    assert.ok(page.textContent.includes("Bu fotoğrafta 2 yatak görünüyor. Şimdilik biri eklenebilir."));
+  }
+
+  const page = new Element("main");
+  await setup({ id: { draftId: id }, page, title: new Element("h1"), signal: controller.signal,
+    status: { twin_anchors_enabled: true }, api: async () => draft, privacy: () => new Element("p") });
+  assert.ok(page.textContent.includes(
+    "Görüntüde bulamamış olabilirim. Aynı türden iki mobilya, biri senin biri başkasınınsa eklenebiliyor."));
+  assert.ok(page.textContent.includes(
+    "Bu fotoğrafta 2 yatak görünüyor. İkisini de eklemek için notunda veya konuşmanda ikisini de adıyla söyle."));
+  assert.ok(page.textContent.includes("Bu fotoğrafta 2 bardak görünüyor. Şimdilik biri eklenebilir."));
 });

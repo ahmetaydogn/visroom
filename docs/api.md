@@ -49,8 +49,8 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   `POST /items/{id}/merge` gövdesi `{"into": id}`: referans, konum, yığın üyeliği ve ad hedefe geçer, kaynak silinir.
   Ortak gözlemde güveni yüksek konum kalır. Süren taramada 409, kitap ile kitap olmayan eşyada 422 döner.
   Kitaplar ve konum geçmişi kalır, `stack_id` boşalır. `IntegrityError` durumunda geri al ve 409 döndür.
-  Tek konum ve referans silme dahil dosyaları commit sonrası ortak yardımcıyla kaldır. `resolve_media_path`
-  ile doğrula, paylaşılan dosyaları koru. Referans fotoğrafını yalnızca kendi kaydı silindiğinde kaldır.
+  Tek konum, çapa, oda ve referans silme dahil dosyaları commit sonrası ortak yardımcıyla kaldır. `resolve_media_path`
+  ile doğrula, `Anchor.image_path` dahil paylaşılan dosyaları koru. Referans fotoğrafını yalnızca kendi kaydı silindiğinde kaldır.
 - `GET /observations/{id}/books` adayları güncel çapa adıyla verir. Kayıtlı ad ve takma adlarla
   `spine_key` üzerinden tam eşleşenleri gösterme. `books.js` emin olunanları seçili sunar.
   Aynı yola POST ile 1–200 farklı anahtar ve düzenlenmiş ad gönderilir. `observation_books.py`
@@ -71,6 +71,7 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   boş kalabilen JSON sütunlarıdır. Adaylar yalnızca gerektiğinde yüklenir.
   `0006_status_at` göçü saat dilimli `observations.status_at` sütununu ekler. Eski satırlar `NULL` kalır,
   süre hesabında bu satırların `created_at` değeri kullanılır.
+  `0007_anchor_photo` göçü boş kalabilen `anchors.image_path` ve `anchors.bbox` JSON sütunlarını ekler.
 - `backend/app/jobs.py`: iki RQ kuyruğu. Worker kuyrukları `voice visroom` sırasıyla dinler ve sıra önceliktir:
   kullanıcının beklediği ses işleri fotoğraf, video ve referans işlerinden önce alınır. Süren iş bölünmez.
   `rq` her işi ayrı süreçte (fork) çalıştırır: `pipeline._vision` dahil modeller işler arasında bellekte kalmaz,
@@ -122,5 +123,6 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
 - `VIDEO_DELETE_RAW_AFTER_PROCESS=false` varsayılandır. Açılırsa worker yalnızca `done` kaydı
   başarıyla tamamlandıktan sonra ham videoyu siler. Temizlik hatası durumu ve kanıtları değiştirmez.
 - `app.medya_temizle` elle çalıştırılır. `--days` verilmezse `MEDIA_RETENTION_DAYS` kullanılır (0 kapalı).
-  Yolları `resolve_media_path` ile denetle. Referansları, kuyruktaki dosyaları, her eşyanın son bilinen
-  konum kanıtını ve bunlarla paylaşılan dosyaları koru. Satırları silmeden yalnızca dosya yollarını boşalt.
+  Yolları `resolve_media_path` ile denetle. Referansları, mobilya karelerini (`anchors/` ve `Anchor.image_path`),
+  kuyruktaki dosyaları, her eşyanın son bilinen konum kanıtını ve bunlarla paylaşılan dosyaları koru.
+  Satırları silmeden yalnızca dosya yollarını boşalt.

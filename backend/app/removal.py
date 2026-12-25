@@ -41,7 +41,7 @@ def _remove_unused_files(db: Session, media: _Media, media_dir: str) -> None:
             return
 
         # Aynı dosyaya farklı yazılan yollar ve bağlantılar da işaret edebilir.
-        columns = (Sighting.evidence_path, Observation.image_path, ItemReference.image_path)
+        columns = (Sighting.evidence_path, Observation.image_path, ItemReference.image_path, Anchor.image_path)
         remaining = union_all(*(select(col).where(col.is_not(None)) for col in columns))
         for raw in db.scalars(remaining):
             candidates.discard(resolve_media_path(raw, media_dir))
@@ -126,7 +126,7 @@ def delete_room(db: Session, room_id: int, cascade: bool, media_dir: str) -> dic
         if cascade:
             _delete_sightings(db, media, sightings)
             media.paths.update(db.scalars(delete(Observation).where(observations).returning(Observation.image_path)))
-            db.execute(delete(Anchor).where(anchors))
+            media.paths.update(db.scalars(delete(Anchor).where(anchors).returning(Anchor.image_path)))
         else:
             _check_dependents(db, anchors=anchors, observations=observations, sightings=sightings)
         db.execute(delete(Room).where(Room.id == room_id))
@@ -142,7 +142,7 @@ def delete_anchor(db: Session, anchor_id: int, cascade: bool, media_dir: str) ->
             _delete_sightings(db, media, sightings)
         else:
             _check_dependents(db, sightings=sightings)
-        db.execute(delete(Anchor).where(Anchor.id == anchor_id))
+        media.paths.update(db.scalars(delete(Anchor).where(Anchor.id == anchor_id).returning(Anchor.image_path)))
     return {"deleted": anchor_id}
 
 

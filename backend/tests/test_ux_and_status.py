@@ -441,7 +441,7 @@ def test_deleting_wrong_sighting_restores_previous_place(home, client, db_sessio
     assert last_seen(db_session, home.item.id) is None
 
 
-@pytest.mark.parametrize("owner", ["sighting", "observation", "reference"])
+@pytest.mark.parametrize("owner", ["sighting", "observation", "reference", "anchor"])
 @pytest.mark.parametrize("spelling", ["same", "different"])
 def test_shared_evidence_file_is_kept(home, client, db_session, media_file, owner, spelling):
     path = media_file()
@@ -450,6 +450,8 @@ def test_shared_evidence_file_is_kept(home, client, db_session, media_file, owne
         _add(db_session, home, raw)
     elif owner == "observation":
         db_session.add(Observation(room_id=home.room.id, source=ObservationSource.photo, image_path=raw))
+    elif owner == "anchor":
+        db_session.add(Anchor(room_id=home.room.id, name="yatak", detector_prompt="bed", image_path=raw))
     else:
         db_session.add(ItemReference(item_id=home.item.id, image_path=raw))
     db_session.commit()
@@ -545,7 +547,7 @@ def test_status_counts_and_defaults(home, client, db_session, redis_up):
         "video_max_seconds": 30,
         "llm_provider": "ollama", "vlm_provider": "ollama", "vlm_enabled": True, "vlm_missing_items_enabled": False,
         "vlm_reference_search_enabled": False, "item_vlm_enabled": False, "setup_check_enabled": False,
-        "setup_note_enabled": False,
+        "setup_note_enabled": False, "twin_anchors_enabled": False,
         "notebook_specialist_enabled": False, "video_delete_raw_after_process": False, "media_bytes": 0,
     }
     redis_up.close.assert_called_once_with()
@@ -568,7 +570,7 @@ def test_reference_search_status(client, redis_down, monkeypatch, provider, enab
 @pytest.mark.parametrize("provider, enabled, active", [
     ("ollama", True, False), ("openai_compat", False, False), ("openai_compat", True, True),
 ])
-@pytest.mark.parametrize("flag", ["setup_check_enabled", "setup_note_enabled"])
+@pytest.mark.parametrize("flag", ["setup_check_enabled", "setup_note_enabled", "twin_anchors_enabled"])
 def test_setup_status(client, redis_down, monkeypatch, provider, enabled, active, flag):
     monkeypatch.setenv(flag.upper(), str(enabled))
     monkeypatch.setenv("VLM_PROVIDER", provider)
