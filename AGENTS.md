@@ -94,6 +94,7 @@ elenen fikirler ve sessizce bozulan kurallar orada yazar.
 | `worker/vlm.py`, `cloud_ai.py`, `book_candidates.py`, bulut ayarları | `docs/bulut.md` |
 | `worker/discovery.py`, `worker/notes.py`, `drafts.py`, `room_setup.py`, `kinds.py`, `web/assets/setup.js` | `docs/kurulum.md` |
 | `web/` altındaki diğer dosyalar | `docs/arayuz.md` |
+| `README.md` (kısa tanıtım), ölçüm sonuçları, görev listesi | `docs/ayrintilar.md` |
 
 Python dosyaları `backend/app/` altındadır. API (`main.py`) dosyayı kaydeder ve işi Redis kuyruğuna koyar,
 tek GPU worker (`worker/`) sırayla işler, sonuçlar PostgreSQL'e yazılır, `web/` derlemesiz ES modülleriyle gösterir.
