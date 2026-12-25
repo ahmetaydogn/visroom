@@ -477,14 +477,14 @@ def _keep_frames(files: DraftFiles, draft: Draft, frames: list[Frame], suggestio
         rollback.pop_all()
 
 
-def process_note(files: DraftFiles, draft: Draft, anchors, items, check_crop, key_times) -> None:
+def process_note(files: DraftFiles, draft: Draft, anchors, items, check_crop, key_times, speech_frames) -> None:
     """Bütün istekler bitmeden önerileri değiştirme. Hata yanıtı ve not günlüğe girmesin."""
     if not get_settings().setup_note_active:
         draft.note_failed = True
         return
     active = (files.directory / "draft.json").is_file
     try:
-        with ExitStack() as resources, vlm.vlm_budget(60), vlm.VlmPool(6) as pool:
+        with vlm.vlm_budget(60), vlm.VlmPool(6) as pool:
             objects = _parse_sources(draft, active)
             if not objects:
                 if draft.note:
@@ -504,11 +504,7 @@ def process_note(files: DraftFiles, draft: Draft, anchors, items, check_crop, ke
             images = _photos(photos, draft.suggestions) if any(not obj.sentence for obj in candidates) else []
             timed = []
             if any(obj.sentence for obj in candidates):
-                settings = get_settings()
-                duration = settings.video_max_candidates / settings.video_sample_fps
-                paths = resources.enter_context(video.sample_frames(
-                    files.file(draft.video), SPEECH_FPS, math.ceil(duration * SPEECH_FPS)))
-                timed = _speech_frames(paths, photos, key_times)
+                timed = _speech_frames(speech_frames, photos, key_times)
             image_lock = Lock()
             pending = [(group[0], pool.submit(_locate_mentions, group, draft, timed, photos, images,
                                               active, image_lock, check_crop))

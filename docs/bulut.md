@@ -112,7 +112,7 @@ Konuşmalı 108 MB'lık bir oda videosu, 10 bilinen eşya, sakin saat tarifesi, 
 | Düzen | Ücret | Süre | Doğru eşya |
 | --- | --- | --- | --- |
 | Tamamen yerel (konuşma ve kurulum denetimi yok) | 0 | 98 sn | 7/10 |
-| Hibrit (ikinci mobilya açık) | 31 kuruş, 93 bin token | 159 sn | 9/10 |
+| Hibrit (ikinci mobilya açık) | 31 kuruş, 93 bin token | 159 sn, video tek kez açılınca 118 sn | 9/10 |
 | Yalnızca DeepSeek (yerel model ve Qwen yok) | 60 kuruş ölçüldü, konuşma ve sesle ~85 | 44 sn, konuşma hariç | 10/10 |
 
 - Hibrit dört denemede 25-35 kuruş arasında kaldı. Önbelleğe düşen istem oranı ücreti değiştirir.

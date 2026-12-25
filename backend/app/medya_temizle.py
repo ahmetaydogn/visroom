@@ -177,6 +177,9 @@ def _clean_orphans(
         except OSError:
             log.warning("Medya klasörü taranamadı: %s", folder, exc_info=True)
             report.errors += 1
+    # Taranmayan videonun hazır kareleri yalnızca bir kopyadır, tarama gerekirse videodan yeniden çıkarır.
+    files += [path for path in sorted((Path(media_dir).resolve() / "observations").glob("*.frames"))
+              if resolve_media_path(str(path), media_dir) == path]
 
     # Yolun tamamı yerine dosya adı karşılaştırılır: kayıtlar konteynerdeki /data/media yolunu taşır, komut başka bir
     # MEDIA_DIR ile çalışırsa bütün kanıtlar sahipsiz görünürdü. Adlar uuid içerdiği için çakışmaz.

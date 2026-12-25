@@ -1,6 +1,7 @@
 """Yerel video hattı. FFmpeg, GPU, Redis ve Ollama gerektirmez."""
 
 from contextlib import nullcontext
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -520,3 +521,92 @@ def test_video_web_controls(web):
     assert "scans_only=true" in scan and "poll(" in scan and "poll(" in detail
     assert "`/observations/${ctx.id}`" in detail and 'ctx.api(path + "/sightings")' in detail
     assert "obs.stalled" in scan and "Yarıda kalmış" in scan
+
+
+def test_sample_frames_decodes_once_for_every_rate(monkeypatch, tmp_path):
+    path = tmp_path / "oda.mp4"
+    path.touch()
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        first, second = Path(cmd[10]), Path(cmd[17])
+        assert cmd == [
+            "ffmpeg", "-nostdin", "-i", str(path),
+            "-vf", "fps=2.0", "-frames:v", "60", "-q:v", "2", str(first),
+            "-vf", "fps=4", "-frames:v", "120", "-q:v", "2", str(second),
+        ]
+        for dest, count in ((first, 2), (second, 3)):
+            for i in range(count):
+                Image.new("L", (8, 8), i).save(dest.with_name(f"frame_{i + 1:04d}.jpg"))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(video.subprocess, "run", run)
+    with video.sample_frames(path, (2.0, 60), (4, 120)) as (keys, speech):
+        assert [len(keys), len(speech)] == [2, 3] and keys[0].parent != speech[0].parent
+        images = video.extract_keyframes(path, fps=2.0, min_diff=0, paths=keys)
+        assert [image.info["video_frame"] for image in images] == keys
+        assert [image.info["video_time"] for image in images] == [0, .5]
+    assert len(calls) == 1 and not keys[0].parent.exists()
+
+
+OPTIONS = {"fps": 2.0, "max_candidates": 60, "max_frames": 10, "min_diff": .08, "min_sharpness_ratio": .35}
+
+
+def _stored(tmp_path, options=OPTIONS):
+    frames = []
+    for color in ("red", "blue"):
+        stream = BytesIO()
+        Image.new("RGB", (64, 48), color).save(stream, "JPEG")
+        frames.append(stream.getvalue())
+    video.save_keyframes(tmp_path / "oda.frames", frames, options)
+    return frames
+
+
+def test_stored_keyframes_are_exact_and_used_once(tmp_path):
+    frames = _stored(tmp_path)
+    images = video.take_keyframes(tmp_path / "oda.mp4", dict(OPTIONS))
+    for image, data in zip(images, frames, strict=True):
+        with Image.open(BytesIO(data)) as original:
+            assert image.tobytes() == original.convert("RGB").tobytes()
+    assert not (tmp_path / "oda.frames").exists()
+    assert video.take_keyframes(tmp_path / "oda.mp4", OPTIONS) is None
+
+
+@pytest.mark.parametrize("change", [{"fps": 1.0}, {"max_frames": 12}, {"min_diff": .1}])
+def test_stored_keyframes_are_dropped_when_settings_change(tmp_path, change):
+    _stored(tmp_path)
+    assert video.take_keyframes(tmp_path / "oda.mp4", OPTIONS | change) is None
+    assert not (tmp_path / "oda.frames").exists()
+
+
+@pytest.mark.parametrize("broken", ["archive", "image", "empty"])
+def test_broken_stored_keyframes_fall_back_to_video(tmp_path, caplog, broken):
+    if broken == "archive":
+        (tmp_path / "oda.frames").write_bytes(b"bozuk")
+    else:
+        video.save_keyframes(tmp_path / "oda.frames", [b"bozuk"] if broken == "image" else [], OPTIONS)
+    assert video.take_keyframes(tmp_path / "oda.mp4", OPTIONS) is None
+    assert not (tmp_path / "oda.frames").exists()
+    assert ("okunamadı" in caplog.text) == (broken != "empty") and str(tmp_path) not in caplog.text
+
+
+def test_job_timeout_is_not_swallowed_while_reading_stored_keyframes(tmp_path, monkeypatch):
+    _stored(tmp_path)
+    monkeypatch.setattr(video, "open_image", Mock(side_effect=video.JobTimeoutException("süre")))
+    with pytest.raises(video.JobTimeoutException):
+        video.take_keyframes(tmp_path / "oda.mp4", OPTIONS)
+    assert not (tmp_path / "oda.frames").exists()
+
+
+def test_scan_opens_video_only_without_stored_keyframes(tmp_path, monkeypatch):
+    settings = Settings()
+    _stored(tmp_path, video.keyframe_options(settings))
+    decoded = [Image.new("RGB", (8, 8))]
+    extract = Mock(return_value=decoded)
+    monkeypatch.setattr(pipeline, "extract_keyframes", extract)
+    obs = SimpleNamespace(image_path=str(tmp_path / "oda.mp4"))
+    assert [image.size for image in pipeline._extract_frames(obs, settings)] == [(64, 48)] * 2
+    extract.assert_not_called()
+    assert pipeline._extract_frames(obs, settings) is decoded
+    extract.assert_called_once_with(obs.image_path, **video.keyframe_options(settings))

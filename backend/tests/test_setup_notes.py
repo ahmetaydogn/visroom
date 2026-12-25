@@ -375,14 +375,16 @@ def spoken(setup, monkeypatch):
     monkeypatch.setattr(discovery, "transcribe_sentences", setup.transcribe)
 
     def run(cmd, **kwargs):
-        fps = cmd[cmd.index("-vf") + 1]
-        count = int(cmd[cmd.index("-frames:v") + 1])
-        assert (fps, count) in [("fps=2", 10), ("fps=4", 20)]
-        dest = Path(cmd[-1])
-        setup.folders.append(dest.parent)
-        for i in range(count):
-            color = "blue" if count == 20 and i == 10 else "white"
-            Image.new("RGB", (400, 320), color).save(dest.with_name(f"frame_{i+1:04d}.jpg"))
+        # Video tek kez açılır. Konuşma kareleri yalnızca konuşma kullanılacaksa çıkarılır.
+        outputs = [cmd[i:i + 7] for i in range(4, len(cmd), 7)]
+        speaking = setup.files.load().use_speech and setup.s.setup_note_active
+        assert [(out[1], int(out[3])) for out in outputs] == [("fps=2", 10), ("fps=4", 20)][:1 + speaking]
+        setup.folders.append(Path(cmd[-1]).parent.parent)
+        for out in outputs:
+            count = int(out[3])
+            for i in range(count):
+                color = "blue" if count == 20 and i == 10 else "white"
+                Image.new("RGB", (400, 320), color).save(Path(out[-1]).with_name(f"frame_{i+1:04d}.jpg"))
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(video.subprocess, "run", run)
@@ -400,7 +402,7 @@ def test_speech_uses_candidate_time_and_numbered_red_boxes_before_wider_retry(sp
     spoken.chat.side_effect = [spoken.parsed, NO, NO]
     draft = spoken.run()
     assert not draft.speech_failed and draft.note_missing == ["Saatim"]
-    assert len(spoken.folders) == 2 and not any(p.exists() for p in spoken.folders)
+    assert len(spoken.folders) == 1 and not spoken.folders[0].exists()
     calls = spoken.chat.call_args_list
     assert [c.kwargs["max_tokens"] for c in calls] == [3500, 300, 300]
     parse, find, retry = [c.args[0][0]["content"] for c in calls]

@@ -8,17 +8,20 @@ import subprocess
 import tempfile
 from collections import defaultdict
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
+from zipfile import ZipFile
 
 import numpy as np
 from PIL import Image
 
 from ..config import Settings
+from ..media import frames_file
 from ..models import Relation, Sighting
 from ..spatial import SAME_OBJECT_IOU, Box, box_iou
-from .vision import open_image
+from .vision import JobTimeoutException, open_image
 
 log = logging.getLogger("visroom.worker.video")
 
@@ -112,18 +115,21 @@ def keyframe_options(settings: Settings, *, limit: int | None = None) -> dict[st
 
 def extract_keyframes(
     video_path: str | Path, *, fps: float = 2.0, max_candidates: int = 60, max_frames: int = 10,
-    min_diff: float = 0.08, min_sharpness_ratio: float = 0.35, stream: bool = False,
+    min_diff: float = 0.08, min_sharpness_ratio: float = 0.35, stream: bool = False, paths: list[Path] | None = None,
 ) -> list[Image.Image] | Iterator[Image.Image]:
-    """Taramaya tüm RGB kareleri, kurulum için stream=True ile birer tam boy kare ver."""
-    frames = _iter_keyframes(video_path, fps, max_candidates, max_frames, min_diff, min_sharpness_ratio)
+    """Taramaya tüm RGB kareleri, kurulum için stream=True ile birer tam boy kare ver.
+    Adaylar `sample_frames` ile önceden çıkarıldıysa `paths` olarak verilir, video yeniden çözülmez."""
+    samples = sample_frames(video_path, (fps, max_candidates)) if paths is None else nullcontext([paths])
+    frames = _iter_keyframes(samples, fps, max_frames, min_diff, min_sharpness_ratio)
     return frames if stream else list(frames)
 
 
 def _iter_keyframes(
-    video_path: str | Path, fps: float, max_candidates: int, max_frames: int, min_diff: float, min_sharpness_ratio: float,
+    samples: AbstractContextManager[list[list[Path]]], fps: float, max_frames: int, min_diff: float,
+    min_sharpness_ratio: float,
 ) -> Iterator[Image.Image]:
     """Adayları küçük kopyalarla puanla. Yalnızca seçilenleri istendikçe tam boy aç."""
-    with sample_frames(video_path, fps, max_candidates) as paths:
+    with samples as (paths,):
         selected = select_keyframes(
             [_thumbnail(path) for path in paths],
             max_frames=max_frames, min_diff=min_diff, min_sharpness_ratio=min_sharpness_ratio,
@@ -131,31 +137,69 @@ def _iter_keyframes(
         for i in selected:
             frame = open_image(paths[i])
             frame.info["video_time"] = i / fps  # Seçilenler arasındaki sıra, aday sırasından farklıdır.
+            frame.info["video_frame"] = paths[i]
             yield frame
 
 
+def save_keyframes(target: Path, frames: list[bytes], options: dict[str, float | int]) -> None:
+    """Seçilen karelerin özgün JPEG baytlarını, onları seçen ayarlarla birlikte sakla."""
+    with ZipFile(target, "x") as archive:
+        archive.writestr("options.json", json.dumps(options))
+        for i, data in enumerate(frames):
+            archive.writestr(f"{i:03}.jpg", data)
+
+
+def take_keyframes(video_path: str | Path, options: dict[str, float | int]) -> list[Image.Image] | None:
+    """Kurulumda seçilen kareleri bir kez kullan ve sil. Ayarlar değiştiyse veya dosya okunamıyorsa None döner,
+    çağıran videoyu yeniden çözer."""
+    path = frames_file(Path(video_path))
+    try:
+        with ZipFile(path) as archive:
+            if json.loads(archive.read("options.json")) != options:
+                return None
+            names = sorted(name for name in archive.namelist() if name.endswith(".jpg"))
+            return [open_image(BytesIO(archive.read(name))) for name in names] or None
+    except FileNotFoundError:
+        return None
+    except JobTimeoutException:
+        raise
+    except Exception as exc:  # Bozuk dosya taramayı düşürmesin, özgün video duruyor.
+        log.warning("Saklanan video kareleri okunamadı (%s)", type(exc).__name__)
+        return None
+    finally:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            log.warning("Saklanan video kareleri silinemedi", exc_info=True)
+
+
 @contextmanager
-def sample_frames(video_path: str | Path, fps: float, max_candidates: int) -> Iterator[list[Path]]:
-    """Geçici JPEG'leri yalnızca kareleri kullanan işlem boyunca tut."""
+def sample_frames(video_path: str | Path, *rates: tuple[float, int]) -> Iterator[list[list[Path]]]:
+    """Videoyu bir kez çöz, istenen her (saniyedeki kare, en çok kare) çifti için ayrı JPEG listesi ver.
+    Geçici dosyaları yalnızca kareleri kullanan işlem boyunca tut."""
     if not Path(video_path).is_file():
         raise FileNotFoundError(video_path)
     with tempfile.TemporaryDirectory() as directory:
-        tmp = Path(directory)
+        folders, outputs = [], []
+        for i, (fps, count) in enumerate(rates):
+            folder = Path(directory, str(i))
+            folder.mkdir()
+            folders.append(folder)
+            outputs += ["-vf", f"fps={fps}", "-frames:v", str(count), "-q:v", "2", str(folder / "frame_%04d.jpg")]
         try:
             result = subprocess.run(
-                ["ffmpeg", "-nostdin", "-i", str(video_path), "-vf", f"fps={fps}", "-frames:v",
-                 str(max_candidates), "-q:v", "2", str(tmp / "frame_%04d.jpg")],
+                ["ffmpeg", "-nostdin", "-i", str(video_path), *outputs],
                 capture_output=True, check=False, timeout=FFMPEG_TIMEOUT,
             )
         except subprocess.TimeoutExpired as exc:
             log.warning("FFmpeg %d sn içinde bitmedi: %s", FFMPEG_TIMEOUT, stderr_summary(exc))
             raise RuntimeError("video kareleri zaman aşımı nedeniyle çıkarılamadı") from None
-        paths = sorted(tmp.glob("frame_*.jpg"))
-        if result.returncode != 0 or not paths:
+        samples = [sorted(folder.glob("frame_*.jpg")) for folder in folders]
+        if result.returncode != 0 or not all(samples):
             log.warning("FFmpeg kare üretemedi (kod %s): %s", result.returncode, stderr_summary(result))
         if result.returncode != 0:
             raise RuntimeError("video kareleri çıkarılamadı")
-        yield paths
+        yield samples
 
 
 def _thumbnail(path: Path) -> Image.Image:

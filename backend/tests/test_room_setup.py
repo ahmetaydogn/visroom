@@ -11,6 +11,7 @@ from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
+from zipfile import ZipFile
 
 import pytest
 from PIL import Image
@@ -286,7 +287,7 @@ def test_video_draft_all_frames_then_one_original_video(api, monkeypatch, config
 
     api.vision.detect.side_effect = detect
     discovery.discover_room(files.id)
-    extract.assert_called_once_with(raw, stream=True, fps=2.5, max_candidates=45, max_frames=count,
+    extract.assert_called_once_with(raw, stream=True, paths=None, fps=2.5, max_candidates=45, max_frames=count,
                                     min_diff=.11, min_sharpness_ratio=.7)
     api.lock.assert_called_once()
     assert seen == [(800, 600)] * count
@@ -1229,3 +1230,62 @@ def test_twin_anchor_confirmation_limits_and_name_conflict(api):
         "room_id": other_room.id, "anchors": [{"key": "note-1", "name": "Yeni yatak"}], "scan": False,
     })
     assert added.status_code == 200 and len(added.json()["anchor_ids"]) == 1
+
+
+@pytest.fixture
+def filmed(api, monkeypatch):
+    """FFmpeg'i taklit eder. Kurulum özgün kareleri videonun yanında saklar."""
+    originals = []
+
+    def run(cmd, **kwargs):
+        for i, color in enumerate(("black", "white")):
+            dest = Path(cmd[-1]).with_name(f"frame_{i:04d}.jpg")
+            Image.new("RGB", (800, 600), color).save(dest, quality=97)
+            originals.append(dest.read_bytes())
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(video.subprocess, "run", Mock(side_effect=run))
+    draft = upload_video(api)
+    discovery.discover_room(draft["id"])
+    files = drafts.DraftFiles(api.root, draft["id"])
+    assert files.load().status == "done"
+    return SimpleNamespace(files=files, originals=originals, path="/room-drafts/" + files.id,
+                           body=request_body())
+
+
+def test_scan_reuses_original_setup_frames_without_decoding_again(api, filmed):
+    stored, = filmed.files.directory.glob("*.frames")
+    assert stored.stem == Path(filmed.files.load().video).stem
+    assert api.client.post(filmed.path + "/confirm", json=filmed.body).status_code == 200
+    raw = Path(api.db.scalar(select(Observation.image_path)))
+    kept, = (api.root / "observations").glob("*.frames")
+    assert kept.stem == raw.stem and not filmed.files.directory.exists()
+    with ZipFile(kept) as archive:
+        assert [archive.read(n) for n in archive.namelist() if n.endswith(".jpg")] == filmed.originals
+    images = pipeline._extract_frames(SimpleNamespace(image_path=str(raw)), get_settings())
+    assert len(images) == 2 and video.subprocess.run.call_count == 1
+    assert raw.exists() and not kept.exists()
+
+
+def test_setup_frames_are_removed_on_cancel_skip_and_rollback(api, filmed):
+    api.queue.enqueue_many.side_effect = api.queue.enqueue.side_effect = RedisError("kapalı")
+    assert api.client.post(filmed.path + "/confirm", json=filmed.body).status_code == 503
+    assert not list((api.root / "observations").iterdir()) and list(filmed.files.directory.glob("*.frames"))
+    api.queue.enqueue_many.side_effect = api.queue.enqueue.side_effect = None
+    assert api.client.delete(filmed.path).status_code == 200
+    assert not list(api.root.rglob("*.frames"))
+
+
+def test_setup_frames_are_removed_with_room_and_orphan_cleanup(api, filmed):
+    assert api.client.post(filmed.path + "/confirm", json=filmed.body).status_code == 200
+    kept, = (api.root / "observations").glob("*.frames")
+    copy = kept.with_name("d" * 32 + ".frames")
+    copy.write_bytes(kept.read_bytes())
+    api.db.scalar(select(Observation)).status = "failed"
+    api.db.commit()
+    assert api.client.delete("/rooms/1?cascade=true").status_code == 200
+    assert not kept.exists() and copy.exists()
+    clean = dict(media_dir=api.root, clean_orphans=True)
+    assert cleanup_media(api.db, **clean).orphan_files == 0 and copy.exists()
+    later = datetime.now(timezone.utc) + timedelta(hours=2)
+    assert cleanup_media(api.db, now=later, **clean).orphan_files == 1 and not copy.exists()

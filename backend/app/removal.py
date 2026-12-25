@@ -12,7 +12,7 @@ from sqlalchemy import ColumnElement, delete, func, select, union_all, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from .media import resolve_media_path
+from .media import frames_file, resolve_media_path
 from .models import (
     ACTIVE_STATUSES, Anchor, Item, ItemReference, Observation, Room, Sighting, Stack, StackMember, is_stalled,
 )
@@ -57,6 +57,7 @@ def _remove_unused_files(db: Session, media: _Media, media_dir: str) -> None:
             continue
         try:
             path.unlink(missing_ok=True)
+            frames_file(path).unlink(missing_ok=True)  # Taranmadan silinen videonun hazır kareleri
         except OSError as e:
             log.warning("silinen kaydın dosyası kaldırılamadı (%s)", type(e).__name__)
 

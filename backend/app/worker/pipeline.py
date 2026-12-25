@@ -35,7 +35,7 @@ from .matching import assign_greedy, compatible_item_costs, cosine_distance, sta
 from .twins import resolve_twins
 from .video import (
     confirmed_items, consolidate_video_sightings, extract_keyframes, keyframe_options, read_creation_time, sharpness_score,
-    video_twins,
+    take_keyframes, video_twins,
 )
 from .vision import (
     TV_STAND_PROMPTS, Detection, JobTimeoutException, Vision, crop, find_tv_stand, open_image, resize_for_inference,
@@ -951,7 +951,8 @@ def _video_vlm(frames: list[_Frame], obs: Observation, catalog: _Catalog) -> Non
 
 
 def _extract_frames(obs: Observation, s: Settings) -> list[Image.Image]:
-    images = extract_keyframes(obs.image_path, **keyframe_options(s))
+    options = keyframe_options(s)
+    images = take_keyframes(obs.image_path, options) or extract_keyframes(obs.image_path, **options)
     if not images:
         raise RuntimeError("videodan okunabilir kare çıkarılamadı")
     return images

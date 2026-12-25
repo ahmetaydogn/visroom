@@ -20,13 +20,13 @@ from ..kesfet import dedupe_room_anchors
 from ..kinds import (
     ANCHOR_KINDS, CHECK_LABELS, CHECK_SELECTS, DEFAULT_MIN_CONFIDENCE, ITEM_KINDS, Kind, anchor_entries, renamed_kind,
 )
-from ..media import mask_local_paths, open_media_image
+from ..media import frames_file, mask_local_paths, open_media_image
 from ..models import Anchor, Item, ItemReference
 from ..spatial import SAME_OBJECT_IOU, Box, is_edge_clipped
 from ..textmatch import prompt_list
-from .notes import process_note
+from .notes import SPEECH_FPS, process_note
 from .speech import transcribe_sentences
-from .video import extract_keyframes, keyframe_options
+from .video import extract_keyframes, keyframe_options, sample_frames, save_keyframes
 from .vision import (
     TV_STAND_PROMPTS, Detection, JobTimeoutException, Vision, detect_furniture, find_tv_stand, resize_for_inference,
     scale_box, with_tv_stand, without_headboards, without_rug_beds,
@@ -174,11 +174,14 @@ def detect_photo(vision: Vision, path: Path) -> PhotoDetections:
         return PhotoDetections(image.width, image.height, detections)
 
 
-def _save_video_frames(files: DraftFiles, draft: Draft) -> tuple[Draft, dict[float, int]]:
+def _save_video_frames(
+    files: DraftFiles, draft: Draft, paths: list[Path] | None = None,
+) -> tuple[Draft, dict[float, int]]:
     """Karelerin hepsi hazır olana kadar taslakta hiçbirini yayımlama."""
     options = keyframe_options(get_settings(), limit=MAX_VIDEO_FRAMES)
-    frames = extract_keyframes(files.file(draft.video), stream=True, **options)
-    photos = []
+    source = files.file(draft.video)
+    frames = extract_keyframes(source, stream=True, paths=paths, **options)
+    photos, originals = [], []
     key_times = {}
     with ExitStack() as rollback, ExitStack() as resources:
         if isinstance(frames, Generator):
@@ -187,9 +190,17 @@ def _save_video_frames(files: DraftFiles, draft: Draft) -> tuple[Draft, dict[flo
             with closing(frame):
                 if "video_time" in frame.info:
                     key_times[frame.info["video_time"]] = len(photos)
+                if "video_frame" in frame.info:  # Geçici dosya, sonraki kare istenince silinebilir.
+                    originals.append(frame.info["video_frame"].read_bytes())
                 photos.append(files.save_frame(frame, rollback))
         if not photos:
             raise RuntimeError("Videodan okunabilir kare çıkarılamadı.")
+        if len(originals) == len(photos):
+            # Taslaktaki kopyalar yeniden sıkıştırılmıştır. Tarama özgün baytları görmeli, sonuç değişmemeli.
+            files.file("draft.json")  # İptal edilen taslak için dosya oluşturma.
+            target = frames_file(source)
+            rollback.callback(target.unlink, missing_ok=True)
+            save_keyframes(target, originals, options)
         updated = draft.model_copy(update={"photos": photos})
         files.save(updated, update=True)
         rollback.pop_all()
@@ -282,42 +293,50 @@ def discover_room(draft_id: str) -> None:
     except FileNotFoundError:
         return  # Sırada beklerken iptal edildi.
     try:
-        key_times = {}
-        if draft.video:
-            draft, key_times = _save_video_frames(files, draft)
-            if draft.use_speech:
+        with ExitStack() as resources:
+            key_times, speech_frames = {}, []
+            if draft.video:
                 settings = get_settings()
-                try:
-                    if settings.setup_note_active:
-                        duration = settings.video_max_candidates / settings.video_sample_fps
-                        draft.speech = transcribe_sentences(files.file(draft.video), duration)
-                    else:
+                paths = None
+                if draft.use_speech and settings.setup_note_active:
+                    # 4K videoyu çözmek ~14 sn sürüyor. Öneri ve konuşma karelerini tek çözmede çıkar.
+                    duration = settings.video_max_candidates / settings.video_sample_fps
+                    paths, speech_frames = resources.enter_context(sample_frames(
+                        files.file(draft.video), (settings.video_sample_fps, settings.video_max_candidates),
+                        (SPEECH_FPS, math.ceil(duration * SPEECH_FPS)),
+                    ))
+                draft, key_times = _save_video_frames(files, draft, paths)
+                if draft.use_speech:
+                    try:
+                        if settings.setup_note_active:
+                            draft.speech = transcribe_sentences(files.file(draft.video), duration)
+                        else:
+                            draft.speech_failed = True
+                    except JobTimeoutException:
+                        raise
+                    except Exception as exc:
                         draft.speech_failed = True
-                except JobTimeoutException:
-                    raise
-                except Exception as exc:
-                    draft.speech_failed = True
-                    log.warning("Videodaki konuşma çözülemedi (%s)", type(exc).__name__)
-        with local_detector() as vision:
-            photos = [detect_photo(vision, files.file(p.filename)) for p in draft.photos]
-        with SessionLocal() as session:
-            anchors = tuple(
-                (prompt, bool(image_path and image_path.strip()))
-                for prompt, image_path in session.execute(
-                    select(Anchor.detector_prompt, Anchor.image_path).where(Anchor.room_id == draft.room_id)
-                )
-            ) if draft.room_id is not None else ()
-            items = tuple(session.execute(
-                select(Item.id, Item.name, Item.detector_prompt, func.count(ItemReference.id))
-                .outerjoin(ItemReference).group_by(Item.id).order_by(Item.id)
-            ))
-        draft.suggestions = select_suggestions(photos, anchors, items)
-        if get_settings().setup_check_active and draft.suggestions:
-            _check_suggestions(files, draft)
-            use_checked_names(draft.suggestions, anchors)
-        if draft.note or draft.speech:
-            process_note(files, draft, anchors, items, _check_crop, key_times)
-        draft.status = "done"
+                        log.warning("Videodaki konuşma çözülemedi (%s)", type(exc).__name__)
+            with local_detector() as vision:
+                photos = [detect_photo(vision, files.file(p.filename)) for p in draft.photos]
+            with SessionLocal() as session:
+                anchors = tuple(
+                    (prompt, bool(image_path and image_path.strip()))
+                    for prompt, image_path in session.execute(
+                        select(Anchor.detector_prompt, Anchor.image_path).where(Anchor.room_id == draft.room_id)
+                    )
+                ) if draft.room_id is not None else ()
+                items = tuple(session.execute(
+                    select(Item.id, Item.name, Item.detector_prompt, func.count(ItemReference.id))
+                    .outerjoin(ItemReference).group_by(Item.id).order_by(Item.id)
+                ))
+            draft.suggestions = select_suggestions(photos, anchors, items)
+            if get_settings().setup_check_active and draft.suggestions:
+                _check_suggestions(files, draft)
+                use_checked_names(draft.suggestions, anchors)
+            if draft.note or draft.speech:
+                process_note(files, draft, anchors, items, _check_crop, key_times, speech_frames)
+            draft.status = "done"
     except JobTimeoutException:
         draft.status = "failed"
         draft.error = "Oda önerileri hazırlanırken iş süresi doldu."

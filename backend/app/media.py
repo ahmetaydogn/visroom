@@ -65,6 +65,11 @@ def resolve_media_path(raw_path: str | None, media_dir: str | Path) -> Path | No
     return None
 
 
+def frames_file(video: Path) -> Path:
+    """Kurulumun tarama için sakladığı kareler videonun yanında, aynı adla durur."""
+    return video.with_suffix(".frames")
+
+
 def _slashes(path: object) -> str:
     """Windows ve `repr` ile kaçırılmış ters bölüler dahil bütün ayraçları tek "/" yap."""
     return re.sub(r"[\\/]+", "/", str(path)).rstrip("/")

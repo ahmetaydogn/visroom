@@ -18,7 +18,7 @@ from . import jobs
 from .config import get_settings
 from .drafts import Draft, DraftFiles, Suggestion
 from .kinds import anchor_entries, can_add_anchor
-from .media import open_media_image
+from .media import frames_file, open_media_image
 from .models import Anchor, Item, ItemReference, Observation, ObservationSource, Room
 from .reference_files import reference_groups
 from .schemas import SetupConfirmation, SetupItem
@@ -213,6 +213,11 @@ def _prepare(db: Session, files: DraftFiles, draft: Draft, body: SetupConfirmati
             source = files.file(filename)
             with source.open("rb") as raw, _new_file(files.root, "observations", source.suffix, created) as out:
                 shutil.copyfileobj(raw, out)
+            frames = frames_file(source)
+            if draft.video and frames.is_file():  # Tarama aynı kareleri kullanır, videoyu yeniden çözmez.
+                target = frames_file(Path(out.name))
+                created.append(target)
+                shutil.copyfile(frames, target)
             observations.append(Observation(room_id=room.id, source=kind, image_path=out.name))
     db.add_all([*references, *observations])
     db.flush()

@@ -13,6 +13,16 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   ile en çok `min(video_max_frames, 10)` kare seçer. Her kareyi tek tek JPEG kalitesi 92 ile yaz ve bırak.
   Yarım kalan kareleri sil. İptal edilmiş taslağı yeniden oluşturma. Seçilen karelerin tamamını işle.
   `photos/{n}` numarası öneri kaldırılsa da değişmez. Önerisi olan kareleri özgün numarayla göster.
+- **Video kurulum boyunca bir kez çözülür:** 4K videoyu açmak ~14 sn sürüyor ve eskiden öneri, konuşma, tarama için
+  üç kez yapılıyordu. `sample_frames` öneri ve konuşma karelerini tek FFmpeg çağrısında çıkarır. Seçilen karelerin
+  özgün JPEG baytları ve `keyframe_options` değerleri videonun yanındaki `.frames` dosyasında (zip) durur
+  (`media.frames_file`). Onay bu dosyayı `observations/` altına, yeni videonun adıyla kopyalar.
+  Tarama taslaktaki kopyaları kullanmaz, onlar yeniden sıkıştırılmıştır.
+- Tarama `take_keyframes` ile `.frames` dosyasını bir kez okur ve her durumda siler. Ayar değiştiyse, dosya yoksa veya
+  bozuksa videoyu yeniden çözer. Dosya taslakla, geri alınan onayla, silinen gözlemle ve `medya_temizle --orphans` ile
+  de silinir. Yeni bir silme yolu eklersen bu dosyayı da kaldır.
+- Gerçek videoda 60 öneri, 120 konuşma karesi bayt bayt, 10 tarama karesi piksel piksel aynı çıktı. Kurulum ve tarama
+  toplamı 159 sn'den 118 sn'ye indi.
 
 ## Öneriler
 - `worker/discovery.py` GPU kilidi altında yalnızca yerel YOLOE çalıştırır. Kilit altında derinlik,
