@@ -52,6 +52,18 @@ def block_real_http(monkeypatch):
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", blocked)
 
 
+@pytest.fixture(autouse=True)
+def block_real_database(monkeypatch):
+    """`SessionLocal` taklidi unutulan bir test varsayılan adresteki canlı PostgreSQL'e bağlanmasın, açıkça düşsün.
+    Testler bellekteki SQLite veritabanını (`db_session`) kullanır."""
+    import psycopg
+
+    def blocked(*args, **kwargs):
+        raise AssertionError("Testte gerçek veritabanı bağlantısı: db_session kullan veya SessionLocal'i taklit et")
+
+    monkeypatch.setattr(psycopg, "connect", blocked)
+
+
 @pytest.fixture
 def ollama_post(monkeypatch):
     """Yerel Ollama istemcisinin `post` metodunu taklit et. Her istemci ortamdaki proxy ayarlarını yok saymalı

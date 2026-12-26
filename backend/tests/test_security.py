@@ -9,6 +9,7 @@ from unittest import mock
 import pytest
 from fastapi import HTTPException, UploadFile
 from pydantic import ValidationError
+from sqlalchemy import text
 
 with warnings.catch_warnings():
     warnings.filterwarnings("ignore", message="Using `httpx` with `starlette.testclient`")
@@ -16,7 +17,7 @@ with warnings.catch_warnings():
 
 from app import main
 from app.config import Settings
-from app.db import get_session
+from app.db import SessionLocal, get_session
 from app.models import Room
 
 
@@ -107,3 +108,9 @@ def test_ollama_url_non_http_scheme_rejected(url):
 
 def test_ollama_url_https_local_accepted():
     assert Settings(_env_file=None, ollama_url="https://localhost:11434").ollama_url == "https://localhost:11434"
+
+
+def test_forgotten_session_mock_cannot_reach_real_database():
+    """conftest.py engeli: varsayılan adres geliştiricinin canlı kayıtlarıdır."""
+    with SessionLocal() as session, pytest.raises(AssertionError, match="gerçek veritabanı"):
+        session.execute(text("select 1"))
