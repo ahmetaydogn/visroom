@@ -13,7 +13,7 @@ import enum
 from datetime import datetime, timedelta, timezone
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import JSON, DateTime, Enum, Float, ForeignKey, Integer, String
+from sqlalchemy import JSON, Boolean, DateTime, Enum, Float, ForeignKey, Integer, String, false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .config import get_settings
@@ -122,6 +122,10 @@ class Observation(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     status_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=utcnow)
     book_candidates: Mapped[list[dict] | None] = mapped_column(JSON(none_as_null=True), deferred=True)
+    # Bulut hizmeti yanıt vermediği için yerel modelle mi tarandı?
+    local_fallback: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    # Yüklerken "Güçlü yerel model" seçildi mi? Yalnızca yerelde yapılan taramayı etkiler.
+    large_local_model: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
     def set_status(self, status: str, error: str | None = None) -> None:
         self.status, self.error, self.status_at = status, error, utcnow()

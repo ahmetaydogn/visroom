@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     llm_model: str = "qwen3:4b-instruct-2507-q4_K_M"
     # Geometri belirsiz kaldığında "masanın üstünde mi?" diye sorulan yerel görsel model (Ollama).
     vlm_model: str = "qwen3-vl:4b-instruct"
+    # Yükleme ekranındaki "Güçlü yerel model" tuşu açıkken yerel taramada `vlm_model` yerine kullanılır. Boşsa tuş çıkmaz.
+    vlm_large_model: str = ""
     vlm_enabled: bool = True
     vlm_missing_items_enabled: bool = False
     vlm_reference_search_enabled: bool = False
@@ -32,6 +34,8 @@ class Settings(BaseSettings):
     setup_note_enabled: bool = False
     twin_anchors_enabled: bool = False
     surface_check_enabled: bool = False
+    # Ana bulut hizmeti yanıt vermezse taramanın tamamını `vlm_model` ile bu bilgisayarda yap.
+    vlm_local_fallback_enabled: bool = False
     # Bir gözlemdeki tüm VLM çağrılarının (konum, kitap sırtı ve iki eşya araması) ortak süresi (sn). Dolunca kalan
     # çağrılar atlanır: iş süresi sınırı (900 sn) aşılıp hazır sonuçlar kaybolmasın. 0 bütün VLM çağrılarını atlar.
     vlm_budget_seconds: float = Field(default=300.0, ge=0.0)
@@ -103,7 +107,8 @@ class Settings(BaseSettings):
 
     @property
     def reference_search_active(self) -> bool:
-        return self.vlm_reference_search_enabled and self.vlm_provider == "openai_compat" and self.vlm_budget_seconds > 0
+        """Bulutta veya yerel modelde çalışır. Yerelde `VLM_MODEL=qwen3-vl:8b-instruct` önerilir."""
+        return self.vlm_reference_search_enabled and self.vlm_budget_seconds > 0
 
     @property
     def setup_check_active(self) -> bool:
@@ -115,7 +120,17 @@ class Settings(BaseSettings):
 
     @property
     def twin_anchors_active(self) -> bool:
-        return self.twin_anchors_enabled and self.vlm_provider == "openai_compat"
+        """Bulutta veya yerel modelde çalışır."""
+        return self.twin_anchors_enabled
+
+    @property
+    def local_fallback_active(self) -> bool:
+        return self.vlm_local_fallback_enabled and self.vlm_provider == "openai_compat"
+
+    @property
+    def large_model_available(self) -> bool:
+        """Tuş yalnızca taramanın yerelde yapılabildiği düzende anlamlıdır."""
+        return bool(self.vlm_large_model.strip()) and (self.vlm_provider == "ollama" or self.local_fallback_active)
 
     @property
     def surface_check_active(self) -> bool:

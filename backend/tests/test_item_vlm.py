@@ -107,10 +107,10 @@ def test_local_vision_stays_local_with_item_credentials(post, ollama_post, monke
     monkeypatch.setenv("VLM_PROVIDER", "ollama")
     s = get_settings()
     assert not s.item_vlm_enabled
-    ollama_post.return_value.json.side_effect = [{"message": {"content": t}} for t in ("no", "{}")]
-    assert ask() is False and missing() == {} and search() is None
+    ollama_post.return_value.json.side_effect = [{"message": {"content": t}} for t in ("no", "{}", FOUND, SAME)]
+    assert ask() is False and missing() == {} and search() == BOX
     post.assert_not_called()
-    assert ollama_post.call_count == 2
+    assert ollama_post.call_count == 4
     for call in ollama_post.call_args_list:
         assert call.args == (s.ollama_url + "/api/chat",)
         assert call.kwargs["json"]["model"] == s.vlm_model and call.kwargs["timeout"] == 180

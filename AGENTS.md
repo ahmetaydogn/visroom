@@ -18,6 +18,9 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   öneri onayından önce not metni, konuşmanın yazısı, küçültülmüş tam kareler ve yakın kesitler ana bulut hizmetine gider. Denetim açıksa bulunan
   kesitler eşya hizmetine gider. Ayrı eşya hizmeti açıksa bulunamayan nesnenin tarifi ve küçültülmüş tam kareler ona da gider.
   `TWIN_ANCHORS_ENABLED=false` açıkken aynı türden iki mobilyası olan odanın taramasında mobilyaların saklanan kareleri ve taranan kareler küçültülmüş olarak ana bulut hizmetine gider.
+  `VLM_LOCAL_FALLBACK_ENABLED=false` açıkken her tarama başında ana hizmete kullanıcı verisi içermeyen kısa bir deneme isteği gider.
+  Yanıt gelmezse taramanın tamamı yerel modelle yapılır ve gözlem `local_fallback=true` olur. Yerel model `VLM_MODEL`,
+  yüklerken "Güçlü yerel model" seçildiyse `VLM_LARGE_MODEL` olur.
   `SURFACE_CHECK_ENABLED=false` açıkken yeri bulunamayan eşyanın işaretli fotoğrafı "yerde mi, duvar rafında mı" diye bulut hizmetine gider. Ayrı eşya hizmeti açıksa önce ona, gerekirse ana hizmete de gönderilir.
   Eksik eşya taraması açıksa bulut VLM'e küçültülmüş tam görüntü
   ile eşya ve çapa istemleri de gönderilir. Referansla arama açıksa eşya türü, referans fotoğraflarından
@@ -26,7 +29,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   yedek sorular ve kitap verileri ana hizmete gider. Ses kaydı ve video dosyası yerelde kalır.
 - **GPU: RTX 4060, 8 GB VRAM.** Modeller aynı anda bellekte tutulmaz: tek GPU worker işleri sırayla yapar,
   aşama aşama boşaltır (taban tespit → `unload_detector()` → gerekiyorsa sırayla H2+ dedektörleri
-  → derinlik → `unload_depth()` → gömme → `Vision.unload()`),
+  → derinlik → `unload_depth()` → gömme → `Vision.unload()`). Yerel ikiz mobilya soruları derinlikten önce sorulur ve ardından Ollama boşaltılır,
   Ollama `OLLAMA_KEEP_ALIVE=2m` ile modeli boşaltır. `backend/app/gpulock.py`: worker işleri ve yerel `/ask`
   Redis kilidi `visroom:gpu_lock` altında çalışır; worker başlamadan Ollama'nın `/api/ps`'ine bakar, yalnızca
   yüklü model varsa `keep_alive: 0` ile boşaltır. Redis yoksa uyarıyla kilitsiz devam eder.
@@ -34,7 +37,7 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   yanıt doğrudan olgulardan hazırlanır. Dolu GPU'ya ikinci bir model yüklenmez.
   Yeni model eklerken VRAM bütçesini hesapla: YOLOE-26s ~1 GB, DINOv2-small + Depth-Anything-small ~1 GB,
   Whisper (`faster-whisper medium`, CUDA `int8_float16`) ~2 GB, yerel LLM (3-4B Q4) ~3 GB,
-  yerel VLM (`qwen3-vl:4b-instruct`) ~3,5 GB. Toplam 8 GB'ı aşar, sığmasının tek yolu sırayla yükleyip boşaltmaktır.
+  yerel VLM (`qwen3-vl:4b-instruct`) ~3,5 GB, `qwen3-vl:8b-instruct` ~6,5 GB (%14'ü işlemcide). Toplam 8 GB'ı aşar, sığmasının tek yolu sırayla yükleyip boşaltmaktır.
 - **Ağ:** docker-compose'daki yayımlanan portlar `127.0.0.1`'e bağlı (şifresiz Postgres yerel ağa açılmasın).
   Redis'in host portu HİÇ yok: api/worker iç ağdan `redis:6379` kullanır (WSL `wslrelay` 6379 çakışması da biter);
   hata ayıklama `docker compose exec redis redis-cli`. `OLLAMA_URL` yalnızca yerel host kabul eder, telemetri kapalı.
@@ -114,7 +117,7 @@ Her işte geçerli olanlar:
 - **Arayüz:** Derleme, CDN, satır içi betik ve `innerHTML` yok. Sunucu metnini `textContent` ile yaz.
 
 ## Komutlar
-GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **2375 passed, 1 skipped**
+GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **2415 passed, 1 skipped**
 (atlanan test OpenCV ister, worker kabında çalışır).
 Arayüz testlerini proje kökünde `node --test backend/tests/web.test.mjs` ile de çalıştırabilirsin.
 Node bulunmazsa pytest yalnızca bu adımı atlar.

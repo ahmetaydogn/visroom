@@ -547,14 +547,14 @@ def test_status_counts_and_defaults(home, client, db_session, redis_up):
         "video_max_seconds": 30,
         "llm_provider": "ollama", "vlm_provider": "ollama", "vlm_enabled": True, "vlm_missing_items_enabled": False,
         "vlm_reference_search_enabled": False, "item_vlm_enabled": False, "setup_check_enabled": False,
-        "setup_note_enabled": False, "twin_anchors_enabled": False, "surface_check_enabled": False,
+        "setup_note_enabled": False, "twin_anchors_enabled": False, "surface_check_enabled": False, "large_model_available": False,
         "notebook_specialist_enabled": False, "video_delete_raw_after_process": False, "media_bytes": 0,
     }
     redis_up.close.assert_called_once_with()
 
 
 @pytest.mark.parametrize("provider, enabled, budget, active", [
-    ("ollama", True, 300, False), ("openai_compat", False, 300, False),
+    ("ollama", True, 300, True), ("ollama", True, 0, False), ("openai_compat", False, 300, False),
     ("openai_compat", True, 300, True), ("openai_compat", True, 0, False),
 ])
 def test_reference_search_status(client, redis_down, monkeypatch, provider, enabled, budget, active):
@@ -572,6 +572,7 @@ def test_reference_search_status(client, redis_down, monkeypatch, provider, enab
 ])
 @pytest.mark.parametrize("flag", ["setup_check_enabled", "setup_note_enabled", "twin_anchors_enabled"])
 def test_setup_status(client, redis_down, monkeypatch, provider, enabled, active, flag):
+    active = active or enabled and flag == "twin_anchors_enabled"  # ikiz ayrımı yerel modelle de çalışır
     monkeypatch.setenv(flag.upper(), str(enabled))
     monkeypatch.setenv("VLM_PROVIDER", provider)
     monkeypatch.setenv("VLM_ENABLED", "false")
@@ -715,7 +716,7 @@ def test_observations_newest_first_with_limit(home, client, db_session):
     assert len(body) == 20 and [o["id"] for o in body[:3]] == [ids[1], ids[2], ids[0]]  # eşit zamanda yeni kayıt önce
     assert set(body[0]) == {
         "id", "room_id", "source", "status", "stalled", "retryable", "error", "created_at",
-        "room_name", "sighting_count", "preview_url",
+        "room_name", "sighting_count", "preview_url", "local_fallback", "large_local_model",
     }
     assert [o["id"] for o in client.get("/observations?limit=1").json()] == [ids[1]]
     assert client.get("/observations?limit=200").json()[-1]["id"] == home.obs.id

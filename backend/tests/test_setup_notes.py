@@ -590,7 +590,7 @@ def test_twin_anchors_enforce_disabled_same_box_limit_photo_and_kind_rules():
 
     settings.vlm_provider, settings.twin_anchors_enabled = "ollama", True
     rows, missing = apply_objects([], [mine, other])
-    assert [r.name for r in rows] == ["Yatağım"] and missing == ["Arkadaşımın yatağı"]
+    assert [r.name for r in rows] == ["Yatağım", "Arkadaşımın yatağı"] and not missing
 
     # Açıkken aynı karede IoU >= SAME_OBJECT_IOU olan iki nesne tek mobilyadır.
     settings.vlm_provider, settings.twin_anchors_enabled = "openai_compat", True

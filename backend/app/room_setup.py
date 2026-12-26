@@ -218,7 +218,9 @@ def _prepare(db: Session, files: DraftFiles, draft: Draft, body: SetupConfirmati
                 target = frames_file(Path(out.name))
                 created.append(target)
                 shutil.copyfile(frames, target)
-            observations.append(Observation(room_id=room.id, source=kind, image_path=out.name))
+            observations.append(Observation(
+                room_id=room.id, source=kind, image_path=out.name, large_local_model=body.large_model,
+            ))
     db.add_all([*references, *observations])
     db.flush()
     return {"room_id": room.id, "anchor_ids": [a.id for a in anchors], "item_ids": [i.id for i in items],

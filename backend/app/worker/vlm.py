@@ -41,6 +41,10 @@ ITEM_FAILURE_LIMIT = 2
 # düşmedi (kendi eşyalar 70/70). 768'de termos 5 turun 2'sinde kaçtı.
 ITEM_PHOTO_SHORT_SIDE = 1024
 ITEM_PHOTO_STEP = 32
+# Yerel `qwen3-vl:8b-instruct` 8 GB ekran kartında bu bağlamla çalışır. Ollama her görseli en az yaklaşık 1000 token
+# sayar: oda fotoğrafı (en çok 4096) ve üç referans sığar, dördüncüsü kare fotoğrafta taşar.
+LOCAL_CONTEXT = 8192
+LOCAL_REFERENCES = 3
 SURFACES = ("floor", "wallshelf")
 SURFACE_ANSWERS = (*SURFACES, "furniture", "hanging", "unsure")
 REQUEST_ERRORS = (httpx.HTTPError, OSError, KeyError, TypeError, ValueError, RecursionError)
@@ -252,6 +256,45 @@ def _encode(image: Image.Image) -> str:
     return base64.b64encode(buf.getvalue()).decode()
 
 
+def _ollama_chat(s: Settings, messages: list[dict], options: dict[str, int | float], timeout: float) -> dict:
+    """Yerel görsel modele sor, Ollama yanıtının tamamını döndür."""
+    if s.reference_search_active or s.twin_anchors_active:
+        # Taramadaki bütün istekler aynı bağlamı ister. Değişirse Ollama modeli baştan yükler.
+        options = {**options, "num_ctx": LOCAL_CONTEXT}
+    # trust_env=False: ortamdaki HTTP_PROXY fotoğrafı dışarı yönlendirmesin.
+    with httpx.Client(trust_env=False, timeout=timeout) as client:
+        r = client.post(
+            f"{s.ollama_url}/api/chat",
+            json={"model": s.vlm_model, "stream": False, "think": False, "options": options, "messages": messages},
+        )
+    r.raise_for_status()
+    return r.json()
+
+
+def ask_parts(
+    s: Settings, content: list[dict], *, max_tokens: int, timeout: float, usage: cloud_ai.TokenUsage | None = None,
+) -> str:
+    """Birden çok görselli soruyu parçaların sırasını koruyarak sor. Ollama bir mesajın görsellerini metnin arasına
+    koyamaz, bu yüzden her parça ayrı mesajdır (208 soruluk yerel ölçüm de böyle yapıldı)."""
+    if s.vlm_provider == "openai_compat":
+        return cloud_ai.chat_completion(
+            [{"role": "user", "content": content}], model=s.cloud_vlm_model, temperature=0, max_tokens=max_tokens,
+            timeout=timeout, settings=s, usage=usage,
+        )
+    messages = [
+        {"role": "user", "content": part["text"]} if part["type"] == "text" else
+        {"role": "user", "content": "", "images": [part["image_url"]["url"].split(",", 1)[1]]}
+        for part in content
+    ]
+    data = _ollama_chat(s, messages, {"temperature": 0, "num_predict": max_tokens}, timeout)
+    if usage is not None:
+        usage.add({"prompt_tokens": data.get("prompt_eval_count"), "completion_tokens": data.get("eval_count")})
+    text = data["message"]["content"]
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Yerel model boş yanıt verdi")
+    return text
+
+
 def _chat(
     encoded: str, prompt: str, num_predict: int, *, repeat_penalty: float | None = None,
     usage: cloud_ai.TokenUsage | None = None, item_settings: Settings | None = None,
@@ -281,24 +324,8 @@ def _chat(
         options: dict[str, int | float] = {"temperature": 0, "num_predict": num_predict}
         if repeat_penalty is not None:
             options["repeat_penalty"] = repeat_penalty
-        # trust_env=False: ortamdaki HTTP_PROXY fotoğrafı dışarı yönlendirmesin.
-        with httpx.Client(trust_env=False, timeout=timeout) as client:
-            r = client.post(
-                f"{s.ollama_url}/api/chat",
-                json={
-                    "model": s.vlm_model,
-                    "stream": False,
-                    "think": False,
-                    "options": options,
-                    "messages": [{
-                        "role": "user",
-                        "content": prompt,
-                        "images": [encoded],
-                    }],
-                },
-            )
-        r.raise_for_status()
-        content = r.json()["message"]["content"]
+        messages = [{"role": "user", "content": prompt, "images": [encoded]}]
+        content = _ollama_chat(s, messages, options, timeout)["message"]["content"]
         return content if isinstance(content, str) else None
     except JobTimeoutException:
         raise
@@ -492,11 +519,11 @@ def crop_region(image: Image.Image, box: Box, pad_frac: float = 0.08, max_side: 
     return resize_for_inference(image.crop((left, top, right, bottom)), max_side)[0]
 
 
-def reference_sample(ordered: list[T]) -> list[T]:
-    """Sıralı referanslardan ilk ve son dahil en çok dört tanesini eşit aralıklarla seç."""
-    if len(ordered) <= 4:
+def reference_sample(ordered: list[T], count: int = 4) -> list[T]:
+    """Sıralı referanslardan ilk ve son dahil en çok `count` tanesini eşit aralıklarla seç."""
+    if len(ordered) <= count:
         return ordered
-    return [ordered[round(i * (len(ordered) - 1) / 3)] for i in range(4)]
+    return [ordered[round(i * (len(ordered) - 1) / (count - 1))] for i in range(count)]
 
 
 def _reference_json(text: str) -> dict:
@@ -561,10 +588,7 @@ def _reference_request(
         if item and _item_disabled():
             raise _ItemModelError
         try:
-            text = cloud_ai.chat_completion(
-                [{"role": "user", "content": content}], model=s.cloud_vlm_model, temperature=0, max_tokens=1024,
-                timeout=timeout, settings=s, usage=usage,
-            )
+            text = ask_parts(s, content, max_tokens=1024, timeout=timeout, usage=usage)
             if vlm_budget_exhausted():
                 raise ReferenceSearchError("VLM süre bütçesi doldu")
             return parse(text)
@@ -581,12 +605,22 @@ def _reference_request(
 def find_reference(
     image: Image.Image, name: str, references: list[Image.Image], *, usage: cloud_ai.TokenUsage | None = None,
 ) -> Box | None:
-    """Önce odada ara, sonra adayın kesitini aynı referanslarla doğrula. Yalnızca açık bulut izniyle çalışır."""
+    """Önce odada ara, sonra adayın kesitini aynı referanslarla doğrula. Fotoğraflar yalnızca açık bulut izniyle dışarı
+    gider, `VLM_PROVIDER=ollama` iken iki soruyu da yerel model yanıtlar."""
     s = get_settings()
     if not s.reference_search_active or not references or not name:
         return None
-    refs = reference_sample(references)
+    local = s.vlm_provider == "ollama"
+    refs = reference_sample(references, LOCAL_REFERENCES) if local else reference_sample(references)
     item_settings = _item_settings(s)
+    # Yerel model sıcaklık 0'da aynı bozuk yanıtı yeniden verir, ikinci deneme yalnızca süre harcar.
+    attempts = 1 if local else 2
+
+    def read_box(text: str) -> Box | None:
+        # 8B bulamadığında JSON yerine çoğu kez yalnızca "false" yazıyor. Bu geçerli bir rettir.
+        if local and text.strip().casefold() == "false":
+            return None
+        return parse_reference_box(text, image.size)
 
     def locate(settings: Settings, *, item: bool) -> Box | None:
         if vlm_budget_exhausted():
@@ -601,7 +635,7 @@ def find_reference(
             "If you are not sure it is the same one, answer false. "
             'Return ONLY JSON: {"found": true or false, "confidence": 0-100, "box": [x1, y1, x2, y2]} '
             "where box is the object in the ROOM photo in 0-1000 normalized coordinates, or null if not found.",
-        ], lambda text: parse_reference_box(text, image.size), usage, item=item, attempts=1 if item_settings else 2)
+        ], read_box, usage, item=item, attempts=1 if item_settings else attempts)
 
     try:
         if item_settings is None:
@@ -627,7 +661,7 @@ def find_reference(
             "of object. First compare color, shape and proportions, lid or buttons, logo or pattern. "
             "Ignore differences explained by angle, distance, blur or lighting. "
             'Return ONLY JSON: {"differences": "short list of real differences or none", "same": true or false}',
-        ], parse_reference_match, usage, item=False, attempts=2)
+        ], parse_reference_match, usage, item=False, attempts=attempts)
         return box if same is True else None
     except (JobTimeoutException, ReferenceSearchError):
         raise

@@ -59,7 +59,7 @@ def cloud(tmp_path, monkeypatch):
         Image.new("RGB", (400, 200), color).save(path)
         pair.append(Anchor(id=i, name=str(i), detector_prompt="bed", image_path=str(path), bbox=[10, 10, 200, 150]))
     chat = Mock()
-    monkeypatch.setattr(twins.cloud_ai, "chat_completion", chat)
+    monkeypatch.setattr(vlm.cloud_ai, "chat_completion", chat)
     frame = (Image.new("RGB", (200, 200), "white"), [bed(LEFT), bed(RIGHT, .8)])
 
     def reply(batch, singles):
@@ -109,7 +109,7 @@ def test_unclear_boxes_stay_unassigned(cloud, caplog, batch, singles, expected):
 
 
 @pytest.mark.parametrize("change", [
-    lambda c: setattr(c.settings, "twin_anchors_enabled", False), lambda c: setattr(c.settings, "vlm_provider", "ollama"),
+    lambda c: setattr(c.settings, "twin_anchors_enabled", False),
     lambda c: setattr(c.pair[0], "image_path", None), lambda c: setattr(c.pair[0], "bbox", None),
     lambda c: setattr(c.pair[1], "image_path", "/yok.jpg"), lambda c: c.pair.append(c.pair[0]), lambda c: c.pair.pop(),
 ])

@@ -135,14 +135,12 @@ def test_no_location_no_record(scene, answer):
     pipeline.save_evidence_image.assert_not_called()
 
 
-@pytest.mark.parametrize("reason", ["yerel", "kapalı", "bütçe", "kitap", "çapasız", "gömme", "kutu", "dosya", "yol"])
+@pytest.mark.parametrize("reason", ["kapalı", "bütçe", "kitap", "çapasız", "gömme", "kutu", "dosya", "yol"])
 def test_no_reference_calls(scene, reason, caplog, tmp_path):
     caplog.set_level(logging.INFO)
     ref = scene.target.references[0]
     scene.s.vlm_enabled = False
-    if reason == "yerel":
-        scene.s.vlm_provider = "ollama"
-    elif reason == "kapalı":
+    if reason == "kapalı":
         scene.s.vlm_reference_search_enabled = False
     elif reason == "bütçe":
         scene.s.vlm_budget_seconds = 0

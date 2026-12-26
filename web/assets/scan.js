@@ -1,7 +1,7 @@
 import { message, poll } from "./api.js";
 import { bookSelection, bookSummary } from "./books.js";
 import { button, deleteButton, el, fold, hint, imageLink, link, section, sighting, status, wait } from "./dom.js";
-import { scanError, scanTitle, time } from "./format.js";
+import { localFallback, scanError, scanTitle, time } from "./format.js";
 import { active, retryButton, stateLabel } from "./scans.js";
 
 export function resultText(rows) {
@@ -24,11 +24,12 @@ export async function scan(ctx) {
   const choices = el("div");
   const progress = status();
   const privacy = ctx.privacy(true);
+  const fallback = status();
   const technical = el("div");
   ctx.page.append(link("Tarama geçmişi", "#/tara"), ctx.title,
     el("div", "row", first.source === "photo" && imageLink(path + "/image", "Tarama önizlemesi"),
       el("div", "grow", hint(`${room?.name ?? "Oda bilinmiyor"} · ${time(first.created_at)}`), state)),
-    privacy, progress, technical, results, summary, choices,
+    privacy, fallback, progress, technical, results, summary, choices,
     deleteButton(ctx, "Taramayı sil", "Bu tarama silinsin mi?", path, () => ctx.go("#/tara")));
 
   async function loadResults(previous) {
@@ -48,7 +49,9 @@ export async function scan(ctx) {
   }
 
   async function display(obs) {
-    privacy.hidden = !active(obs) && !obs.retryable;
+    const note = localFallback(obs, active(obs));
+    if (fallback.textContent !== note) fallback.textContent = note;
+    privacy.hidden = active(obs) ? Boolean(note) : !obs.retryable;
     const label = obs.status === "failed" ? "Tarama tamamlanamadı" : stateLabel(obs);
     if (state.textContent !== label) state.textContent = label;
     results.hidden = obs.status !== "done";

@@ -65,6 +65,26 @@ export function setupNote(ctx, scan = false) {
   };
 }
 
+const LARGE_MODEL = "visroom.large-model";
+
+export function largeModel(ctx) {
+  let saved = false;
+  try { saved = localStorage.getItem(LARGE_MODEL) === "1"; } catch { /* Depolama kapalıysa kapalı başlar. */ }
+  const control = input("large_model", "", { type: "checkbox", checked: saved, autocomplete: "off" });
+  control.setAttribute("role", "switch");
+  control.addEventListener("change", () => {
+    try { localStorage.setItem(LARGE_MODEL, control.checked ? "1" : "0"); } catch { /* Seçim bu sayfada geçerli kalır. */ }
+  });
+  const row = el("div", "wide", el("label", "pick switch", control, "Güçlü yerel model (8B)"));
+  row.append(ctx.notice(s => {
+    row.hidden = control.disabled = !s?.large_model_available;
+    if (row.hidden) return "";
+    return (s.vlm_provider === "ollama" ? "" : "Yalnızca bulut hizmetine ulaşılamadığında kullanılır. ") +
+      "Açıkken 8B çalışır: daha çok eşya bulur ama tarama daha uzun sürer. Kapalıyken daha hızlı olan 4B çalışır.";
+  }));
+  return { row, checked: () => !control.disabled && control.checked };
+}
+
 const whereInput = () => input("where", "Çalışma masasının üstünde");
 export const locationInput = (control = whereInput()) => field("Konum cümlesi (isteğe bağlı)", control, true);
 export const photoInput = required => input("image", "", { type: "file", accept: photos, required });

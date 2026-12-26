@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 import time
 from collections import Counter, defaultdict, deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,7 +20,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
 from ..book_candidates import SpineLine
-from ..cloud_ai import TokenUsage
+from ..cloud_ai import TokenUsage, vision_available
 from ..config import Settings, get_settings
 from ..db import SessionLocal
 from ..gpulock import gpu_lock, unload_ollama_if_loaded
@@ -62,6 +63,8 @@ VIDEO_VLM_FRAMES = 2  # konumu belirsiz eşya başına VLM'e sorulan en net kare
 REFERENCE_BATCH_SIZE = 16
 REFERENCE_WORKERS = 6
 SURFACE_WORKERS = 6
+LOCAL_WINDOW = 12  # yerelde kesitleri bellekte tutulan eşya sayısı
+LOCAL_SEARCH_SHARE = 0.7  # yerel eşya aramasının süre bütçesindeki payı, bulunanların yerini sormaya da süre kalsın
 MOVE_ROOM_CONFIDENCE = 0.50  # referanssız eşyayı başka odaya taşımak için gereken tespit güveni
 CLOCK_TOLERANCE = timedelta(minutes=5)  # kamera ile sunucu saati arasındaki kabul edilen fark
 OBSERVATION_LOCK_TTL = 960  # sn: RQ iş süresinden (900) uzun, kilit iş bitmeden kendiliğinden düşmesin
@@ -184,6 +187,24 @@ def embed_reference(reference_id: int, setup_key: int | None = None) -> None:
     embed_references([reference_id], setup_key)
 
 
+@contextmanager
+def _vision_provider(s: Settings, large: bool = False) -> Iterator[bool]:
+    """Bulut yanıt vermiyorsa blok boyunca bütün görsel soruları yerel modele yönelt ve True ver.
+    `large` yerel soruları `vlm_large_model` ile yanıtlatır, bulutta etkisi yoktur.
+    Karar tarama başında bir kez verilir. `Settings` nesnesi ortaktır, RQ her işi ayrı süreçte çalıştırır."""
+    previous = s.vlm_provider, s.vlm_model
+    if large and s.vlm_large_model.strip():
+        s.vlm_model = s.vlm_large_model.strip()
+    try:
+        fallback = s.local_fallback_active and not vision_available(s)
+        if fallback:
+            log.warning("Bulut görsel hizmetine ulaşılamadı, tarama yerel modelle yapılıyor (%s)", s.vlm_model)
+            s.vlm_provider = "ollama"
+        yield fallback
+    finally:
+        s.vlm_provider, s.vlm_model = previous
+
+
 def process_observation(observation_id: int, setup_key: int | None = None) -> None:
     s = get_settings()
     with SessionLocal() as session:
@@ -201,20 +222,24 @@ def process_observation(observation_id: int, setup_key: int | None = None) -> No
             # Durum kare çıkarma ve GPU bekleyişi boyunca görünür olsun. Yarım kalan iş de buradan yeniden başlar.
             obs.set_status("processing")
             session.commit()
-            if is_video:
-                # Video çözme CPU ve disk işidir. Kilidi ancak kareler hazır olunca al, /ask boşuna beklemesin.
-                images = _extract_frames(obs, s)
-                seen_at = _capture_time(obs, s)
-                with gpu_lock(timeout=OBSERVATION_LOCK_TTL):
-                    _process_video(session, obs, created, images, seen_at)
-            else:
-                # Kilit: api'deki /ask (Ollama LLM) ile aynı anda GPU kullanılmasın.
-                with gpu_lock(timeout=OBSERVATION_LOCK_TTL):
-                    try:
-                        _process_photo(session, obs, created)
-                    finally:
-                        if s.unload_models_after_job:
-                            vision().unload()
+            with _vision_provider(s, obs.large_local_model) as local:
+                if obs.local_fallback != local:
+                    obs.local_fallback = local
+                    session.commit()
+                if is_video:
+                    # Video çözme CPU ve disk işidir. Kilidi ancak kareler hazır olunca al, /ask boşuna beklemesin.
+                    images = _extract_frames(obs, s)
+                    seen_at = _capture_time(obs, s)
+                    with gpu_lock(timeout=OBSERVATION_LOCK_TTL):
+                        _process_video(session, obs, created, images, seen_at)
+                else:
+                    # Kilit: api'deki /ask (Ollama LLM) ile aynı anda GPU kullanılmasın.
+                    with gpu_lock(timeout=OBSERVATION_LOCK_TTL):
+                        try:
+                            _process_photo(session, obs, created)
+                        finally:
+                            if s.unload_models_after_job:
+                                vision().unload()
             # Konumlar ve son durum birlikte kalıcı olur. Kesilen iş geride kısmi konum bırakmaz.
             obs.set_status("done")
             session.commit()
@@ -416,6 +441,10 @@ def _prepare_catalog(session, obs: Observation, s: Settings, seen_at: datetime) 
     if len(photo_items) > MAX_ITEMS:  # sınır dolarsa önce bu odada görülenler aransın
         rooms = latest_rooms(session, [it.id for it in photo_items])
         photo_items = sorted(photo_items, key=lambda it: rooms.get(it.id) != obs.room_id)
+    reference_items = sorted(with_photo, key=lambda it: it.id) if s.reference_search_active else []
+    if reference_items and s.vlm_provider == "ollama":  # yerelde süre hepsine yetmeyebilir
+        rooms = latest_rooms(session, [it.id for it in reference_items])
+        reference_items.sort(key=lambda it: rooms.get(it.id) != obs.room_id)
     return _Catalog(
         seen_at=seen_at, stack_rooms=stack_rooms,
         anchor_by_id=anchor_by_id, anchors_by_prompt=anchors_by_prompt, stacks=stacks, books=books,
@@ -424,7 +453,7 @@ def _prepare_catalog(session, obs: Observation, s: Settings, seen_at: datetime) 
         furniture_groups=[group for group in furniture_groups if group],
         no_chain=set(anchor_owners) | extra_distractors, shelf_ids=shelf_ids,
         item_names={it.id: it.name for it in items}, item_prompts=item_prompts, refs=refs,
-        reference_items=with_photo if s.reference_search_active else [], photo_items=photo_items,
+        reference_items=reference_items, photo_items=photo_items,
         no_ref=no_ref, elsewhere={item_id for item_id, room_id in last_rooms.items() if room_id != obs.room_id},
         # Yine de istemin ortağıdır: gördüğümüz "bottle" onunki de olabilir, tek referanssız eşyaya verilmemeli.
         no_ref_owners=Counter(p for it in unembedded for p in item_prompts[it.id]),
@@ -479,6 +508,8 @@ def _resolve_twins(frames: list[_Frame], catalog: _Catalog, s: Settings) -> None
     """Aynı istemli iki mobilyayı saklanan karelerinden ayırt et. İkiz yoksa hiçbir istek yapılmaz."""
     if any(len(group) == 2 for group in catalog.anchors_by_prompt.values()):
         decisions = resolve_twins([(f.work_img, f.dets) for f in frames], catalog.anchors_by_prompt, s)
+        if s.vlm_provider == "ollama":
+            unload_ollama_if_loaded(s.ollama_url)  # sıradaki derinlik modeli yerel modelle birlikte sığmaz
         for frame, ids in zip(frames, decisions, strict=True):
             frame.twin_ids = ids
 
@@ -776,10 +807,10 @@ def _try_photo_search(v: Vision, frames: list[_Frame], obs: Observation, catalog
 
 
 def _search_frames(
-    images: list[Image.Image], prompt: str, refs: list[Image.Image], start: int,
+    images: list[Image.Image], prompt: str, refs: list[Image.Image], start: int, stop: int,
 ) -> tuple[int, Box] | None:
     """Yalnızca görüntüler ve istemle çalış. İlk adayda örtüşme kararını ana iş parçacığına bırak."""
-    for index in range(start, len(images)):
+    for index in range(start, min(stop, len(images))):
         if vlm_budget_exhausted():
             break
         original = find_reference(images[index], prompt, refs)
@@ -804,29 +835,36 @@ def _find_references(
         eligible.sort(key=sharpness, reverse=True)
         eligible = eligible[:s.video_max_missing_vlm_frames]
     images = [frame.image for frame in eligible]
-    remaining = iter(sorted(candidates, key=lambda item: item.id))
+    remaining = iter(candidates)
     pending = deque()
-    with VlmPool(REFERENCE_WORKERS) as pool:
+    # Yerel model tek istek işler: önce her eşyaya en net karede bak, bulunamayanlara sonraki karede dön.
+    local = s.vlm_provider == "ollama"
+    workers, window, step = (1, LOCAL_WINDOW, 1) if local else (REFERENCE_WORKERS, REFERENCE_WORKERS, len(images))
+    budget = vlm_budget(s.vlm_budget_seconds * LOCAL_SEARCH_SHARE) if local else nullcontext()
+    with budget, VlmPool(workers) as pool:
         while True:
-            # Kesitleri oturumun sahibi hazırlar. Bellekte en çok altı eşyanın kesitlerini tut.
-            while len(pending) < REFERENCE_WORKERS and not vlm_budget_exhausted():
+            # Kesitleri oturumun sahibi hazırlar. Bellekte en çok `window` eşyanın kesitlerini tut.
+            while len(pending) < window and not vlm_budget_exhausted():
                 item = next(remaining, None)
                 if item is None:
                     break
                 prompts = prompt_list(item.detector_prompt)
                 if prompts and (refs := _reference_crops(item, s.media_dir)):
-                    future = pool.submit(_search_frames, images, prompts[0], refs, 0)
-                    pending.append((item.id, prompts[0], refs, future))
+                    future = pool.submit(_search_frames, images, prompts[0], refs, 0, step)
+                    pending.append((item.id, prompts[0], refs, step, future))
             if not pending:
                 return
-            item_id, prompt, refs, future = pending.popleft()
+            item_id, prompt, refs, stop, future = pending.popleft()
             try:
                 match = pool.result(future)
             except ReferenceSearchError as exc:
+                match = None
                 if not vlm_budget_exhausted():
                     log.warning("Gözlem %s, eşya %s atlandı (%s)", obs.id, item_id, exc)
-                continue
             if match is None:
+                if stop < len(images) and not vlm_budget_exhausted():
+                    future = pool.submit(_search_frames, images, prompt, refs, stop, stop + step)
+                    pending.append((item_id, prompt, refs, stop + step, future))
                 continue
             index, original = match
             frame = eligible[index]
@@ -835,8 +873,9 @@ def _find_references(
             if (any(sg.bbox and box_iou(original, Box(*sg.bbox)) >= SAME_OBJECT_IOU for sg in frame.sightings)
                     or any(box_iou(box, anchor) >= SAME_OBJECT_IOU for anchor in frame.anchor_boxes.values())):
                 if index + 1 < len(images) and not vlm_budget_exhausted():
-                    future = pool.submit(_search_frames, images, prompt, refs, index + 1)
-                    pending.appendleft((item_id, prompt, refs, future))
+                    stop = index + 1 + step
+                    future = pool.submit(_search_frames, images, prompt, refs, index + 1, stop)
+                    pending.appendleft((item_id, prompt, refs, stop, future))
                 continue
             box = with_depth(box, frame.depth)
             sg = _locate(

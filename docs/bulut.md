@@ -60,8 +60,9 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   `_missing_items` son bilinen konumu başka odada olanları (`catalog.elsewhere`) da eler.
   Hiç görülmemiş veya son yeri bu oda olan eşyalar aynı kurallarla sorulur.
   `VIDEO_MAX_MISSING_VLM_FRAMES=5` taramayı en net beş uygun kareyle sınırlar. `0` yalnızca videoda taramayı kapatır.
-- Referansla arama varsayılan olarak kapalıdır. `VLM_REFERENCE_SEARCH_ENABLED=true`, `VLM_PROVIDER=openai_compat`
-  ve pozitif süre bütçesi birlikte gerekir. `/status` bu koşulların sonucunu `vlm_reference_search_enabled` ile verir.
+- Referansla arama varsayılan olarak kapalıdır. `VLM_REFERENCE_SEARCH_ENABLED=true` ve pozitif süre bütçesi birlikte
+  gerekir. `/status` bu iki koşulun sonucunu `vlm_reference_search_enabled` ile verir. `VLM_PROVIDER=ollama` iken soruları
+  yerel model yanıtlar, farkları "Bulutsuz çalışma" bölümündedir.
   `Vision.unload()` sonrasında ortak `vlm_budget` içinde, konum doğrulamasından önce çalışır. İki arama ve
   `VLM_ENABLED` bağımsızdır. Kitap olmayan, gömmesi olan ve hiçbir karede tespit edilmeyen eşyalar adaydır.
   Çapa yoksa sorma. Videoda eşya başına en net `VIDEO_MAX_MISSING_VLM_FRAMES` kareyi sırayla dene.
@@ -145,10 +146,63 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   SPEECH_PARSE en çok 3500, SPEECH_FIND 300 yanıt token kullanır ve aynı 60 saniyeyi paylaşır. İstemler ölçülmüştür.
 
 ## Aynı türden ikinci mobilya
-- `TWIN_ANCHORS_ENABLED=false` varsayılandır. Yalnızca `true` ve `VLM_PROVIDER=openai_compat` birlikteyken
-  `twin_anchors_active` ve `/status` içindeki `twin_anchors_enabled` değeri `true` olur.
-- Açıkken aynı türden iki mobilyası olan odanın taramasında mobilyaların saklanan kareleri ve taranan kareler
-  küçültülmüş olarak ana bulut hizmetine gider.
+- `TWIN_ANCHORS_ENABLED=false` varsayılandır. `/status` içindeki `twin_anchors_enabled` bu ayarı verir.
+- Açıkken ve `VLM_PROVIDER=openai_compat` iken aynı türden iki mobilyası olan odanın taramasında mobilyaların saklanan
+  kareleri ve taranan kareler küçültülmüş olarak ana bulut hizmetine gider. `VLM_PROVIDER=ollama` iken dışarı çıkmaz.
+
+## Bulutsuz çalışma ve kendiliğinden geçiş
+- **Kendiliğinden geçiş:** `VLM_LOCAL_FALLBACK_ENABLED=false` varsayılandır ve yalnızca `VLM_PROVIDER=openai_compat` iken etkilidir.
+  `pipeline._vision_provider` her taramanın başında, GPU kilidinden önce `cloud_ai.vision_available` ile ana hizmete sabit bir
+  metin gönderir. Kullanıcı verisi gitmez. İlk hata 4 sn sonra bir kez daha denenir. Bağlantı hatası, 401, 402, 403, 5xx ve
+  bozuk yanıt aynı sayılır. İkisi de başarısızsa `Settings.vlm_provider` iş bitene kadar `ollama` olur: ayrı eşya modeli, raf
+  listesi ve bütün görsel sorular aynı anda yerele döner. Gözlem `local_fallback=true` ile işaretlenir.
+  Tarama ortasında geçiş yapma, yarısı bulutta yarısı yerelde kalan sonuç karşılaştırılamaz. Kurulum (not, konuşma, denetim) kapsam dışıdır.
+- **Model seçimi:** Yerel soruları `VLM_MODEL` (4B) yanıtlar. `VLM_LARGE_MODEL=qwen3-vl:8b-instruct` doluysa yükleme ve kurulum onayı
+  ekranında "Güçlü yerel model (8B)" tuşu çıkar. Açıksa gözlem `large_local_model=true` ile kaydedilir ve `_vision_provider` o taramada
+  `vlm_model` yerine büyük modeli kullanır. Yeniden denemede seçim korunur. Tuş yalnızca tarama yerelde yapılabiliyorsa görünür
+  (`Settings.large_model_available`) ve bulutla yapılan taramayı değiştirmez. Tarama içinde model değiştirme: iki model birlikte sığmaz.
+- **Ölçüm:** 208 eşya sorusunda (104'ü odada var,
+  RTX 4060'a sığan ayarla) 8B 80, bulut 87, 4B 58 eşya buldu, üçü de olmayan eşya uydurmadı. "Nerede duruyor" (305 soru) 4B 230,
+  8B 228 ve kitap (118) 75, 74. `qwen3-vl:30b-a3b` 48'de kaldı: bulduklarının çoğunu onay adımında kendisi reddediyor.
+- **Bağlam:** `LOCAL_CONTEXT = 8192`. Arama veya ikiz ayrımı açıkken bütün yerel istekler aynı `num_ctx` ile gider, yoksa Ollama
+  modeli her değişimde yeniden yükler. Ollama her görseli en az yaklaşık 1000 token sayar. Bu yüzden en çok üç referans
+  gönderilir (`LOCAL_REFERENCES`). Parçalar ayrı mesajlardır, sıraları korunur.
+- **Arama:** Tek istek çalışır. Önce son yeri bu oda olan eşyalar, her eşya en net karede, sonra bulunamayanlar sıradaki karede
+  aranır. Arama `VLM_BUDGET_SECONDS` süresinin %70'ini kullanır (`LOCAL_SEARCH_SHARE`). %50 iken `odam` videosunda parfüme
+  sıra gelmedi. 8B bulamadığında JSON yerine düz `false` yazabiliyor, bu yerelde geçerli bir rettir. Bozuk yanıt yinelenmez.
+- **İkiz mobilya:** Bütün kareleri birlikte soran istem 8192 bağlama sığmaz. Her kutu `SINGLE` istemiyle iki kez, referansların
+  sırası değiştirilerek sorulur, iki cevap aynı mobilyayı göstermezse atanmaz. Bütün türler `LOCAL_SECONDS = 200` süresini paylaşır.
+  Aynı 45 yatak kutusunda, çelişen kutular atıldıktan sonra:
+
+| Referans karesi | Kutu | 8B: karar, doğru | 4B: karar, doğru |
+| --- | --- | --- | --- |
+| Yatağın çoğunu gösteriyor (üç düzen) | 69 | 61, **61** | 56, 52 |
+| Yatak uzakta veya yalnızca kenarı görünüyor | 21 | 15, 8 | 14, 10 |
+
+  Dört karelik toplu soru eklemek iyi referansta bir şey katmadı, kötü referansta da 18 kararın 12'sinde kaldı. Kötü referans
+  bulutta da zayıftır (16'da 11). İki oda videosunun canlı kayıttaki gerçek referanslarıyla gerçek mobilyalara verilen 22 kararın 21'i doğruydu,
+  yanlış tespit edilmiş iki kutuya da ad verildi. Hiçbiri eşya yerini bozmadı.
+- **Uçtan uca (26.12.2026):** Canlı kaydın kopyasında, RTX 4060 dizüstü, 13 referanslı eşya, üç ikiz çift. Süre videonun
+  tamamı içindir. İki videoda da yerel ve hibrit aynı eşyaya aynı yeri yazdı. Hibritin 11. eşyası adı yanlış kaydedilmiş "Kravatım"dır.
+
+| Video | Düzen | Yeri yazılan eşya | Süre | Tepe ekran kartı belleği (Windows'un ~0,9 GB'ı dahil) |
+| --- | --- | --- | --- | --- |
+| `odam2` | Bulut kapalı, arama ve ikiz ayrımı kapalı (eski hal) | 1 | 71 sn | 5,0 GB |
+| `odam2` | Bulut kapalı, 4B | 10 | 200 sn | 5,9 GB |
+| `odam2` | **Bulut kapalı, 8B** | **10** | 264 sn | 7,5 GB |
+| `odam2` | Hibrit | 11 | 78 sn | 1,8 GB |
+| `odam` | Bulut kapalı, arama ve ikiz ayrımı kapalı (eski hal) | 1 | 59 sn | 5,0 GB |
+| `odam` | Bulut kapalı, 4B | 8 | 255 sn | 6,1 GB |
+| `odam` | **Bulut kapalı, 8B** | **9** | 361 sn | 7,4 GB |
+| `odam` | Hibrit | 9 | 79 sn | 1,8 GB |
+
+- Kazancın büyük kısmı özelliği yerel modele açmaktan gelir, 8B'nin bu iki videoda 4B'ye üstünlüğü tek eşyadır (`odam` içindeki
+  parfüm, 4B süresi yettiği halde göremedi). Farkı 208 soruluk sınav gösterir: yalnızca 8B'nin bulduğu 25, yalnızca 4B'nin bulduğu 3 eşya.
+- Süre soru sayısından gelir: soru başına 2-5 sn, tarama başına 53-74 soru. Süre dolarsa sorulamayan eşya boş kalır.
+- **Kap ayarı:** `OLLAMA_NUM_PARALLEL=1`, `OLLAMA_FLASH_ATTENTION=1` ve `OLLAMA_KV_CACHE_TYPE=q8_0` 8B'nin işlemciye taşan
+  payını %22'den %14'e, eşya sorusunu 9,3 sn'den 6,6 sn'ye indirdi, 36 cevabın 36'sı aynı kaldı. 4B'de 60 yer sorusunun 59'u, 6 eşya
+  sorusunun 6'sı ve 8 sırt okumasının 6'sı, metin modelinde 6 yanıtın 5'i harfi harfine aynı, hızlar da eşit çıktı. 8B yer sorusunu 1,8 sn'de,
+  4B 1,0 sn'de yanıtlar. `ollama_cuda` birimi CUDA derlemesini saklar: birim yokken yeni kabın ilk sorusu 2-3 dakika sürer.
 
 ## Maliyet ölçümü (25.12.2026, akşam)
 Konuşmalı 108 MB'lık bir oda videosu, 10 bilinen eşya, sakin saat tarifesi, 1 $ = 51,51 TL. Öneri + referans + tarama toplamı.

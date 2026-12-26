@@ -1,4 +1,4 @@
-"""İki adımlı bulut aramasını geliştirme fotoğraflarında ölç. Dosya veya veritabanı kaydı oluşturma."""
+"""Referansla iki adımlı aramayı geliştirme fotoğraflarında ölç. VLM_PROVIDER ayarındaki modeli kullanır. Dosya veya veritabanı kaydı oluşturma."""
 
 import argparse
 from itertools import zip_longest
@@ -37,7 +37,7 @@ def evaluate_reference(folder: Path, prompts: list[str], limit: int | None = Non
 
     s = get_settings()
     if not s.reference_search_active:
-        raise ValueError("VLM_PROVIDER=openai_compat, VLM_REFERENCE_SEARCH_ENABLED=true ve pozitif süre bütçesi gerekli.")
+        raise ValueError("VLM_REFERENCE_SEARCH_ENABLED=true ve pozitif süre bütçesi gerekli.")
     with local_detector() as vision:
         crops = [reference_target(vision, open_media_image(path), prompts, s)[0] for path in refs]
 

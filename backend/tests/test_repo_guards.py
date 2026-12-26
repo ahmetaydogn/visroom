@@ -128,6 +128,12 @@ def test_docker_compose_security_and_vram_guards():
 
     # Metin ve görsel model birlikte 8 GB VRAM'e sığmaz.
     assert _environment(services["ollama"])["OLLAMA_MAX_LOADED_MODELS"] == "1"
+    # 8B görsel model bellek payını bu ayarlarla küçültür, q8_0 yalnızca flash attention ile etkindir.
+    assert {k: v for k, v in _environment(services["ollama"]).items() if k in (
+        "OLLAMA_NUM_PARALLEL", "OLLAMA_FLASH_ATTENTION", "OLLAMA_KV_CACHE_TYPE",
+    )} == {"OLLAMA_NUM_PARALLEL": "1", "OLLAMA_FLASH_ATTENTION": "1", "OLLAMA_KV_CACHE_TYPE": "q8_0"}
+    # Yeni kabın ilk sorusu CUDA derlemesini beklemesin.
+    assert "ollama_cuda:/root/.nv" in services["ollama"]["volumes"]
 
     for name in ("api", "worker"):
         service = services[name]

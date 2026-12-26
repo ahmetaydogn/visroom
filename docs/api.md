@@ -72,6 +72,10 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   `0006_status_at` göçü saat dilimli `observations.status_at` sütununu ekler. Eski satırlar `NULL` kalır,
   süre hesabında bu satırların `created_at` değeri kullanılır.
   `0007_anchor_photo` göçü boş kalabilen `anchors.image_path` ve `anchors.bbox` JSON sütunlarını ekler.
+  `0008_local_fallback` göçü `observations.local_fallback` ve `large_local_model` sütunlarını ekler. İlki bulut yanıt vermediği
+  için yerel modelle yapılan taramada, ikincisi yüklerken büyük yerel model seçildiğinde `true` olur. Eski satırlar `false` kalır.
+  Gözlem listesi ve ayrıntısı iki alanı da döndürür. `POST /observations`, `POST /observations/video` ve taslak onayı isteğe bağlı
+  `large_model` alır. `/status` içindeki `large_model_available` tuşun gösterilip gösterilmeyeceğini söyler.
 - `backend/app/jobs.py`: iki RQ kuyruğu. Worker kuyrukları `voice visroom` sırasıyla dinler ve sıra önceliktir:
   kullanıcının beklediği ses işleri fotoğraf, video ve referans işlerinden önce alınır. Süren iş bölünmez.
   `rq` her işi ayrı süreçte (fork) çalıştırır: `pipeline._vision` dahil modeller işler arasında bellekte kalmaz,

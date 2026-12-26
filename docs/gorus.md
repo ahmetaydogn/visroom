@@ -114,6 +114,7 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   **Denenip elenenler:** kelimeyle bulunan kutuları da yamayla karşılaştırmak (0,26'da ek kazanç yok), yalnızca maskeli
   tek gömme (13 yerine 11), 448 px tek gömme (14), maskesiz 224 px yama (14). YOLOE 26m ve 26l tespiti artırmıyor.
   `dinov2-base`: ayar setinde 17 yerine 20 doğru, görülmemiş 104 çiftte 80 yerine 74 doğru ve yabancı odalarda 2 yanlış.
+  DINOv3 küçük: ayar setinde berabere (19/21), yabancı odada 0 yanlış şartıyla görülmemiş 104 çiftte 80 yerine 77 doğru.
 - TV ünitesi kendi adıyla neredeyse bulunmaz. `vision.find_tv_stand` görüntüyü 1280 px'e küçültüp `imgsz=640` ile `tv`
   arar ve hemen altındaki geniş mobilyayı ünite sayar (`spatial.furniture_under_tv`). `tv` bilgisayar ekranını da bulur:
   üstünde klavye veya fare, önünde sandalye duran mobilya elenir. Tarama bunu yalnızca odada tek bir TV ünitesi
@@ -131,6 +132,8 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   İki oda videosunda, 45 yatak kutusuyla ölçüldü: bu kural 131 kararın 114'ünü verdi, 108'i doğruydu. Referans karesi
   yatağı iyi gösterdiğinde 98'de 97, yalnızca kenarını gösterdiğinde 16'da 11. **DINOv2 ile ayırmayı yeniden deneme**
   (%50-65, çevresiyle birlikte de). Tek soru %90, Qwen %79 kaldı.
+  Yerel modelde toplu soru yoktur, her kutu referansların sırası değiştirilerek iki kez tek başına sorulur
+  (`docs/bulut.md`, "Bulutsuz çalışma"). Sorulardan sonra Ollama boşaltılır, çünkü sıradaki derinlik modeliyle birlikte sığmaz.
 - Hangi ikiz olduğu bilinmeyen kutu `_Frame.undecided` içindedir. İçindeki eşyayı öteki mobilyanın "yanında" veya
   "altında" diye yazma (`_drop_near_undecided`).
 

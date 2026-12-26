@@ -1,11 +1,17 @@
 """İsteğe bağlı OpenAI uyumlu metin ve görsel sohbet istemcisi."""
 
+import logging
+import time
 import unicodedata
 from dataclasses import dataclass
 
 import httpx
 
 from .config import Settings, get_settings
+
+PROBE_TIMEOUT = 8.0
+PROBE_PAUSE = 4.0  # sn: kısa kopmada hemen yerel modele geçilmesin
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -100,3 +106,21 @@ def chat_completion(
     if text is None or not text.strip() or (key and key in text):
         raise ValueError("Bulut API boş veya beklenmeyen içerik döndürdü")
     return text
+
+
+def vision_available(s: Settings) -> bool:
+    """Ana görsel hizmet yanıt veriyor mu? Yalnızca sabit bir metin gönder, kullanıcı verisi gitmez.
+    Kopan bağlantı, biten bakiye ve reddedilen anahtar aynı sonucu verir. İkinci deneme kısa kopmaları ayırır."""
+    for attempt in range(2):
+        if attempt:
+            time.sleep(PROBE_PAUSE)
+        try:
+            chat_completion(
+                [{"role": "user", "content": "Reply with exactly one word: ok"}], model=s.cloud_vlm_model,
+                temperature=0, max_tokens=16, timeout=PROBE_TIMEOUT, settings=s,
+            )
+            return True
+        except (httpx.HTTPError, OSError, KeyError, TypeError, ValueError) as exc:
+            status = f", HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else ""
+            log.warning("Bulut görsel hizmeti yanıt vermedi (%s%s)", type(exc).__name__, status)
+    return False

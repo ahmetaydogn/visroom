@@ -74,6 +74,7 @@ class SetupConfirmation(BaseModel, extra="forbid"):
     anchors: list[SetupAnchor] = Field(default_factory=list)
     items: list[SetupItem] = Field(default_factory=list)
     scan: bool = True
+    large_model: bool = False
 
 
 # Çıktı şemaları girdi şemalarından türemez: eski kayıtlar okunurken yeni kurallara takılmasın.
@@ -209,6 +210,8 @@ class ObservationOut(BaseModel):
     created_at: datetime
     stalled: bool
     retryable: bool
+    local_fallback: bool  # bulut yanıt vermediği için yerel modelle tarandı
+    large_local_model: bool
 
     @field_serializer("error")
     def safe_error(self, value: str | None) -> str | None:
@@ -303,6 +306,7 @@ class SystemStatusOut(BaseModel):
     setup_note_enabled: bool
     twin_anchors_enabled: bool
     surface_check_enabled: bool
+    large_model_available: bool
     notebook_specialist_enabled: bool
     video_delete_raw_after_process: bool
     media_bytes: int

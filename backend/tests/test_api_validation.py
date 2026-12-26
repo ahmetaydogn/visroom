@@ -318,13 +318,14 @@ def test_upload_photo_commit_failure_no_enqueue_and_photo_removed(api, monkeypat
     assert list((tmp_path / "observations").glob("*")) == []
 
 
-def test_upload_photo_success_keeps_photo_and_enqueues(api, monkeypatch):
+@pytest.mark.parametrize("form, large", [({}, False), ({"large_model": "true"}, True), ({"large_model": "false"}, False)])
+def test_upload_photo_success_keeps_photo_and_enqueues(api, monkeypatch, form, large):
     client, db, _, tmp_path = api
     room = _room(client)
     enqueue = mock.Mock()
     monkeypatch.setattr(main.jobs, "enqueue_observation", enqueue)
-    r = client.post("/observations", data={"room_id": room}, files=_files())
-    assert r.status_code == 200
+    r = client.post("/observations", data={"room_id": room, **form}, files=_files())
+    assert r.status_code == 200 and r.json()["large_local_model"] is large
     enqueue.assert_called_once_with(r.json()["id"])
     assert len(list((tmp_path / "observations").glob("*"))) == 1
 

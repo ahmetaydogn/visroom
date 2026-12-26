@@ -4,7 +4,7 @@ import { File } from "node:buffer";
 import { readFileSync } from "node:fs";
 import { drawSetup, focusRoomHeading, locate, roomScene } from "../../web/assets/scene.js";
 import {
-  ageLabel, answerSummary, deletionLines, imageAllowed, parseStackTitles, privacy, scanError, scanLabel, scanTitle,
+  ageLabel, answerSummary, deletionLines, imageAllowed, localFallback, parseStackTitles, privacy, scanError, scanLabel, scanTitle,
   time, uploadLimits, visualProvider,
 } from "../../web/assets/format.js";
 import {
@@ -637,7 +637,7 @@ test("Konuşma listesi saniyeleri ve metni güvenle gösterir, sessiz video ile 
     const draft = { id, room_id: 7, room_name: "Salon", video: true, use_speech: true, speech,
       speech_failed: failed, photos: [], suggestions: [], status: "done" };
     await setup({ id: { draftId: id }, page, title: new Element("h1"), signal: new AbortController().signal,
-      api: async path => path.endsWith("/anchors") ? [] : draft, privacy: () => new Element("p") });
+      api: async path => path.endsWith("/anchors") ? [] : draft, privacy: () => new Element("p"), notice: () => new Element("p") });
     const details = tree(page).find(n => n.tag === "details");
     assert.equal(details.textContent, "Duyduklarım" + expected);
     assert.equal(details.open, !speech.length);
@@ -658,7 +658,7 @@ test("Notlu taslakta öneri bulunmasa da mevcut oda tek başına taranabilir", a
       if (!body) return path.endsWith("/anchors") ? [] : draft;
       calls.push([path, body]);
       return { room_id: 7 };
-    }, privacy: () => new Element("p"), selectRoom() {}, go() {} });
+    }, privacy: () => new Element("p"), notice: () => new Element("p"), selectRoom() {}, go() {} });
   assert.match(page.textContent, /<saat>.*Notunu işleyemedim\. Önerileri elle düzenleyebilirsin\./);
   const form = tree(page).find(n => n.tag === "form");
   form.elements = [];
@@ -697,7 +697,7 @@ test("Notlu öneriler grup başında görünür, genel eşya çizimi ve eksikler
     })),
   };
   await setup({ id: { draftId: id }, page, title: new Element("h1"), signal: controller.signal,
-    api: async () => draft, privacy: () => new Element("p") });
+    api: async () => draft, privacy: () => new Element("p"), notice: () => new Element("p") });
   const rows = tree(page).filter(n => n.className?.startsWith("proposal-row "));
   assert.deepEqual(rows.map(row => tree(row).find(n => n.type === "checkbox").name),
     ["select-note-3", "select-note-1", "select-note-4", "select-note-5", "select-note-2"]);
@@ -723,6 +723,8 @@ test("Onayda yalnız seçilen anahtarlar, adlar ve kitaplık rafı gönderilir",
     items: [{ key: "cup-1", name: "Kupa" }], scan: false,
   });
   assert.deepEqual(selectionBody(4, "Salon", true, []), { room_id: 4, anchors: [], items: [], scan: true });
+  assert.equal(selectionBody(4, "Salon", true, [], true).large_model, true);
+  assert.ok(!("large_model" in selectionBody(4, "Salon", false, [], true)));
 });
 
 test("Kayıtlı eşya kesitleri ayrı sayılır, boş gruplar düğmede gösterilmez", () => {
@@ -817,7 +819,7 @@ for (const view of [scans, scan]) {
     });
     await view({
       id: view === scan ? 7 : undefined, page, signal, title: new Element("h1"),
-      privacy: () => new Element("p"), api: (...args) => request(signal, ...args),
+      privacy: () => new Element("p"), notice: () => new Element("p"), api: (...args) => request(signal, ...args),
       go: path => navigation.push(path), reload: () => navigation.push("yenile"),
     });
     await new Promise(resolve => setImmediate(resolve));
@@ -850,7 +852,7 @@ test("Tarama, raftan okunanları seçer, düzenlemeyi hatada korur ve ekledikten
   let reads = 0, refreshes = 0;
   await scan({
     id: 5, signal: new AbortController().signal, page, title: new Element("h1"),
-    privacy: () => new Element("p"), refresh: () => refreshes++,
+    privacy: () => new Element("p"), notice: () => new Element("p"), refresh: () => refreshes++,
     api: async (path, body) => {
       if (path === "/rooms") return [{ id: 2, name: "Oda" }];
       if (path === "/observations/5") return { room_id: 2, status: "done", source: "video" };
@@ -912,7 +914,7 @@ test("Adayı olmayan taramada kitap bölümü çizilmez", async t => {
   const page = new Element("div");
   await scan({ id: 4, page, title: new Element("h1"), signal: new AbortController().signal,
     api: async path => path === "/observations/4" ? { status: "done", source: "photo" } : [],
-    privacy: () => new Element("p") });
+    privacy: () => new Element("p"), notice: () => new Element("p") });
   assert.match(page.textContent, /Sonuçlar/);
   assert.doesNotMatch(page.textContent, /Raftan okunan kitaplar|Durumu yenile/);
 });
@@ -960,7 +962,7 @@ test("Kurulumda seçim, kutu odağı, adlar ve tarama tercihi yenilemede korunur
   const calls = [];
   async function render() {
     const page = new Element("div");
-    await setup({ id: { draftId: id }, page, title: new Element("h1"), signal: controller.signal,
+    await setup({ id: { draftId: id }, page, title: new Element("h1"), signal: controller.signal, notice: () => new Element("p"),
       api: async (path, body) => {
         if (!body) {
           calls.push(path);
@@ -1089,7 +1091,7 @@ test("Şüpheli öneri grubunun sonuna gelir, notu görünür ve kullanıcı se�
   };
   const page = new Element("main");
   await setup({ id: { draftId: id }, page, title: new Element("h1"), signal: controller.signal,
-    api: async () => draft, privacy: () => new Element("p") });
+    api: async () => draft, privacy: () => new Element("p"), notice: () => new Element("p") });
   const rows = tree(page).filter(n => n.className?.startsWith("proposal-row "));
   const checks = rows.map(row => tree(row).find(n => n.type === "checkbox"));
   assert.deepEqual(checks.map(n => n["aria-label"]),
@@ -1147,7 +1149,7 @@ test("Yalnızca elenenlerin bulunduğu karenin düğmesi gizlenir, nottaki eşya
     };
     const page = new Element("main");
     await setup({ id: { draftId: id }, page, title: new Element("h1"), signal: controller.signal,
-      api: async path => path.startsWith("/room-drafts") ? draft : [], privacy: () => new Element("p") });
+      api: async path => path.startsWith("/room-drafts") ? draft : [], privacy: () => new Element("p"), notice: () => new Element("p") });
     const details = tree(page).find(n => n.tag === "details");
     assert.match(details.textContent, /Bardak/);
     assert.doesNotMatch(details.textContent, /Kalemim/);
@@ -1184,7 +1186,7 @@ test("Videoda yalnız önerili kareler açılır, ilk öneri ve sekme özgün ka
     };
     const page = new Element("main");
     await setup({ id: { draftId: id }, page, title: new Element("h1"), signal: controller.signal,
-      api: async () => draft, privacy: () => new Element("p") });
+      api: async () => draft, privacy: () => new Element("p"), notice: () => new Element("p") });
     const tabs = tree(page).filter(n => n.tag === "button" && n.textContent.startsWith("Kare "));
     const sorted = [...indices].sort((a, b) => a - b);
     assert.deepEqual(tabs.map(n => n.textContent), sorted.map(i => "Kare " + (i + 1)));
@@ -1709,7 +1711,7 @@ test("İkinci mobilya ayarı açıkken eksikler ve çoklu mobilya ipucu güncell
   for (const status of [undefined, { twin_anchors_enabled: false }]) {
     const page = new Element("main");
     await setup({ id: { draftId: id }, page, title: new Element("h1"), signal: controller.signal, status,
-      api: async () => draft, privacy: () => new Element("p") });
+      api: async () => draft, privacy: () => new Element("p"), notice: () => new Element("p") });
     assert.ok(page.textContent.includes(
       "Görüntüde bulamamış olabilirim. Bir odaya aynı türden ikinci mobilyayı da şimdilik ekleyemiyorum."));
     assert.ok(page.textContent.includes("Bu fotoğrafta 2 yatak görünüyor. Şimdilik biri eklenebilir."));
@@ -1717,10 +1719,75 @@ test("İkinci mobilya ayarı açıkken eksikler ve çoklu mobilya ipucu güncell
 
   const page = new Element("main");
   await setup({ id: { draftId: id }, page, title: new Element("h1"), signal: controller.signal,
-    status: { twin_anchors_enabled: true }, api: async () => draft, privacy: () => new Element("p") });
+    status: { twin_anchors_enabled: true }, api: async () => draft, privacy: () => new Element("p"), notice: () => new Element("p") });
   assert.ok(page.textContent.includes(
     "Görüntüde bulamamış olabilirim. Aynı türden iki mobilya, biri senin biri başkasınınsa eklenebiliyor."));
   assert.ok(page.textContent.includes(
     "Bu fotoğrafta 2 yatak görünüyor. İkisini de eklemek için notunda veya konuşmanda ikisini de adıyla söyle."));
   assert.ok(page.textContent.includes("Bu fotoğrafta 2 bardak görünüyor. Şimdilik biri eklenebilir."));
+});
+
+test("Yerel modelle yapılan tarama sürerken ve bitince söylenir", () => {
+  const obs = { status: "done", local_fallback: true };
+  assert.match(localFallback({ ...obs, status: "processing" }, true), /bu bilgisayardaki modelle sürüyor/);
+  assert.match(localFallback(obs, false), /bu bilgisayardaki modelle yapıldı.*eksik/);
+  assert.match(localFallback({ ...obs, large_local_model: true }, false), /güçlü modelle \(8B\) yapıldı/);
+  assert.equal(localFallback({ ...obs, status: "failed" }, false), "");
+  assert.equal(localFallback({ ...obs, local_fallback: false }, true), "");
+});
+
+test("Güçlü yerel model tuşu yalnızca işe yarayacağı zaman çıkar, seçim hatırlanır ve taramayla gider", async t => {
+  const Element = stubDom(t);
+  const stored = new Map();
+  const old = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value),
+  } });
+  t.after(() => { if (old) Object.defineProperty(globalThis, "localStorage", old); else delete globalThis.localStorage; });
+  const status = { max_upload_bytes: 5, video_max_upload_bytes: 5, vlm_provider: "openai_compat" };
+  async function open() {
+    const page = new Element("main"), calls = [], updates = [];
+    await scans({ id: {}, page, title: new Element("h1"), signal: new AbortController().signal, status,
+      notice(format) {
+        const node = new Element("p");
+        const update = () => { node.textContent = format(status); };
+        updates.push(update);
+        update();
+        return node;
+      },
+      privacy: () => "", go() {}, selectRoom() {},
+      api: async (path, body) => {
+        if (!body) return path === "/rooms" ? [{ id: 7, name: "Salon" }] : [];
+        calls.push(body);
+        return { id: 1, room_id: 7 };
+      },
+    });
+    const find = fn => tree(page).find(fn);
+    const form = find(n => n.tag === "form");
+    form.elements = [];
+    find(n => n.type === "file").files = [new File(["123"], "oda.jpg")];
+    return { page, calls, updates, control: find(n => n.name === "large_model"),
+      send: () => form.onsubmit({ preventDefault() {} }) };
+  }
+  let view = await open();
+  assert.ok(view.control.disabled && !view.control.checked && !view.page.textContent.includes("Açıkken 8B"));
+  status.large_model_available = true;
+  view.updates.forEach(update => update());
+  assert.ok(!view.control.disabled && view.control.role === "switch");
+  assert.match(view.page.textContent, /Yalnızca bulut hizmetine ulaşılamadığında.*Açıkken 8B.*Kapalıyken.*4B/);
+  await view.send();
+  assert.ok(!view.calls[0].has("large_model"));
+  view.control.checked = true;
+  view.control.dispatchEvent(new Event("change"));
+  await view.send();
+  assert.equal(view.calls[1].get("large_model"), "true");
+  status.vlm_provider = "ollama";
+  view = await open();
+  assert.ok(view.control.checked);
+  assert.doesNotMatch(view.page.textContent, /bulut hizmetine ulaşılamadığında/);
+  // Tuş gizliyken eski seçim gönderilmez.
+  status.large_model_available = false;
+  view.updates.forEach(update => update());
+  await view.send();
+  assert.ok(!view.calls[0].has("large_model"));
 });

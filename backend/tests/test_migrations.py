@@ -68,13 +68,15 @@ def _assert_schema(eng):
     assert bbox["nullable"] and isinstance(bbox["type"], JSON)
     books = next(c for c in inspector.get_columns("observations") if c["name"] == "book_candidates")
     assert books["nullable"] and isinstance(books["type"], JSON)
+    local = [c for c in inspector.get_columns("observations") if c["name"] in ("local_fallback", "large_local_model")]
+    assert len(local) == 2 and not any(c["nullable"] for c in local)
     anchor_image = next(c for c in inspector.get_columns("anchors") if c["name"] == "image_path")
     assert anchor_image["nullable"] and anchor_image["type"].length == 500
     anchor_bbox = next(c for c in inspector.get_columns("anchors") if c["name"] == "bbox")
     assert anchor_bbox["nullable"] and isinstance(anchor_bbox["type"], JSON)
     with eng.connect() as connection:
         version = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert version == "0007_anchor_photo"
+        assert version == "0008_local_fallback"
 
 
 def _seed(eng):
@@ -131,6 +133,8 @@ def test_init_stamps_legacy_database_without_data_loss(eng):
         connection.exec_driver_sql("ALTER TABLE item_references DROP COLUMN bbox")
         connection.exec_driver_sql("ALTER TABLE observations DROP COLUMN book_candidates")
         connection.exec_driver_sql("ALTER TABLE observations DROP COLUMN status_at")
+        connection.exec_driver_sql("ALTER TABLE observations DROP COLUMN local_fallback")
+        connection.exec_driver_sql("ALTER TABLE observations DROP COLUMN large_local_model")
         connection.exec_driver_sql("ALTER TABLE anchors DROP COLUMN image_path")
         connection.exec_driver_sql("ALTER TABLE anchors DROP COLUMN bbox")
         for name in FK_INDEXES:
@@ -145,7 +149,7 @@ def test_init_stamps_legacy_database_without_data_loss(eng):
     _assert_schema(eng)
     before["sightings"] = [(*row, None) for row in before["sightings"]]
     before["item_references"] = [(*row, None) for row in before["item_references"]]
-    before["observations"] = [(*row, None, None) for row in before["observations"]]
+    before["observations"] = [(*row, None, None, 0, 0) for row in before["observations"]]
     before["anchors"] = [(*row, None, None) for row in before["anchors"]]
     assert _snapshot(eng) == before
 
@@ -165,6 +169,8 @@ def test_upgrade_downgrade_upgrade(eng):
         cfg.attributes["connection"] = connection
         command.upgrade(cfg, "head")
         assert set(inspect(connection).get_table_names()) == TABLES | {"alembic_version"}
+        command.downgrade(cfg, "0007_anchor_photo")
+        assert not {"local_fallback", "large_local_model"} & {c["name"] for c in inspect(connection).get_columns("observations")}
         command.downgrade(cfg, "0006_status_at")
         assert not {"image_path", "bbox"} & {c["name"] for c in inspect(connection).get_columns("anchors")}
         assert "status_at" in {c["name"] for c in inspect(connection).get_columns("observations")}

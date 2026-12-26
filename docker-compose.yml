@@ -94,11 +94,16 @@ services:
     image: ollama/ollama
     restart: unless-stopped
     ports: ["127.0.0.1:11434:11434"]
-    volumes: [ollama:/root/.ollama]
+    # Ollama ilk soruda CUDA çekirdeklerini 2-3 dakika derler. Derleme kalıcı olmazsa yeni kabın ilk sorusu süre sınırına takılır.
+    volumes: [ollama:/root/.ollama, "ollama_cuda:/root/.nv"]
     environment:
       OLLAMA_KEEP_ALIVE: "2m"   # soru yoksa modeli VRAM'den at
       # Aynı anda tek model: metin LLM'i (~3.2 GB) ile görsel model (~3.5 GB) birlikte 8 GB'a sığmaz.
       OLLAMA_MAX_LOADED_MODELS: "1"
+      # qwen3-vl:8b 8 GB'a tam sığmaz. Bu üç ayar işlemciye taşan payı %22'den %14'e, eşya sorusunu 9,3 sn'den 6,6 sn'ye indirir.
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_FLASH_ATTENTION: "1"
+      OLLAMA_KV_CACHE_TYPE: "q8_0"
     deploy:
       resources:
         reservations:
@@ -109,3 +114,4 @@ volumes:
   redisdata:
   models:
   ollama:
+  ollama_cuda:

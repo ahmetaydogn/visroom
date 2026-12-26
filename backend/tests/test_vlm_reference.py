@@ -213,12 +213,12 @@ def test_deadline_even_after_final_response(cloud, seconds, calls, monkeypatch):
     assert [c.kwargs["timeout"] for c in cloud.call_args_list] == [seconds - i for i in range(calls)]
 
 
-@pytest.mark.parametrize("provider, enabled", [("ollama", True), ("openai_compat", False)])
-def test_no_implicit_upload(cloud, ollama_post, monkeypatch, provider, enabled):
+@pytest.mark.parametrize("provider", ["ollama", "openai_compat"])
+def test_no_search_without_opt_in(cloud, ollama_post, monkeypatch, provider):
     monkeypatch.delenv("VLM_REFERENCE_SEARCH_ENABLED", raising=False)
     assert Settings().vlm_reference_search_enabled is False
     get_settings().vlm_provider = provider
-    get_settings().vlm_reference_search_enabled = enabled
+    get_settings().vlm_reference_search_enabled = False
     monkeypatch.setattr(vlm, "_encode", Mock())
     assert search() is None
     vlm._encode.assert_not_called()

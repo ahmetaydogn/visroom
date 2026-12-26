@@ -425,8 +425,8 @@ async def client(db_session, tmp_path, monkeypatch, room):
         yield api
 
 
-async def _upload(client, name="oda.mp4", mime="video/mp4", room_id=1, data=b"video"):
-    return await client.post("/observations/video", data={"room_id": room_id}, files={"video": (name, data, mime)})
+async def _upload(client, name="oda.mp4", mime="video/mp4", room_id=1, data=b"video", **form):
+    return await client.post("/observations/video", data={"room_id": room_id, **form}, files={"video": (name, data, mime)})
 
 
 @pytest.mark.anyio
@@ -453,6 +453,10 @@ class TestVideoAPI:
         jobs.enqueue_observation.assert_called_once_with(obs.id)
         current = (await client.get(f"/observations/{obs.id}")).json()
         assert current["id"] == obs.id and current["status"] == "queued" and current["error"] is None
+        assert current["large_local_model"] is False
+
+    async def test_upload_keeps_local_model_choice(self, client, db_session):
+        assert (await _upload(client, large_model="true")).json()["large_local_model"] is True
 
     async def test_missing_room(self, client, tmp_path):
         result = await _upload(client, room_id=2)

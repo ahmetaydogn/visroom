@@ -1,15 +1,16 @@
 """Aynı istemi paylaşan iki mobilyayı ("Yatağım", "Arkadaşımın yatağı") saklanan karelerinden ayırt et.
 
 İki oda videosundaki 45 yatak kutusunda DINOv2 yazı tura düzeyindeydi (%50-65). Ana bulut modeline aynı soruyu iki ayrı
-biçimde sorup yalnızca aynı cevabı kabul etmek 131 kutunun 114'ünde karar verdi, 108'i doğruydu."""
+biçimde sorup yalnızca aynı cevabı kabul etmek 131 kutunun 114'ünde karar verdi, 108'i doğruydu.
+Bütün kareler yerel modelin bağlamına sığmaz. Orada her kutu A ve B yer değiştirerek iki kez tek başına sorulur."""
 
 import logging
 from collections.abc import Sequence
+from contextlib import nullcontext
 from typing import NamedTuple
 
 from PIL import Image, ImageDraw, ImageFont
 
-from .. import cloud_ai
 from ..config import Settings
 from ..media import open_media_image, resolve_media_path
 from ..models import Anchor
@@ -23,6 +24,7 @@ log = logging.getLogger(__name__)
 SIDE = 768
 MAX_FRAMES = 10
 SECONDS = 45
+LOCAL_SECONDS = 200  # yerel model tek tek yanıtlar (soru başına 2-3 sn), bütün mobilya türleri bu süreyi paylaşır
 
 # Ölçülen istemler yatak içindir. Diğer türlerde yalnızca bakılacak parçalar değişir.
 CUES = {"bed": ("Bedding and small objects", "the headboard, the bed frame")}
@@ -127,10 +129,7 @@ def _text(value: str) -> dict:
 def _ask(settings: Settings, content: list[dict], tokens: int) -> str:
     if (timeout := vlm._request_timeout()) <= 0:
         raise TimeoutError
-    return cloud_ai.chat_completion(
-        [{"role": "user", "content": content}], model=settings.cloud_vlm_model, settings=settings,
-        temperature=0, max_tokens=tokens, timeout=timeout,
-    )
+    return vlm.ask_parts(settings, content, max_tokens=tokens, timeout=timeout)
 
 
 def _resolve_group(
@@ -139,36 +138,46 @@ def _resolve_group(
     changing, parts = CUES.get(noun, DEFAULT_CUES)
     words = {"noun": noun, "Noun": noun.capitalize(), "changing": changing, "parts": parts}
     first, second = references
-    batch = [_text(f"Reference photo of {noun} A (inside the red box):"), first,
-             _text(f"Reference photo of {noun} B (inside the red box):"), second]
-    for number, frame in enumerate(sorted({c.frame for c in candidates}), 1):
-        boxes = [(c.box, str(i)) for i, c in enumerate(candidates, 1) if c.frame == frame]
-        batch += [_text(f"NEW photo {number}:"), _photo(images[frame], boxes)]
-    batch.append(_text(BATCH.format(**words)))
-    # Ters sıra: model ilk gösterilen mobilyaya eğilim gösterirse iki cevap çelişir ve kutu atanmaz.
-    head = [_text(f"Photo of {noun} A (inside the red box):"), second,
-            _text(f"Photo of {noun} B (inside the red box):"), first, _text("NEW photo:")]
     failures: list[str] = []
+
+    def batch() -> list[dict]:
+        content = [_text(f"Reference photo of {noun} A (inside the red box):"), first,
+                   _text(f"Reference photo of {noun} B (inside the red box):"), second]
+        for number, frame in enumerate(sorted({c.frame for c in candidates}), 1):
+            boxes = [(c.box, str(i)) for i, c in enumerate(candidates, 1) if c.frame == frame]
+            content += [_text(f"NEW photo {number}:"), _photo(images[frame], boxes)]
+        return [*content, _text(BATCH.format(**words))]
+
+    def single(c: Candidate, a: dict, b: dict) -> list[dict]:
+        return [_text(f"Photo of {noun} A (inside the red box):"), a, _text(f"Photo of {noun} B (inside the red box):"), b,
+                _text("NEW photo:"), _photo(images[c.frame], [(c.box, "")]), _text(SINGLE.format(**words))]
+
+    def ask_twice(c: Candidate) -> tuple[str | None, str | None]:
+        straight = read_single(_ask(settings, single(c, first, second), 60))
+        return (straight, read_single(_ask(settings, single(c, second, first), 60))) if straight else (None, None)
 
     def answer(pool, future, read, empty):
         try:
-            text = pool.result(future)
-            return read(text) if text is not None else empty
+            result = pool.result(future)
+            return read(result) if result is not None else empty
         except JobTimeoutException:
             raise
         except Exception as exc:
             failures.append(type(exc).__name__)
             return empty
 
-    with vlm.vlm_budget(SECONDS), vlm.VlmPool(8) as pool:
-        whole = pool.submit(_ask, settings, batch, 500)
-        each = [
-            pool.submit(_ask, settings, [*head, _photo(images[c.frame], [(c.box, "")]), _text(SINGLE.format(**words))], 60)
-            for c in candidates
-        ]
-        count = len(candidates)
-        batch_sides = answer(pool, whole, lambda text: read_batch(text, count), [None] * count)
-        single_sides = [answer(pool, future, read_single, None) for future in each]
+    # İkinci soruda sıra terstir: model ilk gösterilen mobilyaya eğilim gösterirse iki cevap çelişir ve kutu atanmaz.
+    if settings.vlm_provider == "ollama":
+        with vlm.VlmPool(1) as pool:
+            pairs = [pool.submit(ask_twice, c) for c in candidates]
+            batch_sides, single_sides = zip(*(answer(pool, future, tuple, (None, None)) for future in pairs))
+    else:
+        with vlm.vlm_budget(SECONDS), vlm.VlmPool(8) as pool:
+            count = len(candidates)
+            whole = pool.submit(_ask, settings, batch(), 500)
+            each = [pool.submit(_ask, settings, single(c, second, first), 60) for c in candidates]
+            batch_sides = answer(pool, whole, lambda text: read_batch(text, count), [None] * count)
+            single_sides = [answer(pool, future, read_single, None) for future in each]
     if failures:
         log.warning("%s ayırt edilirken %d soru yanıtsız kaldı (%s)", noun, len(failures), failures[0])
     return drop_conflicts(candidates, agreed(batch_sides, single_sides))
@@ -178,9 +187,16 @@ def resolve_twins(
     frames: Sequence[tuple[Image.Image, Sequence[Detection]]], groups: dict[str, list[Anchor]], settings: Settings,
 ) -> list[dict[int, int]]:
     """Her kare için tespit sırası → çapa kimliği. Karar verilemeyen kutu sonuçta yer almaz."""
-    result: list[dict[int, int]] = [{} for _ in frames]
     if not settings.twin_anchors_active:
-        return result
+        return [{} for _ in frames]
+    with vlm.vlm_budget(LOCAL_SECONDS) if settings.vlm_provider == "ollama" else nullcontext():
+        return _resolve_groups(frames, groups, settings)
+
+
+def _resolve_groups(
+    frames: Sequence[tuple[Image.Image, Sequence[Detection]]], groups: dict[str, list[Anchor]], settings: Settings,
+) -> list[dict[int, int]]:
+    result: list[dict[int, int]] = [{} for _ in frames]
     for prompt, group in groups.items():
         if len(group) != 2 or all(a.embedding is not None for a in group):
             continue

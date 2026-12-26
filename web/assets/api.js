@@ -134,7 +134,7 @@ export function mediaKind(file, field) {
   throw new Feedback("Desteklenen bir fotoğraf veya video seç.", field);
 }
 
-export function scanUpload(file, status, roomId, note = "", useSpeech = false) {
+export function scanUpload(file, status, roomId, note = "", useSpeech = false, largeModel = false) {
   if (!roomId) throw new Feedback("Taranacak odayı seç.", "room_id");
   const room = requireRoom(roomId);
   if (!file) throw new Feedback("Bir fotoğraf veya video seç.", "media");
@@ -149,6 +149,7 @@ export function scanUpload(file, status, roomId, note = "", useSpeech = false) {
     body.append(video ? "video" : "images", file);
     return ["/room-drafts", body];
   }
+  if (largeModel) body.append("large_model", "true");
   body.append(video ? "video" : "image", file);
   return [video ? "/observations/video" : "/observations", body];
 }

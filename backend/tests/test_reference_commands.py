@@ -83,10 +83,10 @@ def test_holdout_rejected_before_read_or_model(dataset, marker, monkeypatch):
     evaluation.local_detector.assert_not_called()
 
 
-@pytest.mark.parametrize("provider, enabled", [("ollama", True), ("openai_compat", False)])
-def test_measurement_requires_cloud_opt_in(dataset, provider, enabled):
+@pytest.mark.parametrize("provider", ["ollama", "openai_compat"])
+def test_measurement_requires_opt_in(dataset, provider):
     get_settings().vlm_provider = provider
-    get_settings().vlm_reference_search_enabled = enabled
+    get_settings().vlm_reference_search_enabled = False
     with pytest.raises(ValueError, match="VLM_REFERENCE_SEARCH_ENABLED"):
         evaluation.evaluate_reference(dataset, ["thermos"])
     evaluation.local_detector.assert_not_called()

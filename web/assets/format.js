@@ -102,6 +102,14 @@ function scanProvider(status) {
   return status.vlm_provider;
 }
 
+export function localFallback(obs, running) {
+  if (!obs.local_fallback || !(running || obs.status === "done")) return "";
+  const model = obs.large_local_model ? "güçlü modelle (8B)" : "modelle";
+  return "Bulut hizmetine ulaşılamadı. " + (running
+    ? `Tarama bu bilgisayardaki ${model} sürüyor, birkaç dakika uzayabilir.`
+    : `Bu tarama bu bilgisayardaki ${model} yapıldı, bazı eşyalar eksik kalmış olabilir.`);
+}
+
 export function privacy(status, scan = false) {
   const provider = scan ? scanProvider(status) : status?.llm_provider;
   if (provider === "ollama" || provider === "off") {

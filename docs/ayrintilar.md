@@ -274,6 +274,7 @@ cp .env.example .env
 docker compose up -d --build
 docker compose exec ollama ollama pull qwen3:4b-instruct-2507-q4_K_M  # Türkçe yanıtlar, yaklaşık 2,5 GB
 docker compose exec ollama ollama pull qwen3-vl:4b-instruct           # Görsel doğrulama ve OCR, yaklaşık 3,3 GB
+# Bulutsuz eşya arama ve ikiz mobilya ayrımı için isteğe bağlı, yaklaşık 6,2 GB: ollama pull qwen3-vl:8b-instruct
 ```
 
 [Web arayüzünü açın](http://localhost:8000) · [API belgelerini inceleyin](http://localhost:8000/docs)
@@ -339,6 +340,41 @@ Uygulamadan önce `backend/alembic/versions/` altındaki dosyanın her iki yön�
 
 **Ses kaydı ve video dosyası yerelde kalır.** VLM için görüntü kabul eden bir model seçin. Dış sunucularda HTTPS zorunludur. `CLOUD_API_KEY` ve `OPENROUTER_API_KEY` değerlerini yalnızca `.env` içinde tutun. OpenRouter örneğini [`.env.example`](../.env.example) dosyasında bulabilirsiniz. Değişiklikleri `docker compose up -d api worker` ile uygulayın.
 
+#### Bulut yanıt vermediğinde yerel modelle tarama (A30)
+
+`VLM_LOCAL_FALLBACK_ENABLED=false` varsayılandır. Bulut kullanırken internet kesilince de tarama yapabilmek için önce yaklaşık 6,2 GB'lık modeli indirin:
+
+```bash
+docker compose exec ollama ollama pull qwen3-vl:8b-instruct
+```
+
+Ardından `.env` içine `VLM_LARGE_MODEL=qwen3-vl:8b-instruct` ve `VLM_LOCAL_FALLBACK_ENABLED=true` yazıp `docker compose up -d api worker` çalıştırın.
+
+Yükleme ekranında **Güçlü yerel model (8B)** tuşu çıkar. Açıkken yerel taramayı 8B, kapalıyken `VLM_MODEL` ile seçilen 4B yapar. Tarayıcı seçimi hatırlar. Bulut çalışıyorsa tuşun etkisi yoktur.
+
+- Her taramanın başında ana bulut hizmetine kullanıcı verisi içermeyen kısa bir deneme isteği gider. Hata gelirse 4 saniye sonra bir kez daha denenir.
+- İki deneme de başarısızsa taramanın tamamı bu bilgisayarda yapılır. Bağlantının kopması, bakiyenin bitmesi ve anahtarın reddedilmesi aynı şekilde ele alınır.
+- Sonuç ekranı ve tarama geçmişi taramanın yerel modelle yapıldığını gösterir.
+- Bağlantı taramanın ortasında koparsa sorulamayan eşya boş bırakılır, yarıda yerele geçilmez.
+- Oda kurma ekranındaki not, konuşma ve öneri denetimi bulut ister, yerele geçmez.
+
+Aynı iki oda videosunda, canlı kaydın kopyasında ve RTX 4060 dizüstü ekran kartında ölçüldü:
+
+| Video | Düzen | Yeri yazılan eşya | Süre | Tepe ekran kartı belleği |
+| --- | --- | --- | --- | --- |
+| `odam2` | Bulut kapalı, arama ve ikiz ayrımı kapalı (eski hal) | 1 | 71 sn | 5,0 GB |
+| `odam2` | Bulut kapalı, 4B | 10 | 200 sn | 5,9 GB |
+| `odam2` | **Bulut kapalı, 8B** | **10** | 264 sn | 7,5 GB |
+| `odam2` | Hibrit | 11 | 78 sn | 1,8 GB |
+| `odam` | Bulut kapalı, arama ve ikiz ayrımı kapalı (eski hal) | 1 | 59 sn | 5,0 GB |
+| `odam` | Bulut kapalı, 4B | 8 | 255 sn | 6,1 GB |
+| `odam` | **Bulut kapalı, 8B** | **9** | 361 sn | 7,4 GB |
+| `odam` | Hibrit | 9 | 79 sn | 1,8 GB |
+
+`odam2` satırındaki 11. eşya, adı yanlış kaydedilmiş bir eşyadır. Diğer bütün eşyalar iki düzende de aynı yere yazıldı. İki video da geliştirme verisidir, sonuç genellemeyi ölçmez.
+
+Bulutu hiç kullanmadan aynı taramayı yapmak için `VLM_PROVIDER=ollama`, `VLM_REFERENCE_SEARCH_ENABLED=true` ve gerekiyorsa `TWIN_ANCHORS_ENABLED=true` seçin.
+
 #### Eşya soruları için ayrı bir model (A14)
 
 Varsayılan `ITEM_VLM_MODEL=` ayarında tüm görsel sorular seçtiğiniz VLM'e gider. Bulut VLM kullanıyorsanız maliyeti düşürmek için “üstünde mi?” sorularını, eksik eşya taramasını, referansla aramayı ve kurulum önerilerinin denetimini ayrı bir hizmete yönlendirebilirsiniz. Bu hizmet yukarıdaki tabloda ilgili işlem için belirtilen görüntüleri ve istemleri alır. Kitap sırtlarını ve raf listesini ana görsel model işler. Metin yanıtları için `LLM_PROVIDER` seçiminiz korunur.
@@ -384,7 +420,7 @@ Değişiklikleri `docker compose up -d worker` ile uygulayın.
 
 ### Referansla kişisel eşya arama
 
-`VLM_REFERENCE_SEARCH_ENABLED=false` varsayılandır. Arama yalnızca bu ayar açıkken, `VLM_PROVIDER=openai_compat` seçiliyken ve süre bütçesi pozitifken çalışır. `GET /status` yanıtındaki `vlm_reference_search_enabled` bu üç koşulu birlikte gösterir. `VLM_ENABLED` konum doğrulamasını ve kitap okumayı, `VLM_MISSING_ITEMS_ENABLED` referanssız eşya aramasını ayrı ayrı yönetir.
+`VLM_REFERENCE_SEARCH_ENABLED=false` varsayılandır. Arama bu ayar açıkken ve süre bütçesi pozitifken çalışır. `GET /status` yanıtındaki `vlm_reference_search_enabled` bu iki koşulu birlikte gösterir. Soruları `VLM_PROVIDER` ile seçilen model yanıtlar. Yerelde `VLM_MODEL=qwen3-vl:8b-instruct` önerilir. `VLM_ENABLED` konum doğrulamasını ve kitap okumayı, `VLM_MISSING_ITEMS_ENABLED` referanssız eşya aramasını ayrı ayrı yönetir.
 
 Worker yerel eşleştirmenin bulamadığı, gömmesi hazır kişisel eşyaları arar. Kitaplar ve yığın üyeleri kapsam dışıdır. Konumu belirsiz bir tespit de eşyanın görüldüğü anlamına gelir. Videoda tek bir karede bile tespit varsa o eşya yeniden aranmaz.
 
@@ -392,9 +428,9 @@ Worker yerel eşleştirmenin bulamadığı, gömmesi hazır kişisel eşyaları 
 2. Model, kutunun her yanında %15 pay bırakılarak alınan kesiti aynı referanslarla karşılaştırır. İkinci onay gelmezse veya kutu başka bir eşya ya da çapayla çakışırsa (IoU ≥ 0,50) aday elenir.
 3. Konum geometriyle ve açıksa mevcut VLM doğrulamasıyla belirlenir. Belirsiz konum kaydedilmez. Kanıt karesinde eşya kutusu çizilir. Kayıtta `detail.source=vlm_reference` ve güven 0,70 olur.
 
-Aynı anda en çok altı farklı eşya aranır. Yanıtlar hangi sırada gelirse gelsin kutular küçük eşya kimliğinden başlayarak değerlendirilir. Videoda her eşya için çapa görünen en net `VIDEO_MAX_MISSING_VLM_FRAMES` kare sırayla denenir. Kutu çakışırsa sıradaki kareye geçilir. İlk kabulde o eşya için arama durur. `0` iki aramayı da yalnızca videoda kapatır. Aramaya doğrudan ana modelle başlanırsa bozuk yanıt aynı adımda bir kez yinelenir. Tüm çağrılar gözlemin `VLM_BUDGET_SECONDS` süresini paylaşır.
+Bulutta aynı anda en çok altı farklı eşya aranır. Yerel model eşyaları sırayla arar. Yanıtlar hangi sırada gelirse gelsin kutular küçük eşya kimliğinden başlayarak değerlendirilir. Videoda her eşya için çapa görünen en net `VIDEO_MAX_MISSING_VLM_FRAMES` kare sırayla denenir. Kutu çakışırsa sıradaki kareye geçilir. İlk kabulde o eşya için arama durur. `0` iki aramayı da yalnızca videoda kapatır. Aramaya doğrudan ana modelle başlanırsa bozuk yanıt aynı adımda bir kez yinelenir. Tüm çağrılar gözlemin `VLM_BUDGET_SECONDS` süresini paylaşır.
 
-Geliştirme setinde aramayı tek başına ölçmek için worker ortamında aşağıdaki komutu kullanın. Bu komut da aynı bulut iznini gerektirir. Referansları yerel dedektörle keser, ardından taramadaki iki adımı çalıştırır. Veritabanına yazmaz. `_DOKUNMA.txt` içeren setleri reddeder.
+Geliştirme setinde aramayı tek başına ölçmek için worker ortamında aşağıdaki komutu kullanın. Komut `VLM_PROVIDER` ile seçilen modeli kullanır, `openai_compat` seçiliyse fotoğraflar buluta gider. Referansları yerel dedektörle keser, ardından taramadaki iki adımı çalıştırır. Veritabanına yazmaz. `_DOKUNMA.txt` içeren setleri reddeder.
 
 ```bash
 python -m app.degerlendir_referans <klasör> --prompts "thermos, bottle, water bottle" --limit 10
@@ -508,7 +544,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2375 passed, 1 skipped`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2415 passed, 1 skipped`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### Oda kurma önerilerinin denetimi
 
@@ -739,4 +775,5 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev A27** — Notta veya konuşmada geçip bulunamayan eşyaya ikinci kez bakma.
 - [x] **Görev A28** — Taramada bulunamayan eşyayı yerelde referans fotoğrafıyla arama.
 - [x] **Görev A29** — Görsel modelin kaçırdığı kitapları PaddleOCR ile yerelde okuma.
+- [x] **Görev A30** — Fotoğrafla eşya aramayı ve ikiz mobilya ayrımını yerel modelle de yapma, bulut yanıt vermezse yerele geçme.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

@@ -324,6 +324,7 @@ def system_status(request: Request):
         vlm_reference_search_enabled=s.reference_search_active, item_vlm_enabled=s.item_vlm_enabled,
         setup_check_enabled=s.setup_check_active, setup_note_enabled=s.setup_note_active,
         twin_anchors_enabled=s.twin_anchors_active, surface_check_enabled=s.surface_check_active,
+        large_model_available=s.large_model_available,
         notebook_specialist_enabled=bool(s.notebook_specialist_weights.strip()),
         max_upload_bytes=MAX_UPLOAD_BYTES, video_max_upload_bytes=s.video_max_upload_bytes,
         video_max_seconds=s.video_max_candidates / s.video_sample_fps if s.video_sample_fps > 0 else 0,
@@ -852,8 +853,10 @@ def create_stack(body: StackIn, db: Session = Depends(get_session)):
 
 
 # --- gözlemler (fotoğraf ve video) ---
-def _queue_observation(db: Session, room_id: int, source: ObservationSource, path: str) -> Observation:
-    obs = Observation(room_id=room_id, source=source, image_path=path)
+def _queue_observation(
+    db: Session, room_id: int, source: ObservationSource, path: str, large_model: bool,
+) -> Observation:
+    obs = Observation(room_id=room_id, source=source, image_path=path, large_local_model=large_model)
     db.add(obs)
     try:
         db.commit()
@@ -878,18 +881,24 @@ def _enqueue_saved_observation(db: Session, obs: Observation) -> Observation:
 
 
 @app.post("/observations", response_model=ObservationOut)
-def upload_photo(room_id: int = Form(...), image: UploadFile = File(...), db: Session = Depends(get_session)):
+def upload_photo(
+    room_id: int = Form(...), image: UploadFile = File(...), large_model: bool = Form(False),
+    db: Session = Depends(get_session),
+):
     if not db.get(Room, room_id):
         raise HTTPException(404, "oda yok")
-    return _queue_observation(db, room_id, ObservationSource.photo, _save_upload(image, "observations"))
+    return _queue_observation(db, room_id, ObservationSource.photo, _save_upload(image, "observations"), large_model)
 
 
 @app.post("/observations/video", response_model=ObservationOut)
-def upload_video(room_id: int = Form(...), video: UploadFile = File(...), db: Session = Depends(get_session)):
+def upload_video(
+    room_id: int = Form(...), video: UploadFile = File(...), large_model: bool = Form(False),
+    db: Session = Depends(get_session),
+):
     if not db.get(Room, room_id):
         raise HTTPException(404, "oda yok")
     path = _save_video(video, "observations")
-    return _queue_observation(db, room_id, ObservationSource.video, path)
+    return _queue_observation(db, room_id, ObservationSource.video, path, large_model)
 
 
 @app.get("/observations", response_model=list[ObservationListOut])

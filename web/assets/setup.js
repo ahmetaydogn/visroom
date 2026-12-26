@@ -2,7 +2,7 @@ import { checkFile, Feedback, mediaKind, message, photos, poll, videos } from ".
 import {
   button, editor, el, field, fold, group, hint, input, link, previewImage, select, status, wait, whileDisabled,
 } from "./dom.js";
-import { nameInput, setupNote } from "./forms.js";
+import { largeModel, nameInput, setupNote } from "./forms.js";
 import { bytes, uploadLimits } from "./format.js";
 import { mediaDrawing, svg } from "./drawings.js";
 import { drawSetup } from "./scene.js";
@@ -278,8 +278,9 @@ function photoBoard(draft, signal) {
   return { board, mark };
 }
 
-export function selectionBody(roomId, name, scan, choices) {
+export function selectionBody(roomId, name, scan, choices, largeModel = false) {
   const body = { ...(roomId ? { room_id: roomId } : { room_name: name.trim() }), anchors: [], items: [], scan };
+  if (scan && largeModel) body.large_model = true;
   for (const { suggestion, checked, name, levels, itemId } of choices) {
     if (!checked) continue;
     const row = { key: suggestion.key, ...(itemId ? { item_id: itemId } : { name: name.trim() }) };
@@ -385,6 +386,8 @@ function review(ctx, draft, existing, cancel) {
   if (dropped.length) list.append(eliminated);
   const scan = input("scan", "", { type: "checkbox", checked: saved?.scan ?? true, autocomplete: "off" });
   const privacy = ctx.privacy(true);
+  const large = largeModel(ctx);
+  const largeRow = el("div", "", large.row);
   const scene = el("div");
   const output = status();
   const submit = el("button", "primary");
@@ -395,7 +398,7 @@ function review(ctx, draft, existing, cancel) {
     rows.length ? el("div", "setup-grid", board, list) : null,
     el("section", "", el("h2", "", "Odan böyle görünecek"), scene),
     el("label", "pick", scan, (draft.room_id ? "Onaydan" : "Kurduktan") +
-      (draft.video ? " sonra bu videoyu tara" : " sonra bu fotoğrafları tara")), privacy,
+      (draft.video ? " sonra bu videoyu tara" : " sonra bu fotoğrafları tara")), largeRow, privacy,
     group(submit, cancel), output);
 
   function update() {
@@ -420,8 +423,8 @@ function review(ctx, draft, existing, cancel) {
       else anchors.push({ ...obj, shelf_levels: Number(levels) || null });
     }
     scene.replaceChildren(drawSetup(anchors, [...items.values()]));
-    privacy.hidden = !scan.checked;
-    const body = selectionBody(draft.room_id, room.value, scan.checked, choices);
+    privacy.hidden = largeRow.hidden = !scan.checked;
+    const body = selectionBody(draft.room_id, room.value, scan.checked, choices, large.checked());
     const empty = draft.room_id && !body.anchors.length && !body.items.length;
     submit.textContent = empty && body.scan ? "Yalnızca tara" : selectionLabel(body);
     return body;

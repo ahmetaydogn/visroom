@@ -583,10 +583,10 @@ def test_existing_room_can_scan_without_suggestions_after_note_failure(api, monk
     draft = api.client.get(path).json()
     assert draft["note_failed"] and draft["suggestions"] == []
     assert api.db.scalar(select(Observation)) is None
-    response = api.client.post(path + "/confirm", json={"room_id": 1, "scan": True})
+    response = api.client.post(path + "/confirm", json={"room_id": 1, "scan": True, "large_model": True})
     assert response.json() == {"room_id": 1, "anchor_ids": [], "item_ids": [],
                                "reference_ids": [], "observation_ids": [1]}
-    assert api.db.get(Observation, 1).room_id == 1
+    assert api.db.get(Observation, 1).room_id == 1 and api.db.get(Observation, 1).large_local_model
 
 
 def test_existing_room_scan_off(api):
@@ -1150,12 +1150,9 @@ def test_twin_anchor_confirmation_limits_and_name_conflict(api):
     url = make_draft()
     # Ayar kapalıyken ikinci yatak 409 döner ve dosya kalmaz.
     assert api.client.post(url, json=two_beds).status_code == 409
-    settings.twin_anchors_enabled = True
-    settings.vlm_provider = "ollama"
-    assert api.client.post(url, json=two_beds).status_code == 409
     assert not (api.root / "anchors").exists() or not list((api.root / "anchors").iterdir())
 
-    settings.vlm_provider = "openai_compat"
+    settings.twin_anchors_enabled = True  # sağlayıcıdan bağımsızdır
     # Aynı onayda aynı ad (name_key) 409 ve alan bilgisi döndürür.
     same_name = {
         **two_beds,
