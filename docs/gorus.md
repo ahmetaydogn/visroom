@@ -113,6 +113,7 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   bulunmadı. Tarama 2-12 sn uzadı, bulunan eşyalar ve yerleri değişmedi.
   **Denenip elenenler:** kelimeyle bulunan kutuları da yamayla karşılaştırmak (0,26'da ek kazanç yok), yalnızca maskeli
   tek gömme (13 yerine 11), 448 px tek gömme (14), maskesiz 224 px yama (14). YOLOE 26m ve 26l tespiti artırmıyor.
+  `dinov2-base`: ayar setinde 17 yerine 20 doğru, görülmemiş 104 çiftte 80 yerine 74 doğru ve yabancı odalarda 2 yanlış.
 - TV ünitesi kendi adıyla neredeyse bulunmaz. `vision.find_tv_stand` görüntüyü 1280 px'e küçültüp `imgsz=640` ile `tv`
   arar ve hemen altındaki geniş mobilyayı ünite sayar (`spatial.furniture_under_tv`). `tv` bilgisayar ekranını da bulur:
   üstünde klavye veya fare, önünde sandalye duran mobilya elenir. Tarama bunu yalnızca odada tek bir TV ünitesi

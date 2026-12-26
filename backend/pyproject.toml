@@ -26,6 +26,7 @@ vision = [
   "clip @ git+https://github.com/ultralytics/CLIP.git",
   "torch",
   "transformers>=4.45",
+  "onnxruntime>=1.20",  # kitap sırtı okuma (worker/spine_ocr.py)
   "pillow",
   "numpy",
 ]

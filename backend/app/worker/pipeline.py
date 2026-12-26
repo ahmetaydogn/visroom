@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
@@ -33,6 +34,7 @@ from ..spatial import (
 )
 from ..textmatch import book_prompt, match_spine_titles, name_key, prompt_list
 from ..whereabouts import latest_rooms
+from . import spine_ocr
 from .matching import assign_greedy, compatible_item_costs, cosine_distance, stack_matches_room
 from .photo_search import MATCH_DISTANCE, MAX_CANDIDATES, MAX_ITEMS, isolate, patch_distance
 from .twins import resolve_twins
@@ -46,14 +48,16 @@ from .vision import (
 )
 from .vlm import (
     SURFACES, ReferenceSearchError, VlmPool, ask_on, ask_surface, book_listing_enabled, clean_book_candidates,
-    find_missing_items, find_reference, has_vertical_spines, read_book_spines, reference_sample, vlm_budget,
-    vlm_budget_exhausted,
+    crop_region, find_missing_items, find_reference, has_vertical_spines, read_book_spines, reference_sample,
+    vlm_budget, vlm_budget_exhausted,
 )
 
 log = logging.getLogger("visroom.worker")
 T = TypeVar("T")
 _vision: Vision | None = None
 
+OCR_FRAMES = 3  # videoda raf okuyan kare sayısı, görsel modelle aynı
+OCR_SECONDS = 60.0  # bu süreden sonra yeni raf okunmaya başlanmaz
 VIDEO_VLM_FRAMES = 2  # konumu belirsiz eşya başına VLM'e sorulan en net kare sayısı
 REFERENCE_BATCH_SIZE = 16
 REFERENCE_WORKERS = 6
@@ -955,6 +959,7 @@ def _process_photo(session, obs: Observation, created: list[str] | None = None) 
                 _find_frame_missing_items(frame, obs, catalog)
             if lines:
                 obs.book_candidates = clean_book_candidates(lines, catalog.seen_at)
+    _try_shelf_ocr([frame], obs, catalog, s)
     _drop_near_undecided(frame)
     # Konumu bulunamayan tespitler kaydedilmez: "son görüldü" bilgisini "konumu belirsiz" ile ezerlerdi.
     # (CLAUDE.md: yanlış konum, hiç konum olmamasından kötü; belirsiz kayıt da önceki doğru konumu gölgeler.)
@@ -1104,6 +1109,7 @@ def _process_video(
     if s.vlm_enabled or s.vlm_missing_items_enabled or catalog.reference_items:
         with vlm_budget(s.vlm_budget_seconds):
             _video_vlm(session, frames, obs, catalog)
+    _try_shelf_ocr(frames, obs, catalog, s)
     # VLM'in sonradan eklediği kutusuz tespitler de kendi karelerini korur.
     source_frames = {id(sg): frame for frame in frames for sg in frame.sightings}
     for frame in frames:
@@ -1234,7 +1240,11 @@ def _read_book_spines(
         if sum(counts[sg.item_id] == 1 for sg in pile) == size:
             for pos, sg in enumerate(pile, 1):
                 sg.detail = {**sg.detail, "stack_position": pos, "stack_size": size}
-    # Örtüşen iki bant aynı kitabı gösterebilir. Yalnızca kat çelişiyorsa kitaplığı koru.
+    return _agreeing_books(found)
+
+
+def _agreeing_books(found: list[Sighting]) -> list[Sighting]:
+    """Örtüşen iki bant aynı kitabı gösterebilir. Yalnızca kat çelişiyorsa kitaplığı koru, yer çelişiyorsa ele."""
     unique = {}
     conflicts = set()
     for sg in found:
@@ -1244,6 +1254,54 @@ def _read_book_spines(
         elif first is not sg:
             first.detail.pop("shelf_level", None)
     return [sg for item_id, sg in unique.items() if item_id not in conflicts]
+
+
+def _read_shelves_by_ocr(frames: list[_Frame], obs: Observation, catalog: _Catalog) -> None:
+    """Görsel modelden sonra hiçbir karede yeri bulunamayan kayıtlı kitapları raflarda ikinci okuyucuyla ara."""
+    located = {sg.item_id for frame in frames for sg in frame.sightings if sg.relation is not None}
+    # Bulunmuş kitaplar da katalogda kalır: benzer adlı eksik kitap onların sırtına yazılmasın.
+    names = [(it.id, titles) for it in catalog.books if (titles := spine_ocr.searchable([it.name, *it.aliases]))]
+    missing = {item_id for item_id, _ in names} - located
+    views = [frame for frame in frames if not catalog.shelf_ids.isdisjoint(frame.anchor_boxes)]
+    if not missing or not views:
+        return
+    if len(views) > OCR_FRAMES:
+        views.sort(key=lambda f: (_book_coverage(f, catalog), sharpness_score(f.image)), reverse=True)
+    reader = spine_ocr.SpineReader()
+    deadline = time.monotonic() + OCR_SECONDS
+    for frame in views[:OCR_FRAMES]:
+        found = []
+        for aid in sorted(catalog.shelf_ids & frame.anchor_boxes.keys()):
+            if time.monotonic() > deadline:  # başlanan raf bitirilir: yarım okumada kat çelişkisi görülmez
+                break
+            shelf = frame.anchor_boxes[aid]
+            clipped = is_edge_clipped(shelf, frame.work_img.height)
+            for level, band in shelf_band_boxes(shelf, catalog.anchor_by_id[aid].shelf_levels):
+                band = scale_box(band, frame.to_orig)
+                try:
+                    strip = crop_region(frame.image, band, pad_frac=0, max_side=0)
+                except ValueError:
+                    continue
+                matched = match_spine_titles(reader.read(strip), names, min_ratio=spine_ocr.MATCH_RATIO)
+                detail = {"source": "ocr_spine"} if clipped else {"shelf_level": level, "source": "ocr_spine"}
+                found.extend(Sighting(
+                    item_id=item_id, observation_id=obs.id, anchor_id=aid, relation=Relation.inside,
+                    detail=dict(detail), bbox=[band.x1, band.y1, band.x2, band.y2],
+                    confidence=frame.anchor_conf[aid], seen_at=catalog.seen_at,
+                ) for item_id in matched if item_id in missing)
+        frame.sightings.extend(_agreeing_books(found))
+
+
+def _try_shelf_ocr(frames: list[_Frame], obs: Observation, catalog: _Catalog, s: Settings) -> None:
+    """İsteğe bağlı adımın hatası, bulunmuş konumları kaybettirmesin."""
+    if not s.book_ocr_enabled:
+        return
+    try:
+        _read_shelves_by_ocr(frames, obs, catalog)
+    except JobTimeoutException:
+        raise
+    except Exception as exc:
+        log.warning("gözlem %s: raflar ikinci kez okunamadı (%s)", obs.id, type(exc).__name__, exc_info=True)
 
 
 def _vlm_anchor(box: Box, anchor_boxes: dict[int, Box], anchor_by_id: dict[int, Anchor]) -> int | None:

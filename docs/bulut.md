@@ -93,6 +93,16 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   Kesik kitaplıkta görünen kat sayısı bilinmediği için `MIN_CLIPPED_WIDTH` (1600 px genişlik) de yeterlidir. Başlığın her kelimesi bildirilen satırlarda
   geçmeli. Aynı adlı farklı yazarları ayır. Aynı rafta kat çelişirse katı, raflar çelişirse konumu boş bırak.
 
+- **İkinci okuyucu (`BOOK_OCR_ENABLED=true`, tamamen yerel):** `pipeline._read_shelves_by_ocr` görsel modelden ve onun süre
+  bütçesinden sonra çalışır, görsel model kapalıyken de. Yalnızca hiçbir karede yeri bulunamayan kayıtlı kitapları yazar,
+  bulunmuş kitaba dokunmaz. `worker/spine_ocr.py` resmî PP-OCRv5 ONNX modellerini (13 MB, sürümü sabit) işlemcide çalıştırır.
+  Eşleştirme eşiği `MATCH_RATIO = 0.84`: 0,72'de "SARAN" Satranç'a, "Ca" Çan'a uydu.
+  Dört harften kısa adlar aranmaz (`MIN_TITLE`): "Çarpık Aşk" sırtından yalnızca "AŞK" okundu. Kayıtlı 65 kitap, bulunmadıkları
+  21 raf fotoğrafında (550 satır) bu iki kuralla hiç eşleşmedi. Bulunmuş kitaplar rakip olarak katalogda
+  kalır. Buluta giden ham satır listesine (`lines`) OCR satırı eklenmez, etkisi ölçülmedi. Süre sınırı (`OCR_SECONDS`) yalnızca
+  raflar arasında denetlenir: yarım okunan rafta kat çelişkisi görülmez.
+  88 MB'lık `server_det` aynı salonu 72 sn'de okudu ve toplamda yalnızca bir kitap fazla buldu, `mobile_det` 15 sn sürüyor.
+
 ## Kurulum önerilerini denetleme
 - `SETUP_CHECK_ENABLED=false` varsayılandır. Yalnızca `true` ve `VLM_PROVIDER=openai_compat` birlikteyken
   `/status` içinde `setup_check_enabled=true` olur. Yükleme ekranında kesitlerin onaydan önce gideceği

@@ -32,6 +32,7 @@ def isolate_settings(monkeypatch, tmp_path):
         monkeypatch.delenv(name, raising=False)
     # Sahte dedektörlü tarama testleri bu adımı beklemez. Kendi testleri ayarı açar.
     monkeypatch.setenv("PHOTO_SEARCH_ENABLED", "false")
+    monkeypatch.setenv("BOOK_OCR_ENABLED", "false")
     get_settings.cache_clear()
     monkeypatch.setattr("app.main._media_cache", None)
     try:

@@ -91,7 +91,7 @@ elenen fikirler ve sessizce bozulan kurallar orada yazar.
 | `textmatch.py`, `whereabouts.py`, `llm.py`, `media.py`, `medya_temizle.py`, `observation_books.py` | `docs/api.md` |
 | `spatial.py`, `reference_files.py`, `worker/pipeline.py`, `worker/vision.py`, `worker/matching.py`, `worker/twins.py`, `worker/photo_search.py` | `docs/gorus.md` |
 | `worker/video.py`, `worker/speech.py`, `degerlendir*.py`, `kesfet.py` | `docs/gorus.md` |
-| `worker/vlm.py`, `cloud_ai.py`, `book_candidates.py`, bulut ayarları | `docs/bulut.md` |
+| `worker/vlm.py`, `worker/spine_ocr.py`, `cloud_ai.py`, `book_candidates.py`, bulut ayarları | `docs/bulut.md` |
 | `worker/discovery.py`, `worker/notes.py`, `drafts.py`, `room_setup.py`, `kinds.py`, `web/assets/setup.js` | `docs/kurulum.md` |
 | `web/` altındaki diğer dosyalar | `docs/arayuz.md` |
 | `README.md` (kısa tanıtım), ölçüm sonuçları, görev listesi | `docs/ayrintilar.md` |
@@ -114,7 +114,8 @@ Her işte geçerli olanlar:
 - **Arayüz:** Derleme, CDN, satır içi betik ve `innerHTML` yok. Sunucu metnini `textContent` ile yaz.
 
 ## Komutlar
-GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **2357 passed**.
+GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **2375 passed, 1 skipped**
+(atlanan test OpenCV ister, worker kabında çalışır).
 Arayüz testlerini proje kökünde `node --test backend/tests/web.test.mjs` ile de çalıştırabilirsin.
 Node bulunmazsa pytest yalnızca bu adımı atlar.
 

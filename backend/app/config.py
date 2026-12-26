@@ -66,6 +66,8 @@ class Settings(BaseSettings):
     match_threshold: float = 0.35
     # Taramada bulunamayan referanslı eşyayı fotoğrafıyla ara. Yerel modellerle çalışır, buluta istek göndermez.
     photo_search_enabled: bool = True
+    # Rafta hâlâ bulunamayan kayıtlı kitabı PaddleOCR ile ara. İşlemcide ve tamamen yerel çalışır.
+    book_ocr_enabled: bool = True
     detect_conf: float = 0.2
     # YOLOE girdi boyutu. 640'ta cüzdan/kumanda gibi küçük eşyalar kayboluyor; 1280 bizim fotoğraflarda belirgin daha iyi.
     detect_imgsz: int = 1280

@@ -508,7 +508,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2357 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2375 passed, 1 skipped`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### Oda kurma önerilerinin denetimi
 
@@ -627,6 +627,17 @@ DINOv2 eşleştirmesi 8 geliştirme seti ve 1.454 negatif kutu üzerinde değerl
 | Qwen3-VL 4B (yerel) | 0,453 | 0,857 | 0 |
 | DeepSeek-V4.1-Flash (bulut) | 0,519 | 0,933 | 0 |
 
+**İkinci okuyucu (PaddleOCR).** Görsel modelden sonra hâlâ yeri bulunamayan kayıtlı kitaplar `PP-OCRv5` ile raflarda yeniden aranır (`BOOK_OCR_ENABLED=true`). İşlemcide çalışır, ekran kartı belleği kullanmaz, görüntü dışarı gitmez. Aynı raf şeritlerinde ölçüldü, hiçbir satırda yanlış kitap yoktu:
+
+| Okuyan | Aynı evin rafı, 4 fotoğraf, 86 kitap | Yabancı raflar, 32 kitap |
+| --- | ---: | ---: |
+| Qwen3-VL 4B (yerel) | 47 | 26 |
+| DeepSeek (bulut) | 54 | 30 |
+| **Qwen3-VL 4B + PaddleOCR (yerel)** | **55** | **30** |
+| DeepSeek + PaddleOCR | 56 | 30 |
+
+Kayıtlı 65 kitapla gerçek salon taramasında bulunan kitap sayısı yerelde 31'den 42'ye, bulut açıkken 38'den 44'e çıktı. Tarama 13-24 saniye uzadı.
+
 Bulut VLM açıkken bir geliştirme klasöründeki kitap listelerini ölçmek için aşağıdaki komutu kullanın. `K` kitaplığın raf sayısıdır. Araç fotoğraf başına kitapları, emin olunanların sayısını ve okuma ile temizlemenin toplam token kullanımını yazdırır. Etiket gerekmez. Veritabanına yazmaz ve kendisinde veya üst dizinlerinde `_DOKUNMA.txt` olan klasörleri reddeder.
 
 ```bash
@@ -727,4 +738,5 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev A26** — Yerde ve duvar rafında duran eşyaların yerini görsel modele sorarak yazma.
 - [x] **Görev A27** — Notta veya konuşmada geçip bulunamayan eşyaya ikinci kez bakma.
 - [x] **Görev A28** — Taramada bulunamayan eşyayı yerelde referans fotoğrafıyla arama.
+- [x] **Görev A29** — Görsel modelin kaçırdığı kitapları PaddleOCR ile yerelde okuma.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.
