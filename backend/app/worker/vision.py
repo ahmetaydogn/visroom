@@ -19,6 +19,7 @@ from ..spatial import (
     SAME_OBJECT_IOU, Box, box_iou, furniture_under_tv, is_headboard, prefer_wider_shelf, select_anchor_parts,
     shelf_looks_cropped, stands_before, stands_on,
 )
+from .photo_search import isolate, object_patches, place_reference
 
 try:
     from rq.timeouts import JobTimeoutException
@@ -37,6 +38,11 @@ WEAK_OPENVOCAB_GROUPS: dict[str, frozenset[str]] = {
 HEADBOARD_BED_CONF = 0.35  # başlık kuralı bu güvenin altındaki yataklarda ölçülmedi
 LOW_RES_SIDE = 1280  # TV ünitesi eşikleri bu boyutta ölçüldü, 2048 px'ten doğrudan geçişte iki kare kaçtı
 RUG_PROMPTS = frozenset({"carpet", "rug"})
+
+# Referans fotoğrafıyla arama. Düşük eşik bol aday verir, kimliğe yama karşılaştırması karar verir.
+PHOTO_CONF = 0.08
+PATCH_SIDE = 448  # 224 px'te küçük ayrıntılar aynı yamaya düşüyor
+PATCH_BATCH = 16
 
 # TV ünitesi: 19 kelime 1280 px'te güvenilir sonuç vermedi. 640 px'te "tv" ve altındaki genel mobilya adları yeterli.
 TV_STAND_PROMPTS: frozenset[str] = frozenset({"tv stand", "tv cabinet"})
@@ -120,9 +126,9 @@ def _set_classes(model, classes: tuple[str, ...], pe_cache: dict[tuple[str, ...]
     model.set_classes(list(classes), pe_cache[classes])
 
 
-def _predict_detections(model, image: Image.Image, conf: float, imgsz: int) -> list[Detection]:
+def _predict_detections(model, image: Image.Image, conf: float, imgsz: int, **options) -> list[Detection]:
     """Sonuç tensörlerini burada bırak, aşamalar arasında yalnızca CPU verisi taşı."""
-    result = model.predict(image, conf=conf, imgsz=imgsz, retina_masks=True, verbose=False)[0]
+    result = model.predict(image, conf=conf, imgsz=imgsz, retina_masks=True, verbose=False, **options)[0]
     # retina_masks ile maskeler orijinal görüntü boyutunda (H, W) gelir.
     masks = (result.masks.data.cpu().numpy() > 0.5) if result.masks is not None else [None] * len(result.boxes)
     return [
@@ -243,18 +249,64 @@ class Vision:
         if errors:
             raise RuntimeError("H2+ takviyesi tamamlanamadı: " + "; ".join(errors))
 
+    # --- görsel istem (YOLOE-26): kelime yerine eşyanın fotoğrafı ---
+    def learn_references(self, references: dict[int, list[tuple[Image.Image, Box]]]) -> dict[int, list[Image.Image]]:
+        """Referanslardan her eşyanın görsel istemini çıkar, arka planı silinmiş kesitleri döndür.
+        Ardından `detect_references` bütün eşyaları tek geçişte arar."""
+        import torch
+        from ultralytics.models.yolo.yoloe import YOLOEVPSegPredictor
+
+        self.unload_detector()  # görsel istem yalnızca birleştirilmemiş (unfused) modelde çalışır
+        self._detector = _load_detector(self.s.detector_weights)
+        size = self.s.detect_imgsz
+        predictor = YOLOEVPSegPredictor(overrides=dict(
+            task="segment", mode="predict", save=False, batch=1, verbose=False, imgsz=size,
+        ))
+        predictor.setup_model(model=self._detector.model, verbose=False)
+        prompts, pieces = {}, {}
+        for item_id, photos in references.items():
+            found = []
+            for photo, own_box in photos:
+                image, box = place_reference(photo, own_box, size)
+                predictor.set_prompts({"bboxes": np.array([[box.x1, box.y1, box.x2, box.y2]]), "cls": np.array([0])})
+                found.append(predictor.get_vpe(image))
+                self._detector.set_classes(["0"], found[-1])
+                own = [
+                    d.box for d in _predict_detections(self._detector, image, PHOTO_CONF, size)
+                    if box_iou(d.box, box) >= SAME_OBJECT_IOU
+                ]
+                mask = max(own, key=lambda b: box_iou(b, box)).mask if own else None
+                if (piece := isolate(image, replace(box, mask=mask))) is not None:
+                    pieces.setdefault(item_id, []).append(piece)
+            if item_id in pieces:
+                prompts[item_id] = torch.nn.functional.normalize(torch.cat(found, dim=1).mean(dim=1, keepdim=True), dim=-1)
+        if prompts:
+            self._detector.set_classes([str(item_id) for item_id in prompts], torch.cat(list(prompts.values()), dim=1))
+        return pieces
+
+    def detect_references(self, image: Image.Image) -> list[Detection]:
+        """`learn_references` ile öğretilen eşyalar. `prompt` eşyanın kimliğidir. Aynı kutu birden çok eşyaya
+        aday kalabilir, kararı yama karşılaştırması verir."""
+        return _predict_detections(self._detector, image, PHOTO_CONF, self.s.detect_imgsz, agnostic_nms=False)
+
     # --- gömme (DINOv2): "benim termosum" eşleştirmesi ---
+    def _load_embedder(self) -> None:
+        if self._embedder is not None:
+            return
+        import torch
+        from transformers import AutoImageProcessor, AutoModel
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        proc = _load_pretrained(AutoImageProcessor, self.s.embed_model)
+        model = _load_pretrained(AutoModel, self.s.embed_model).to(device).eval()
+        self._embedder = (proc, model, device)
+
     def embed(self, crops: list[Image.Image]) -> list[list[float]]:
         if not crops:
             return []
         import torch
-        from transformers import AutoImageProcessor, AutoModel
 
-        if self._embedder is None:
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-            proc = _load_pretrained(AutoImageProcessor, self.s.embed_model)
-            model = _load_pretrained(AutoModel, self.s.embed_model).to(device).eval()
-            self._embedder = (proc, model, device)
+        self._load_embedder()
         proc, model, device = self._embedder
         with torch.inference_mode():
             # Kare dolgu, DINOv2'nin merkez kırpmasında uzun ince eşyaların uçlarındaki kaybı azaltır.
@@ -262,6 +314,28 @@ class Vision:
             feats = model(**inputs).pooler_output
             feats = torch.nn.functional.normalize(feats, dim=-1)
         return feats.cpu().tolist()
+
+    def object_features(self, pieces: list[Image.Image]) -> list[np.ndarray]:
+        """Arka planı silinmiş kesitlerin yalnızca nesneye düşen, birim uzunluktaki DINOv2 yamaları."""
+        import torch
+
+        if not pieces:
+            return []
+        self._load_embedder()
+        proc, model, device = self._embedder
+        squares = [pad_square(piece) for piece in pieces]
+        result = []
+        for start in range(0, len(squares), PATCH_BATCH):
+            batch = squares[start:start + PATCH_BATCH]
+            with torch.inference_mode():
+                inputs = proc(
+                    images=batch, return_tensors="pt", size={"shortest_edge": PATCH_SIDE},
+                    crop_size={"height": PATCH_SIDE, "width": PATCH_SIDE},
+                ).to(device)
+                tokens = torch.nn.functional.normalize(model(**inputs).last_hidden_state[:, 1:], dim=-1).cpu().numpy()
+            grid = round(tokens.shape[1] ** 0.5)
+            result.extend(rows[object_patches(square, grid)] for square, rows in zip(batch, tokens, strict=True))
+        return result
 
     # --- derinlik (Depth Anything V2): önde/arkada ayrımı ---
     def depth_map(self, image: Image.Image) -> np.ndarray:

@@ -86,6 +86,33 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   Aynı eşyada SHA-256 özeti aynı dosya ikinci kez kaydedilmez (`reference_files.py`): uç var olan referansı döndürür, kurulum
   onayı kesiti atlar. Eski kopyaları `app.referans_tekille` siler, gömmesi olan küçük kimlik kalır.
   DINOv2 gömmesinde uzun ince eşyaların uçları kesilmesin diye `vision.pad_square` kırpmaları gri dolguyla kareye tamamlar.
+- **Fotoğrafla arama (`PHOTO_SEARCH_ENABLED=true`, tamamen yerel):** Hiçbir karede bulunamayan referanslı eşya
+  `_match_frame` sonrasında `pipeline._search_by_photo` ile aranır, bulunmuş eşyaya dokunulmaz.
+  `Vision.learn_references` YOLOE'nin görsel istemini her referanstan bir kez çıkarır, `detect_references` bütün eşyaları
+  tek geçişte arar (fotoğraf başına 0,06 sn; `refer_image` ile her çağrıda yeniden çıkarmak 0,45 sn sürüyordu).
+  Kimliğe `photo_search.patch_distance` karar verir: arka planı maskeyle silinmiş 448 px kesitlerin DINOv2 yamaları iki
+  yönde eşlenir, eşik `MATCH_DISTANCE = 0.26`. Aday kutu bilinen eşya veya mobilyayla örtüşüyorsa atlanır.
+  **Referansın boyu önemli (`place_reference`):** YOLOE görsel istemden boyu da öğrenir. Kurulumun eşyaya dayalı
+  kesitleri olduğu gibi verilince odadaki küçük eşya yerine masanın tamamı aday çıktı ve iki oda videosunun 20 karesinde
+  kol saati, küp, fare ve bardak hiç bulunamadı. Eşya gri zeminde karenin %12'sine küçültülür (`REFERENCE_SCALE`), kutu
+  kesitin tamamıysa kurulum payı çıkarılır. 0,10-0,15 arası benzer sonuç verdi, iki ölçeği birlikte öğretmek yavaşlattı.
+  Görsel istem birleştirilmemiş model ister, bu yüzden dedektör baştan yüklenir ve sonra yine boşaltılır.
+  Tarama başına en çok 16 eşya aranır, önce bu odada görülenler. Hata taramayı düşürmez. Bulut araması yalnızca bundan
+  sonra hâlâ eksik olan eşyalara gider.
+
+  | | Bugünkü eşleştirme | Fotoğrafla aramayla |
+  | --- | --- | --- |
+  | Ayar: `data/benim_esyam`, 21 doğru, 210 benzer tuzak | 14 doğru, 1 yanlış | **17 doğru, 1 yanlış** |
+  | Görülmemiş: 28 eşya, aynı odanın başka açısı, 104 çift | 46 doğru, 1 yanlış kutu | **80 doğru, 4 yanlış kutu** |
+  | Görülmemiş: başka odalar, 678 çift | 0 yanlış | 0 yanlış |
+
+  Eşik 0,28 ayar setinde seçildi, görülmemiş sette başka odalarda 3 yanlış verdi (birbirine benzeyen siyah hoparlörler),
+  bunun üzerine 0,26'ya çekildi. Yani son iki satır 0,26 için tam bağımsız değildir. 4 yanlış kutunun 3'ü aynı eşyadır
+  (geliştirme kartı). Küçültmeden önce görülmemiş sette 82 doğru vardı, fark ölçüm oynaklığı sayılır.
+  Gerçek oda videolarında kazanç daha küçük: `odam2` içinde kol saati buluta sorulmadan bulundu, `odam` içinde yeni eşya
+  bulunmadı. Tarama 2-12 sn uzadı, bulunan eşyalar ve yerleri değişmedi.
+  **Denenip elenenler:** kelimeyle bulunan kutuları da yamayla karşılaştırmak (0,26'da ek kazanç yok), yalnızca maskeli
+  tek gömme (13 yerine 11), 448 px tek gömme (14), maskesiz 224 px yama (14). YOLOE 26m ve 26l tespiti artırmıyor.
 - TV ünitesi kendi adıyla neredeyse bulunmaz. `vision.find_tv_stand` görüntüyü 1280 px'e küçültüp `imgsz=640` ile `tv`
   arar ve hemen altındaki geniş mobilyayı ünite sayar (`spatial.furniture_under_tv`). `tv` bilgisayar ekranını da bulur:
   üstünde klavye veya fare, önünde sandalye duran mobilya elenir. Tarama bunu yalnızca odada tek bir TV ünitesi

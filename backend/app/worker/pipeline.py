@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import TypeVar
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -33,6 +34,7 @@ from ..spatial import (
 from ..textmatch import book_prompt, match_spine_titles, name_key, prompt_list
 from ..whereabouts import latest_rooms
 from .matching import assign_greedy, compatible_item_costs, cosine_distance, stack_matches_room
+from .photo_search import MATCH_DISTANCE, MAX_CANDIDATES, MAX_ITEMS, isolate, patch_distance
 from .twins import resolve_twins
 from .video import (
     confirmed_items, consolidate_video_sightings, extract_keyframes, keyframe_options, read_creation_time, sharpness_score,
@@ -49,6 +51,7 @@ from .vlm import (
 )
 
 log = logging.getLogger("visroom.worker")
+T = TypeVar("T")
 _vision: Vision | None = None
 
 VIDEO_VLM_FRAMES = 2  # konumu belirsiz eşya başına VLM'e sorulan en net kare sayısı
@@ -328,6 +331,7 @@ class _Catalog:
     item_prompts: dict[int, set[str]]
     refs: dict[int, list[list[float]]]
     reference_items: list[Item]
+    photo_items: list[Item]  # yerel olarak fotoğrafıyla aranabilecekler
     no_ref: list[Item]
     no_ref_owners: Counter[str]
     elsewhere: set[int]  # son bilinen yeri başka bir oda olan referanssız eşyalar
@@ -403,6 +407,11 @@ def _prepare_catalog(session, obs: Observation, s: Settings, seen_at: datetime) 
     # Referansı kayıtlı ama gömmesi bekleyen eşya genel kutu eşleştirmesine düşmez: kendi referansıyla tanınmalı.
     no_ref = [it for it in unembedded if not it.references]
     last_rooms = latest_rooms(session, [it.id for it in no_ref]) if no_ref else {}
+    with_photo = [it for it in tracked if it.id in refs and it.id not in book_ids]
+    photo_items = with_photo if s.photo_search_enabled else []
+    if len(photo_items) > MAX_ITEMS:  # sınır dolarsa önce bu odada görülenler aransın
+        rooms = latest_rooms(session, [it.id for it in photo_items])
+        photo_items = sorted(photo_items, key=lambda it: rooms.get(it.id) != obs.room_id)
     return _Catalog(
         seen_at=seen_at, stack_rooms=stack_rooms,
         anchor_by_id=anchor_by_id, anchors_by_prompt=anchors_by_prompt, stacks=stacks, books=books,
@@ -411,9 +420,7 @@ def _prepare_catalog(session, obs: Observation, s: Settings, seen_at: datetime) 
         furniture_groups=[group for group in furniture_groups if group],
         no_chain=set(anchor_owners) | extra_distractors, shelf_ids=shelf_ids,
         item_names={it.id: it.name for it in items}, item_prompts=item_prompts, refs=refs,
-        reference_items=[
-            it for it in tracked if it.id in refs and it.id not in book_ids
-        ] if s.reference_search_active else [],
+        reference_items=with_photo if s.reference_search_active else [], photo_items=photo_items,
         no_ref=no_ref, elsewhere={item_id for item_id, room_id in last_rooms.items() if room_id != obs.room_id},
         # Yine de istemin ortağıdır: gördüğümüz "bottle" onunki de olabilir, tek referanssız eşyaya verilmemeli.
         no_ref_owners=Counter(p for it in unembedded for p in item_prompts[it.id]),
@@ -652,29 +659,116 @@ def _read_frame_books(
     ))
 
 
-def _reference_crops(item: Item, media_dir: str) -> list[Image.Image]:
-    """Yalnızca kayıtlı kutuyu gönder. Eski veya bozuk kayıtta tam fotoğrafa dönme."""
+def _open_references(item: Item, media_dir: str, prepare: Callable[[Image.Image, Box], T | None]) -> list[T]:
+    """Kutusu kayıtlı referanslardan örnek al. Eski veya bozuk kayıtta tam fotoğrafa dönme."""
     ready = []
     for ref in item.references:
         if not ref.bbox:
-            log.info("Referans %s için kutu yok, bulut aramasında atlandı", ref.id)
+            log.info("Referans %s için kutu yok, aramada atlandı", ref.id)
         else:
             ready.append(ref)
-    crops = []
+    prepared = []
     for ref in reference_sample(sorted(ready, key=lambda r: r.id)):
         try:
             path = resolve_media_path(ref.image_path, media_dir)
             if path is None or not isinstance(ref.bbox, list) or len(ref.bbox) != 4:
                 raise ValueError
             with open_image(path) as image:
-                piece = crop(image, Box(*ref.bbox))
-            if piece is not None:
-                crops.append(piece)
+                result = prepare(image, Box(*ref.bbox))
+            if result is not None:
+                prepared.append(result)
         except JobTimeoutException:
             raise
         except Exception as exc:
             log.warning("Referans %s kesilemedi (%s)", ref.id, type(exc).__name__)
-    return crops
+    return prepared
+
+
+def _reference_crops(item: Item, media_dir: str) -> list[Image.Image]:
+    """Buluta yalnızca kayıtlı kutu gider."""
+    return _open_references(item, media_dir, crop)
+
+
+def _reference_photos(item: Item, s: Settings) -> list[tuple[Image.Image, Box]]:
+    """Görsel istem kutunun çevresini de görmeli, fotoğrafı yalnızca küçült."""
+    def shrink(image: Image.Image, box: Box) -> tuple[Image.Image, Box]:
+        small, scale = resize_for_inference(image, s.max_image_side)
+        return (small.copy() if small is image else small), scale_box(box, scale)
+
+    return _open_references(item, s.media_dir, shrink)
+
+
+def _photo_candidates(v: Vision, frame: _Frame) -> list[tuple[int, Box, np.ndarray | None, Image.Image]]:
+    """Karede başka eşyaya veya mobilyaya verilmemiş adaylar. Tam boy maskeleri sıkıştırarak tut."""
+    known = [scale_box(Box(*sg.bbox), 1.0 / frame.to_orig) for sg in frame.sightings if sg.bbox]
+    known.extend(frame.anchor_boxes.values())
+    by_item: dict[int, list[Detection]] = defaultdict(list)
+    for det in v.detect_references(frame.work_img):
+        if all(box_iou(det.box, box) < SAME_OBJECT_IOU for box in known):
+            by_item[int(det.prompt)].append(det)
+    candidates = []
+    for item_id, dets in sorted(by_item.items()):
+        for det in sorted(dets, key=lambda d: -d.conf)[:MAX_CANDIDATES]:
+            if (piece := isolate(frame.work_img, det.box)) is not None:
+                mask = None if det.box.mask is None else np.packbits(det.box.mask)
+                candidates.append((item_id, replace(det.box, mask=None), mask, piece))
+    return candidates
+
+
+def _search_by_photo(v: Vision, frames: list[_Frame], obs: Observation, catalog: _Catalog, s: Settings) -> None:
+    """Hiçbir karede bulunamayan eşyaları referans fotoğraflarıyla ara. Bulunmuş eşyaya dokunma.
+    Kelimenin tutmadığı veya tek vektörlük gömmenin açı değişince tanımadığı eşya burada yakalanır."""
+    seen = {sg.item_id for frame in frames for sg in frame.sightings}
+    missing = [it for it in catalog.photo_items if it.id not in seen][:MAX_ITEMS]
+    references = {it.id: photos for it in missing if (photos := _reference_photos(it, s))}
+    if not references:
+        return
+    v.unload_embedder()
+    pieces = v.learn_references(references)
+    if not pieces:
+        return
+    found = [_photo_candidates(v, frame) for frame in frames]
+    v.unload_detector()
+    own = [(item_id, piece) for item_id, group in pieces.items() for piece in group]
+    features = v.object_features([piece for _, piece in own] + [c[3] for group in found for c in group])
+    known: dict[int, list[np.ndarray]] = defaultdict(list)
+    for (item_id, _), rows in zip(own, features):
+        known[item_id].append(rows)
+    remaining = iter(features[len(own):])
+    prompts = {it.id: prompt_list(it.detector_prompt)[0] for it in missing}
+    for frame, group in zip(frames, found, strict=True):
+        boxes = [box for _, box, _, _ in group]
+        costs = {
+            (item_id, i): min(patch_distance(ref, rows) for ref in known[item_id])
+            for i, ((item_id, *_), rows) in enumerate(zip(group, remaining))
+        }
+        conflicts = {
+            i: {j for j, other in enumerate(boxes) if j != i and box_iou(box, other) >= SAME_OBJECT_IOU}
+            for i, box in enumerate(boxes)
+        }
+        for item_id, i in assign_greedy(costs, MATCH_DISTANCE, conflicts).items():
+            _, box, mask, _ = group[i]
+            if mask is not None:
+                shape = frame.work_img.height, frame.work_img.width
+                box = replace(box, mask=np.unpackbits(mask, count=shape[0] * shape[1]).reshape(shape).astype(bool))
+            box, cost = with_depth(box, frame.depth), costs[item_id, i]
+            sg = _locate(
+                item_id, obs, box, frame.anchor_boxes, catalog.anchor_by_id, 1.0 - cost, frame.depth, frame.to_orig,
+                img_h=frame.work_img.height, seen_at=catalog.seen_at,
+            )
+            sg.detail = {**sg.detail, "source": "photo", "match_distance": round(cost, 4)}
+            frame.sightings.append(sg)
+            frame.uncertain.append((sg, box, prompts[item_id]))
+
+
+def _try_photo_search(v: Vision, frames: list[_Frame], obs: Observation, catalog: _Catalog, s: Settings) -> None:
+    """İsteğe bağlı adımın hatası, bulunmuş konumları kaybettirmesin."""
+    try:
+        _search_by_photo(v, frames, obs, catalog, s)
+    except JobTimeoutException:
+        raise
+    except Exception as exc:
+        log.warning("gözlem %s: fotoğrafla arama tamamlanamadı (%s)", obs.id, type(exc).__name__, exc_info=True)
 
 
 def _search_frames(
@@ -835,6 +929,7 @@ def _process_photo(session, obs: Observation, created: list[str] | None = None) 
     frame.depth = v.depth_map(frame.work_img) if dets else None
     v.unload_depth()
     _match_frame(v, frame, catalog, obs, s.match_threshold)
+    _try_photo_search(v, [frame], obs, catalog, s)
 
     # İki arama da konum doğrulamasından bağımsız açılabilir.
     collect = book_listing_enabled(s) and not catalog.shelf_ids.isdisjoint(frame.anchor_boxes)
@@ -1001,6 +1096,7 @@ def _process_video(
         for frame in frames:
             _match_frame(v, frame, catalog, obs, s.match_threshold)
             frame.dets = []  # Eşleştirmeden sonra kullanılmayan maskeleri bırak.
+        _try_photo_search(v, frames, obs, catalog, s)
     finally:
         # DINOv2 dahil tüm modelleri VLM'den önce ve hata durumunda da boşalt.
         v.unload()

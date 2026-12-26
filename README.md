@@ -506,7 +506,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2336 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2357 passed`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### Oda kurma önerilerinin denetimi
 
@@ -724,4 +724,5 @@ Dokunulmamış setler eşik, istem veya kural ayarlamak için kullanılmaz. `dat
 - [x] **Görev A25** — Kurulumda videoyu üç kez yerine bir kez açma (159 sn → 118 sn, kareler aynı).
 - [x] **Görev A26** — Yerde ve duvar rafında duran eşyaların yerini görsel modele sorarak yazma.
 - [x] **Görev A27** — Notta veya konuşmada geçip bulunamayan eşyaya ikinci kez bakma.
+- [x] **Görev A28** — Taramada bulunamayan eşyayı yerelde referans fotoğrafıyla arama.
 - [ ] **Aşama 6** — Mevcut API'yi kullanan mobil uygulama.

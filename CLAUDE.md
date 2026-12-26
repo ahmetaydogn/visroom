@@ -89,7 +89,7 @@ elenen fikirler ve sessizce bozulan kurallar orada yazar.
 | --- | --- |
 | `main.py`, `schemas.py`, `ui_reads.py`, `removal.py`, `models.py`, `db.py`, `alembic/`, `jobs.py` | `docs/api.md` |
 | `textmatch.py`, `whereabouts.py`, `llm.py`, `media.py`, `medya_temizle.py`, `observation_books.py` | `docs/api.md` |
-| `spatial.py`, `reference_files.py`, `worker/pipeline.py`, `worker/vision.py`, `worker/matching.py`, `worker/twins.py` | `docs/gorus.md` |
+| `spatial.py`, `reference_files.py`, `worker/pipeline.py`, `worker/vision.py`, `worker/matching.py`, `worker/twins.py`, `worker/photo_search.py` | `docs/gorus.md` |
 | `worker/video.py`, `worker/speech.py`, `degerlendir*.py`, `kesfet.py` | `docs/gorus.md` |
 | `worker/vlm.py`, `cloud_ai.py`, `book_candidates.py`, bulut ayarları | `docs/bulut.md` |
 | `worker/discovery.py`, `worker/notes.py`, `drafts.py`, `room_setup.py`, `kinds.py`, `web/assets/setup.js` | `docs/kurulum.md` |
@@ -113,7 +113,7 @@ Her işte geçerli olanlar:
 - **Arayüz:** Derleme, CDN, satır içi betik ve `innerHTML` yok. Sunucu metnini `textContent` ile yaz.
 
 ## Komutlar
-GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **2336 passed**.
+GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **2357 passed**.
 Arayüz testlerini proje kökünde `node --test backend/tests/web.test.mjs` ile de çalıştırabilirsin.
 Node bulunmazsa pytest yalnızca bu adımı atlar.
 

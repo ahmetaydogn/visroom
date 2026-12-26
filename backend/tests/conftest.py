@@ -30,6 +30,8 @@ def isolate_settings(monkeypatch, tmp_path):
         "SETUP_CHECK_ENABLED", "SETUP_NOTE_ENABLED", "TWIN_ANCHORS_ENABLED", "SURFACE_CHECK_ENABLED",
     ):
         monkeypatch.delenv(name, raising=False)
+    # Sahte dedektörlü tarama testleri bu adımı beklemez. Kendi testleri ayarı açar.
+    monkeypatch.setenv("PHOTO_SEARCH_ENABLED", "false")
     get_settings.cache_clear()
     monkeypatch.setattr("app.main._media_cache", None)
     try:
