@@ -21,10 +21,11 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   Kullanıcının notunu, eklenemeyen adları veya işlem hatasını liste üstünde göster. Notlu önerileri grubun
   başına al. Yeni kesit adreslerinde yalnızca `note-1` ile `note-24` arasındaki anahtarları da kabul et.
   Tarama geçmişi ve sonuç ekranı `retryable=true` olduğunda “Yeniden dene” düğmesini gösterir.
-  `local_fallback=true` ise sonuç ekranı taramanın bu bilgisayardaki modelle yapıldığını söyler (`format.localFallback`),
+  `local_fallback=true` ise sonuç ekranı taramanın bu bilgisayardaki modelle yapıldığını söyler (`format.localScan`),
   geçmiş listesi “yerel model” veya “yerel 8B” yazar. Süren yerel taramada bulut gizlilik metni gösterilmez.
   `forms.largeModel` tuşu Tara ekranında ve kurulum onayında, yalnızca `large_model_available=true` iken görünür. Seçim
-  `localStorage` içinde `visroom.large-model` anahtarıyla hatırlanır. Tuş gizliyken eski seçim gönderilmez.
+  `localStorage` içinde `visroom.large-model` anahtarıyla hatırlanır. Tuş gizliyken eski seçim gönderilmez. Tuş açıkken taramanın
+  buluta ne gönderdiğini anlatan metin gizlenir (`cover`), çünkü o tarama buluta gitmez.
   `scans.js` içindeki ortak düğme `POST /observations/{id}/retry` sürerken kapalı kalır. Başarıda
   aynı taramanın takibi açılır. `file_missing` hatasında `api.js` dosyanın yeniden yüklenmesini ister.
   Durum şeridi 30 saniyede bir yenilenir. Medya boyutu sunucuda beş dakika saklanır.

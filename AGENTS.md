@@ -19,8 +19,8 @@ Kullanıcı Türkçe yazar; cevaplar, kod yorumları ve kullanıcıya dönük me
   kesitler eşya hizmetine gider. Ayrı eşya hizmeti açıksa bulunamayan nesnenin tarifi ve küçültülmüş tam kareler ona da gider.
   `TWIN_ANCHORS_ENABLED=false` açıkken aynı türden iki mobilyası olan odanın taramasında mobilyaların saklanan kareleri ve taranan kareler küçültülmüş olarak ana bulut hizmetine gider.
   `VLM_LOCAL_FALLBACK_ENABLED=false` açıkken her tarama başında ana hizmete kullanıcı verisi içermeyen kısa bir deneme isteği gider.
-  Yanıt gelmezse taramanın tamamı yerel modelle yapılır ve gözlem `local_fallback=true` olur. Yerel model `VLM_MODEL`,
-  yüklerken "Güçlü yerel model" seçildiyse `VLM_LARGE_MODEL` olur.
+  Yanıt gelmezse taramanın tamamı yerel modelle yapılır ve gözlem `local_fallback=true` olur.
+  Yüklerken "Güçlü yerel model" seçilirse tarama buluta hiç gitmez, `VLM_LARGE_MODEL` ile yerelde yapılır (`large_local_model=true`).
   `SURFACE_CHECK_ENABLED=false` açıkken yeri bulunamayan eşyanın işaretli fotoğrafı "yerde mi, duvar rafında mı" diye bulut hizmetine gider. Ayrı eşya hizmeti açıksa önce ona, gerekirse ana hizmete de gönderilir.
   Eksik eşya taraması açıksa bulut VLM'e küçültülmüş tam görüntü
   ile eşya ve çapa istemleri de gönderilir. Referansla arama açıksa eşya türü, referans fotoğraflarından
@@ -117,7 +117,7 @@ Her işte geçerli olanlar:
 - **Arayüz:** Derleme, CDN, satır içi betik ve `innerHTML` yok. Sunucu metnini `textContent` ile yaz.
 
 ## Komutlar
-GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **2416 passed, 1 skipped**
+GPU'suz tam test çalıştırması `backend` içinde `python -m pytest -q -W error -p no:cacheprovider` ile **2415 passed, 1 skipped**
 (atlanan test OpenCV ister, worker kabında çalışır).
 Arayüz testlerini proje kökünde `node --test backend/tests/web.test.mjs` ile de çalıştırabilirsin.
 Node bulunmazsa pytest yalnızca bu adımı atlar.

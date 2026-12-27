@@ -189,17 +189,17 @@ def embed_reference(reference_id: int, setup_key: int | None = None) -> None:
 
 @contextmanager
 def _vision_provider(s: Settings, large: bool = False) -> Iterator[bool]:
-    """Bulut yanıt vermiyorsa blok boyunca bütün görsel soruları yerel modele yönelt ve True ver.
-    `large` yerel soruları `vlm_large_model` ile yanıtlatır, bulutta etkisi yoktur.
+    """Blok boyunca bütün görsel soruların nereye gideceğini seç, bulut yanıt vermediği için yerele geçildiyse True ver.
+    `large`: kullanıcı büyük yerel modeli seçti, bulut hiç denenmez.
     Karar tarama başında bir kez verilir. `Settings` nesnesi ortaktır, RQ her işi ayrı süreçte çalıştırır."""
     previous = s.vlm_provider, s.vlm_model
-    if large and s.vlm_large_model.strip():
-        s.vlm_model = s.vlm_large_model.strip()
+    fallback = False
     try:
-        fallback = s.local_fallback_active and not vision_available(s)
-        if fallback:
+        if large and s.large_model_available:
+            s.vlm_provider, s.vlm_model = "ollama", s.vlm_large_model.strip()
+        elif s.local_fallback_active and not vision_available(s):
             log.warning("Bulut görsel hizmetine ulaşılamadı, tarama yerel modelle yapılıyor (%s)", s.vlm_model)
-            s.vlm_provider = "ollama"
+            s.vlm_provider, fallback = "ollama", True
         yield fallback
     finally:
         s.vlm_provider, s.vlm_model = previous

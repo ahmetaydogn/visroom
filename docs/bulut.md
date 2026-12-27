@@ -158,9 +158,10 @@ Bu belge `AGENTS.md` ve `CLAUDE.md` içindeki kısa kuralların ayrıntısıdır
   listesi ve bütün görsel sorular aynı anda yerele döner. Gözlem `local_fallback=true` ile işaretlenir.
   Tarama ortasında geçiş yapma, yarısı bulutta yarısı yerelde kalan sonuç karşılaştırılamaz. Kurulum (not, konuşma, denetim) kapsam dışıdır.
 - **Model seçimi:** Yerel soruları `VLM_MODEL` (4B) yanıtlar. `VLM_LARGE_MODEL=qwen3-vl:8b-instruct` doluysa yükleme ve kurulum onayı
-  ekranında "Güçlü yerel model (8B)" tuşu çıkar. Açıksa gözlem `large_local_model=true` ile kaydedilir ve `_vision_provider` o taramada
-  `vlm_model` yerine büyük modeli kullanır. Yeniden denemede seçim korunur. Tuş yalnızca tarama yerelde yapılabiliyorsa görünür
-  (`Settings.large_model_available`) ve bulutla yapılan taramayı değiştirmez. Tarama içinde model değiştirme: iki model birlikte sığmaz.
+  ekranında "Güçlü yerel model (8B)" tuşu çıkar. Açıksa gözlem `large_local_model=true` ile kaydedilir ve o taramada bulut çalışsa da
+  bütün görsel soruları büyük model yanıtlar: `_vision_provider` deneme isteği bile göndermez, `local_fallback` `false` kalır.
+  Raf listesi bulut istediği için bu taramada çıkmaz. Yeniden denemede seçim korunur. Kurulumun notu, konuşması ve denetimi
+  tuştan etkilenmez. Tarama içinde model değiştirme: iki model birlikte sığmaz.
 - **Ölçüm:** 208 eşya sorusunda (104'ü odada var,
   RTX 4060'a sığan ayarla) 8B 80, bulut 87, 4B 58 eşya buldu, üçü de olmayan eşya uydurmadı. "Nerede duruyor" (305 soru) 4B 230,
   8B 228 ve kitap (118) 75, 74. `qwen3-vl:30b-a3b` 48'de kaldı: bulduklarının çoğunu onay adımında kendisi reddediyor.

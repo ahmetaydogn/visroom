@@ -270,33 +270,38 @@ def test_fallback_is_off_by_default_and_visible_in_api(observation, db_session):
     assert (row.local_fallback, row.large_local_model) == (True, False)
 
 
-@pytest.mark.parametrize("large, configured, expected", [
-    (True, MODEL, MODEL), (False, MODEL, "küçük"), (True, " ", "küçük"),
+@pytest.mark.parametrize("provider, reachable, large, configured, expected, fallback", [
+    ("openai_compat", True, True, MODEL, ("ollama", MODEL), False),  # internet varken de seçilen model çalışır
+    ("openai_compat", False, True, MODEL, ("ollama", MODEL), False),
+    ("openai_compat", True, False, MODEL, ("openai_compat", "küçük"), False),
+    ("openai_compat", False, False, MODEL, ("ollama", "küçük"), True),
+    ("openai_compat", True, True, " ", ("openai_compat", "küçük"), False),
+    ("ollama", True, True, MODEL, ("ollama", MODEL), False),
+    ("ollama", True, False, MODEL, ("ollama", "küçük"), False),
 ])
-@pytest.mark.parametrize("fallback", [True, False])
 def test_chosen_local_model_lasts_only_for_that_scan(
-    cloud, observation, db_session, monkeypatch, fallback, large, configured, expected,
+    cloud, observation, db_session, monkeypatch, provider, reachable, large, configured, expected, fallback,
 ):
-    cloud.s.vlm_model, cloud.s.vlm_large_model = "küçük", configured
-    if not fallback:
-        cloud.s.vlm_provider = "ollama"
+    cloud.s.vlm_provider, cloud.s.vlm_model, cloud.s.vlm_large_model = provider, "küçük", configured
     observation.large_local_model = large
     db_session.commit()
-    monkeypatch.setattr(pipeline, "vision_available", Mock(return_value=False))
+    probe = Mock(return_value=reachable)
+    monkeypatch.setattr(pipeline, "vision_available", probe)
     seen = []
     monkeypatch.setattr(pipeline, "_process_photo", lambda *a: seen.append((get_settings().vlm_provider, get_settings().vlm_model)))
     pipeline.process_observation(observation.id)
-    assert seen == [("ollama", expected)]
-    assert cloud.s.vlm_model == "küçük" and observation.local_fallback is fallback
+    assert seen == [expected] and observation.local_fallback is fallback
+    assert (cloud.s.vlm_provider, cloud.s.vlm_model) == (provider, "küçük")
+    if large and configured.strip():
+        probe.assert_not_called()  # seçilmiş yerel taramada buluta deneme isteği de gitmez
 
 
-@pytest.mark.parametrize("provider, fallback, model, available", [
-    ("openai_compat", True, MODEL, True), ("ollama", False, MODEL, True),
-    ("openai_compat", False, MODEL, False), ("openai_compat", True, " ", False),
-])
-def test_model_switch_is_offered_only_when_it_can_matter(cloud, provider, fallback, model, available):
-    cloud.s.vlm_provider, cloud.s.vlm_local_fallback_enabled, cloud.s.vlm_large_model = provider, fallback, model
-    assert cloud.s.large_model_available is available
+@pytest.mark.parametrize("provider", ["openai_compat", "ollama"])
+def test_model_switch_is_offered_when_large_model_is_configured(cloud, provider):
+    cloud.s.vlm_provider, cloud.s.vlm_large_model = provider, MODEL
+    assert cloud.s.large_model_available
+    cloud.s.vlm_large_model = " "
+    assert not cloud.s.large_model_available
 
 
 @pytest.mark.parametrize("provider, order", [("ollama", ["burada", "başka odada"]), ("openai_compat", ["başka odada", "burada"])])

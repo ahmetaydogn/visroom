@@ -102,12 +102,15 @@ function scanProvider(status) {
   return status.vlm_provider;
 }
 
-export function localFallback(obs, running) {
-  if (!obs.local_fallback || !(running || obs.status === "done")) return "";
-  const model = obs.large_local_model ? "güçlü modelle (8B)" : "modelle";
+export function localScan(obs, running) {
+  if (!(obs.large_local_model || obs.local_fallback) || !(running || obs.status === "done")) return "";
+  if (obs.large_local_model) {
+    return running ? "Tarama bu bilgisayardaki güçlü modelle (8B) sürüyor, birkaç dakika uzayabilir."
+      : "Bu tarama bu bilgisayardaki güçlü modelle (8B) yapıldı.";
+  }
   return "Bulut hizmetine ulaşılamadı. " + (running
-    ? `Tarama bu bilgisayardaki ${model} sürüyor, birkaç dakika uzayabilir.`
-    : `Bu tarama bu bilgisayardaki ${model} yapıldı, bazı eşyalar eksik kalmış olabilir.`);
+    ? "Tarama bu bilgisayardaki modelle sürüyor, birkaç dakika uzayabilir."
+    : "Bu tarama bu bilgisayardaki modelle yapıldı, bazı eşyalar eksik kalmış olabilir.");
 }
 
 export function privacy(status, scan = false) {

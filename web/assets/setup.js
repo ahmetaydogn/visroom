@@ -423,7 +423,8 @@ function review(ctx, draft, existing, cancel) {
       else anchors.push({ ...obj, shelf_levels: Number(levels) || null });
     }
     scene.replaceChildren(drawSetup(anchors, [...items.values()]));
-    privacy.hidden = largeRow.hidden = !scan.checked;
+    largeRow.hidden = !scan.checked;
+    privacy.hidden = !scan.checked || large.checked();
     const body = selectionBody(draft.room_id, room.value, scan.checked, choices, large.checked());
     const empty = draft.room_id && !body.anchors.length && !body.items.length;
     submit.textContent = empty && body.scan ? "Yalnızca tara" : selectionLabel(body);

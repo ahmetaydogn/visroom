@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     llm_model: str = "qwen3:4b-instruct-2507-q4_K_M"
     # Geometri belirsiz kaldığında "masanın üstünde mi?" diye sorulan yerel görsel model (Ollama).
     vlm_model: str = "qwen3-vl:4b-instruct"
-    # Yükleme ekranındaki "Güçlü yerel model" tuşu açıkken yerel taramada `vlm_model` yerine kullanılır. Boşsa tuş çıkmaz.
+    # Yükleme ekranındaki "Güçlü yerel model" tuşu açıkken taramanın tamamı bu modelle yerelde yapılır. Boşsa tuş çıkmaz.
     vlm_large_model: str = ""
     vlm_enabled: bool = True
     vlm_missing_items_enabled: bool = False
@@ -129,8 +129,7 @@ class Settings(BaseSettings):
 
     @property
     def large_model_available(self) -> bool:
-        """Tuş yalnızca taramanın yerelde yapılabildiği düzende anlamlıdır."""
-        return bool(self.vlm_large_model.strip()) and (self.vlm_provider == "ollama" or self.local_fallback_active)
+        return bool(self.vlm_large_model.strip())
 
     @property
     def surface_check_active(self) -> bool:

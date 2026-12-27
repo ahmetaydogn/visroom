@@ -71,7 +71,7 @@ function uploader(ctx, rooms) {
       output.textContent = message(error);
     }
   };
-  return editor(room.label, [room.fieldset, drop, note.row, large.row, ctx.privacy(true)], async progress => {
+  return editor(room.label, [room.fieldset, drop, note.row, large.row, large.cover(ctx.privacy(true))], async progress => {
     const [path, body] = scanUpload(file.files[0], ctx.status, room.selected(), note.read(), note.useSpeech(), large.checked());
     progress.textContent = "Dosyan yükleniyor…";
     try {
@@ -99,7 +99,7 @@ function scanRow(obs, ctx, retries) {
   const card = link(null, path, "scan-card");
   card.append(el("div", "preview", previewImage(obs.preview_url, "", mediaDrawing(obs.source))),
     el("strong", "", name), el("small", "", time(obs.created_at)),
-    el("span", "scan-state", `${stateLabel(obs)} · ${obs.sighting_count} eşya${obs.local_fallback ? ` · yerel ${obs.large_local_model ? "8B" : "model"}` : ""}`));
+    el("span", "scan-state", `${stateLabel(obs)} · ${obs.sighting_count} eşya${obs.large_local_model ? " · yerel 8B" : obs.local_fallback ? " · yerel model" : ""}`));
   if (!obs.retryable) return card;
   // Başka bir tarama sonuçlanıp liste yenilense de bekleyen düğmeyi ve hatasını koru.
   if (!retries.has(obs.id)) retries.set(obs.id, retryButton(ctx, obs.id, () => ctx.go(path)));

@@ -4,7 +4,7 @@ import { File } from "node:buffer";
 import { readFileSync } from "node:fs";
 import { drawSetup, focusRoomHeading, locate, roomScene } from "../../web/assets/scene.js";
 import {
-  ageLabel, answerSummary, deletionLines, imageAllowed, localFallback, parseStackTitles, privacy, scanError, scanLabel, scanTitle,
+  ageLabel, answerSummary, deletionLines, imageAllowed, localScan, parseStackTitles, privacy, scanError, scanLabel, scanTitle,
   time, uploadLimits, visualProvider,
 } from "../../web/assets/format.js";
 import {
@@ -443,7 +443,7 @@ test("Kurulum ve Tara aynı süreyi gösterir, bırakılan video önizlemesiz ve
   assert.doesNotMatch(uploadLimits(null), /saniye/);
   const ctx = {
     id: {}, page: new Element("main"), title: new Element("h1"), signal: controller.signal, status,
-    notice: format => format(status), privacy: () => "", go: path => calls.push(path),
+    notice: format => format(status), privacy: () => new Element("p"), go: path => calls.push(path),
     api: async (path, body) => {
       if (!body) return path === "/rooms" ? [{ id: 7, name: "Salon" }] : [];
       calls.push([path, body]);
@@ -518,7 +518,7 @@ test("Kurulum ve Tara notu yalnızca özellik açıkken gönderir, boş not tara
         update();
         return node;
       },
-      privacy: () => "", go: path => calls.push(path), selectRoom() {},
+      privacy: () => new Element("p"), go: path => calls.push(path), selectRoom() {},
       api: async (path, body) => {
         if (!body) return path === "/rooms" ? [{ id: 7, name: "Salon" }] : [];
         calls.push([path, body]);
@@ -582,7 +582,7 @@ test("Kurulum ve Tara konuşma iznini her video seçimi ve ziyarette yeniden al�
         update();
         return node;
       },
-      privacy: () => "", go: path => calls.push(path), selectRoom() {},
+      privacy: () => new Element("p"), go: path => calls.push(path), selectRoom() {},
       api: async (path, body) => {
         if (!body) return path === "/rooms" ? [{ id: 7, name: "Salon" }] : [];
         calls.push([path, body]);
@@ -1729,14 +1729,16 @@ test("İkinci mobilya ayarı açıkken eksikler ve çoklu mobilya ipucu güncell
 
 test("Yerel modelle yapılan tarama sürerken ve bitince söylenir", () => {
   const obs = { status: "done", local_fallback: true };
-  assert.match(localFallback({ ...obs, status: "processing" }, true), /bu bilgisayardaki modelle sürüyor/);
-  assert.match(localFallback(obs, false), /bu bilgisayardaki modelle yapıldı.*eksik/);
-  assert.match(localFallback({ ...obs, large_local_model: true }, false), /güçlü modelle \(8B\) yapıldı/);
-  assert.equal(localFallback({ ...obs, status: "failed" }, false), "");
-  assert.equal(localFallback({ ...obs, local_fallback: false }, true), "");
+  assert.match(localScan({ ...obs, status: "processing" }, true), /ulaşılamadı.*bu bilgisayardaki modelle sürüyor/);
+  assert.match(localScan(obs, false), /ulaşılamadı.*bu bilgisayardaki modelle yapıldı.*eksik/);
+  const chosen = { status: "done", local_fallback: false, large_local_model: true };
+  assert.match(localScan(chosen, false), /^Bu tarama bu bilgisayardaki güçlü modelle \(8B\) yapıldı\.$/);
+  assert.match(localScan({ ...chosen, status: "processing" }, true), /^Tarama bu bilgisayardaki güçlü modelle \(8B\) sürüyor/);
+  assert.equal(localScan({ ...obs, status: "failed" }, false), "");
+  assert.equal(localScan({ ...obs, local_fallback: false }, true), "");
 });
 
-test("Güçlü yerel model tuşu yalnızca işe yarayacağı zaman çıkar, seçim hatırlanır ve taramayla gider", async t => {
+test("Güçlü yerel model tuşu yalnızca model tanımlıyken çıkar, seçim hatırlanır ve taramayla gider", async t => {
   const Element = stubDom(t);
   const stored = new Map();
   const old = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
@@ -1755,7 +1757,7 @@ test("Güçlü yerel model tuşu yalnızca işe yarayacağı zaman çıkar, seç
         update();
         return node;
       },
-      privacy: () => "", go() {}, selectRoom() {},
+      privacy: () => Object.assign(new Element("p"), { textContent: "BULUTA GİDER" }), go() {}, selectRoom() {},
       api: async (path, body) => {
         if (!body) return path === "/rooms" ? [{ id: 7, name: "Salon" }] : [];
         calls.push(body);
@@ -1767,24 +1769,26 @@ test("Güçlü yerel model tuşu yalnızca işe yarayacağı zaman çıkar, seç
     form.elements = [];
     find(n => n.type === "file").files = [new File(["123"], "oda.jpg")];
     return { page, calls, updates, control: find(n => n.name === "large_model"),
+      cloud: find(n => n.textContent === "BULUTA GİDER"),
       send: () => form.onsubmit({ preventDefault() {} }) };
   }
   let view = await open();
-  assert.ok(view.control.disabled && !view.control.checked && !view.page.textContent.includes("Açıkken 8B"));
+  assert.ok(view.control.disabled && !view.control.checked && !view.page.textContent.includes("Açıkken") && !view.cloud.hidden);
   status.large_model_available = true;
   view.updates.forEach(update => update());
   assert.ok(!view.control.disabled && view.control.role === "switch");
-  assert.match(view.page.textContent, /Yalnızca bulut hizmetine ulaşılamadığında.*Açıkken 8B.*Kapalıyken.*4B/);
+  assert.match(view.page.textContent, /Açıkken taramayı bu bilgisayardaki 8B yapar.*bulut kullanılmaz.*Kapalıyken hızlı bulut taraması/);
   await view.send();
   assert.ok(!view.calls[0].has("large_model"));
   view.control.checked = true;
   view.control.dispatchEvent(new Event("change"));
+  assert.ok(view.cloud.hidden);  // buluta gidenleri anlatan metin artık doğru değil
   await view.send();
   assert.equal(view.calls[1].get("large_model"), "true");
   status.vlm_provider = "ollama";
   view = await open();
-  assert.ok(view.control.checked);
-  assert.doesNotMatch(view.page.textContent, /bulut hizmetine ulaşılamadığında/);
+  assert.ok(view.control.checked && view.cloud.hidden);
+  assert.match(view.page.textContent, /Açıkken 8B çalışır.*Kapalıyken.*4B/);
   // Tuş gizliyken eski seçim gönderilmez.
   status.large_model_available = false;
   view.updates.forEach(update => update());

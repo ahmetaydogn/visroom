@@ -124,7 +124,7 @@ class Observation(Base):
     book_candidates: Mapped[list[dict] | None] = mapped_column(JSON(none_as_null=True), deferred=True)
     # Bulut hizmeti yanıt vermediği için yerel modelle mi tarandı?
     local_fallback: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
-    # Yüklerken "Güçlü yerel model" seçildi mi? Yalnızca yerelde yapılan taramayı etkiler.
+    # Yüklerken "Güçlü yerel model" seçildi: bulut kullanılmaz, tarama `vlm_large_model` ile yapılır.
     large_local_model: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
     def set_status(self, status: str, error: str | None = None) -> None:

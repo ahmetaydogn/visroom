@@ -79,10 +79,20 @@ export function largeModel(ctx) {
   row.append(ctx.notice(s => {
     row.hidden = control.disabled = !s?.large_model_available;
     if (row.hidden) return "";
-    return (s.vlm_provider === "ollama" ? "" : "Yalnızca bulut hizmetine ulaşılamadığında kullanılır. ") +
-      "Açıkken 8B çalışır: daha çok eşya bulur ama tarama daha uzun sürer. Kapalıyken daha hızlı olan 4B çalışır.";
+    return s.vlm_provider === "ollama"
+      ? "Açıkken 8B çalışır: daha çok eşya bulur ama tarama daha uzun sürer. Kapalıyken daha hızlı olan 4B çalışır."
+      : "Açıkken taramayı bu bilgisayardaki 8B yapar: taramada bulut kullanılmaz, birkaç dakika uzun sürer ve raftan " +
+        "kitap listesi çıkmaz. Kapalıyken hızlı bulut taraması yapılır.";
   }));
-  return { row, checked: () => !control.disabled && control.checked };
+  const checked = () => !control.disabled && control.checked;
+  // Tuş açıkken taramanın buluta ne gönderdiğini anlatan metin yanlış olur.
+  function cover(privacy) {
+    const update = () => { privacy.hidden = checked(); };
+    control.addEventListener("change", update);
+    update();
+    return privacy;
+  }
+  return { row, checked, cover };
 }
 
 const whereInput = () => input("where", "Çalışma masasının üstünde");

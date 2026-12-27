@@ -350,7 +350,14 @@ docker compose exec ollama ollama pull qwen3-vl:8b-instruct
 
 Ardından `.env` içine `VLM_LARGE_MODEL=qwen3-vl:8b-instruct` ve `VLM_LOCAL_FALLBACK_ENABLED=true` yazıp `docker compose up -d api worker` çalıştırın.
 
-Yükleme ekranında **Güçlü yerel model (8B)** tuşu çıkar. Açıkken yerel taramayı 8B, kapalıyken `VLM_MODEL` ile seçilen 4B yapar. Tarayıcı seçimi hatırlar. Bulut çalışıyorsa tuşun etkisi yoktur.
+Yükleme ekranında **Güçlü yerel model (8B)** tuşu çıkar, tarayıcı seçimi hatırlar.
+
+| | Bulut çalışıyor | Buluta ulaşılamıyor |
+| --- | --- | --- |
+| Tuş açık | 8B, taramada bulut kullanılmaz | 8B |
+| Tuş kapalı | Bulut | `VLM_MODEL` ile seçilen 4B |
+
+Tuş açıkken raftan kitap listesi çıkmaz. Oda kurarken kullanılan not, konuşma ve öneri denetimi tuştan etkilenmez.
 
 - Her taramanın başında ana bulut hizmetine kullanıcı verisi içermeyen kısa bir deneme isteği gider. Hata gelirse 4 saniye sonra bir kez daha denenir.
 - İki deneme de başarısızsa taramanın tamamı bu bilgisayarda yapılır. Bağlantının kopması, bakiyenin bitmesi ve anahtarın reddedilmesi aynı şekilde ele alınır.
@@ -544,7 +551,7 @@ curl -X POST http://localhost:8000/voice/note -F audio=@konum.wav -F room_id=1
 
 ## Doğrulanmış Ölçümler
 
-Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2416 passed, 1 skipped`**. Testler GPU veya ağ bağlantısı gerektirmez.
+Birim, API, göç ve arayüz testlerinde Node kurulu ortamda `python -m pytest -q -W error -p no:cacheprovider` sonucu **`2415 passed, 1 skipped`**. Testler GPU veya ağ bağlantısı gerektirmez.
 
 ### Oda kurma önerilerinin denetimi
 

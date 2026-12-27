@@ -1,7 +1,7 @@
 import { message, poll } from "./api.js";
 import { bookSelection, bookSummary } from "./books.js";
 import { button, deleteButton, el, fold, hint, imageLink, link, section, sighting, status, wait } from "./dom.js";
-import { localFallback, scanError, scanTitle, time } from "./format.js";
+import { localScan, scanError, scanTitle, time } from "./format.js";
 import { active, retryButton, stateLabel } from "./scans.js";
 
 export function resultText(rows) {
@@ -49,7 +49,7 @@ export async function scan(ctx) {
   }
 
   async function display(obs) {
-    const note = localFallback(obs, active(obs));
+    const note = localScan(obs, active(obs));
     if (fallback.textContent !== note) fallback.textContent = note;
     privacy.hidden = active(obs) ? Boolean(note) : !obs.retryable;
     const label = obs.status === "failed" ? "Tarama tamamlanamadı" : stateLabel(obs);
